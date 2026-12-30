@@ -3,7 +3,7 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
-    use_brand_names_the_company,
+    blank_brand_company, use_brand_names_the_company,
     the_old_hash_stays_without_a_brand,
     a_changed_disclosure_is_shown_again,
     deletion_clears_sent_and_voided,
@@ -660,6 +660,17 @@ async fn branded(s: &Signing) -> String {
     s.disclosure(json!({"useBrand":"true","esignText":"Read","companyName":"Other"}))
         .await;
     format!("/brands/{}", v["brands"][0]["brandId"].as_str().unwrap())
+}
+async fn blank_brand_company() {
+    let s = signing().await;
+    let path = branded(&s).await;
+    s.rest(Method::PUT, &path, &json!({"brandCompany":"   "}))
+        .await;
+    let (_, b) = start(&s).await;
+    assert_eq!(
+        call(&s, &b, "/disclosure", None).await.body["company"],
+        "Other"
+    );
 }
 async fn use_brand_names_the_company() {
     let s = signing().await;

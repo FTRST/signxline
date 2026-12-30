@@ -1987,6 +1987,7 @@ where
 
 async fn check_groups(
     tx: &mut dyn Tx,
+    state: &ApiState,
     fresh: &Fresh,
     envelope: &EnvelopeRow,
     recipients: &mut RecipientWrites,
@@ -2016,7 +2017,7 @@ async fn check_groups(
     )?;
     if sending_now {
         for id in unchanged.filter_map(RecipientRow::group_id) {
-            crate::signing_groups::lookup(tx, envelope.account_id, id, true)
+            crate::signing_groups::lookup(tx, state, envelope.account_id, id, true)
                 .await?
                 .map_err(crate::signing_groups::bad_group)?;
         }
@@ -2045,8 +2046,14 @@ async fn check_groups(
             ));
         }
         if sending_now || switched {
-            crate::signing_groups::resolve(tx, envelope.account_id, row, envelope.status.is_open())
-                .await?;
+            crate::signing_groups::resolve(
+                tx,
+                state,
+                envelope.account_id,
+                row,
+                envelope.status.is_open(),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -2054,12 +2061,15 @@ async fn check_groups(
 
 async fn send_refusal(
     tx: &mut dyn Tx,
+    state: &ApiState,
     lock: &signxline_store::RightsLock,
     sender: UserId,
     rows: &[RecipientRow],
 ) -> Result<Option<&'static str>, ApiError> {
     for id in rows.iter().filter_map(RecipientRow::group_id) {
-        if let Err(reason) = crate::signing_groups::lookup(tx, lock.account(), id, true).await? {
+        if let Err(reason) =
+            crate::signing_groups::lookup(tx, state, lock.account(), id, true).await?
+        {
             return Ok(Some(reason));
         }
     }
@@ -2384,6 +2394,7 @@ where
         let held = authority.as_ref().ok_or(ApiError::Internal)?;
         if let Some(reason) = send_refusal(
             &mut *tx,
+            target.state,
             held.lock(),
             fresh.envelope.sender_user_id,
             &fresh.recipients,
@@ -2401,9 +2412,15 @@ where
     if let Some(held) = &authority
         && fresh.envelope.status == EnvelopeStatus::Created
         && change.state.status.is_open()
-        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id, &[])
-            .await?
-            .is_some()
+        && send_refusal(
+            &mut *tx,
+            target.state,
+            held.lock(),
+            fresh.envelope.sender_user_id,
+            &[],
+        )
+        .await?
+        .is_some()
     {
         return Err(ApiError::UserLacksPermissions.into());
     }
@@ -2414,6 +2431,7 @@ where
     let slot = crate::workflow::open_slot(&fresh.steps)?;
     check_groups(
         &mut *tx,
+        target.state,
         &fresh,
         &envelope,
         &mut recipients,
@@ -3161,7 +3179,7 @@ pub(crate) async fn dispatch_due(
     let fresh = Fresh::read(tx, target).await?;
     let status = fresh.envelope.status;
     let sender = fresh.envelope.sender_user_id;
-    if let Some(reason) = send_refusal(tx, lock, sender, &fresh.recipients).await? {
+    if let Some(reason) = send_refusal(tx, target.state, lock, sender, &fresh.recipients).await? {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
     if policy.manual_hold {
@@ -3241,8 +3259,14 @@ pub(crate) async fn release_due(
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
     if signxline_core::workflow::undispatched(&fresh.state())
-        && let Some(reason) =
-            send_refusal(tx, lock, fresh.envelope.sender_user_id, &fresh.recipients).await?
+        && let Some(reason) = send_refusal(
+            tx,
+            target.state,
+            lock,
+            fresh.envelope.sender_user_id,
+            &fresh.recipients,
+        )
+        .await?
     {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
@@ -3609,7 +3633,10 @@ pub(crate) async fn queue_mails(
         )
         .await?;
     }
-    Ok(mails.into_iter().map(|(mail, _)| mail).collect())
+    // Review shows one line per recipient and kind, even for a group.
+    let mut preview: Vec<_> = mails.into_iter().map(|(mail, _)| mail).collect();
+    preview.dedup();
+    Ok(preview)
 }
 pub(crate) async fn enqueue_mail(tx: &mut dyn Tx, row: &MailRow) -> Result<(), ApiError> {
     enqueue_mail_at(tx, row, None).await

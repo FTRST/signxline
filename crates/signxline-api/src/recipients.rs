@@ -908,6 +908,7 @@ pub(crate) async fn add_recipients_to(
         {
             match crate::signing_groups::lookup(
                 &mut *tx,
+                state,
                 account,
                 id,
                 first.envelope.status.is_open(),

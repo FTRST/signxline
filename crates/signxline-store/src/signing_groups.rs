@@ -78,7 +78,7 @@ pub trait SigningGroupTx: Send {
         account: AccountId,
         id: SigningGroupId,
     ) -> Result<bool, StoreError>;
-    /// Read all members, or one, under a shared lock.
+    /// Lock only a single addressee. Lists are checked again at delivery.
     async fn mail_members(
         &mut self,
         group: SigningGroupId,
@@ -252,12 +252,14 @@ macro_rules! signing_group_tx {
                 group: crate::SigningGroupId,
                 member: Option<crate::MemberId>,
             ) -> Result<Vec<crate::Member>, StoreError> {
+                let Some(member)=member else {
+                    return self.group_members(group,false).await;
+                };
                 let rows: Vec<sqlx::types::Json<crate::Member>> = sqlx::query_scalar(concat!(
-                    "SELECT details FROM signing_group_member WHERE group_id=$1
-                     AND (CAST($2 AS TEXT) IS NULL OR id=$2) ORDER BY id", $share
+                    "SELECT details FROM signing_group_member WHERE group_id=$1 AND id=$2", $share
                 ))
                 .bind(group.0)
-                .bind(member.map(|m| m.0.to_string()))
+                .bind(member.0.to_string())
                 .fetch_all(&mut *self.tx)
                 .await?;
                 Ok(rows.into_iter().map(|m| m.0).collect())

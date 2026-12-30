@@ -89,7 +89,8 @@ const fail = (problem: Problem) => show({ step: "problem", problem });
 function ending(error: unknown): State | undefined {
   const { code, redirect } = error instanceof ApiError ? error : new ApiError("fault");
   if (code === "session_over") {
-    return { step: "over", redirect, timeoutPage: state.value.timeoutPage, brand: state.value.brand };
+    const expired = state.value.step === "checking" || overdue(state.value);
+    return { step: "over", redirect, timeoutPage: expired ? state.value.timeoutPage : undefined, brand: state.value.brand };
   }
   if (code === "no_cookie") {
     // It was set a moment ago, or this is a reload, perhaps in another browser.

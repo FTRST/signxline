@@ -5,6 +5,8 @@
 //! account and the envelope come from the joins, never from the row.
 //!
 //! **Lock order.** The envelope, the recipient, the member, the session, then the rest.
+//! Lock only the member being served. Read lists and queue mail without
+//! locking other members. Delivery checks each addressee again.
 //! On PostgreSQL each method that works on a session, or opens one, takes the
 //! row locks of its envelope and its recipient before it checks anything;
 //! whoever else writes the envelope takes that lock first
@@ -936,6 +938,17 @@ macro_rules! group_hold {
                 Ok(())
             }
 
+            // A rename keeps the link, hold and work. A finished name stays fixed.
+            async fn refresh_holder(&mut self,grant:&SessionGrant)->Result<(),StoreError>{
+                if let Some(id)=grant.member && let Some(person)=crate::SigningGroupTx::member(self,id).await? {
+                    sqlx::query("UPDATE recipient SET holder_name=$1 WHERE recipient_id_guid=$2 AND holder_id=$3
+                        AND holder_name<>$1 AND status IN ('sent','delivered')")
+                        .bind(person.name).bind(grant.at.guid.to_string()).bind(id.0.to_string())
+                        .execute(&mut *self.tx).await?;
+                }
+                Ok(())
+            }
+
             async fn current_member(
                 &mut self,
                 member: Option<crate::MemberId>,
@@ -1059,6 +1072,8 @@ macro_rules! group_hold {
                     .bind(&guid)
                     .execute(&mut *self.tx)
                     .await?;
+                } else {
+                    self.refresh_holder(grant).await?;
                 }
                 sqlx::query("UPDATE signing_session SET hold=$1 WHERE id=$2")
                     .bind(i64::from(number))

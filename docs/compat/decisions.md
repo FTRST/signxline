@@ -4088,7 +4088,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Refused with a group:** `clientUserId`, signing in person, conditional
   recipients, bulk copies, and the same group twice in one routing order.
 - An account has at most 50 groups of 50 members. Admins change them, and every
-  member can use them. Members need no signxline account.
+  member can use them. Members need no signxline account. While
+  `allowSigningGroups` is off, new uses are refused and envelopes that are out
+  go on.
   `signingGroupName` and `signingGroupUsers` are ignored in a request.
 
 ## D-0336: One member of a group at a time
@@ -4097,7 +4099,8 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   when two members open the envelope.
 - **Decision:** While one member has it open, another sees that someone in the
   group is working on it, and not who. *Finish Later*, an idle session's
-  end and leaving the group free it. If somebody else then takes over, the former
+  end and leaving the group free it. A member whose name changes keeps their
+  work, and signs under the new name. If somebody else then takes over, the former
   member's values, signature and accepted disclosure are deleted. If the same
   member returns, their work is still there.
 - **Rationale:** One recipient has one signature and one acceptance of the

@@ -3,7 +3,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {bulk_copies_keep_it,an_html_document_is_copied_with_its_reflow,a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
+on_both_databases! {deleted_brand,bulk_copies_keep_it,an_html_document_is_copied_with_its_reflow,a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -782,7 +782,13 @@ async fn accepted_copies_go_on_when_the_account_turns_bulk_off() {
     let (status, _, v) = e.call(op, Method::DELETE, &path, Some(&token), None).await;
     assert_eq!(status, 200, "{v}");
 }
+async fn deleted_brand() {
+    branded_copy(true).await
+}
 async fn bulk_copies_keep_it() {
+    branded_copy(false).await
+}
+async fn branded_copy(delete: bool) {
     let e = env_pdf().await;
     let admin = e.token_a(&e.admin_a).await;
     let (_, _, v) = e
@@ -796,6 +802,17 @@ async fn bulk_copies_keep_it() {
         .await;
     let token = e.token_a(&e.sender_a).await;
     submit(&e, &token, 1).await;
+    if delete {
+        let store = e.store.clone();
+        let account = e.a.id;
+        let id = serde_json::from_value(v["brands"][0]["brandId"].clone()).unwrap();
+        e.faults.set_after_rollback(0, async move {
+            let mut tx = store.begin().await.unwrap();
+            let lock = tx.change_rights(account).await.unwrap();
+            tx.delete_brand(&lock, id).await.unwrap();
+            tx.commit().await.unwrap();
+        });
+    }
     let payload = &e.faults.enqueued("bulk.copy")[0].1.payload;
     signxline_api::jobs::bulk_job(&e.api, payload, false)
         .await
@@ -803,7 +820,11 @@ async fn bulk_copies_keep_it() {
     let child = e
         .read_envelope(payload["childId"].as_str().unwrap().parse().unwrap())
         .await;
-    assert_eq!(json!(child.brand.unwrap()), v["brands"][0]["brandId"]);
+    if delete {
+        assert!(child.brand.is_none());
+    } else {
+        assert_eq!(json!(child.brand.unwrap()), v["brands"][0]["brandId"]);
+    }
 }
 
 /// A source whose document came from HTML: each copy keeps the document's

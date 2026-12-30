@@ -7,7 +7,7 @@ use signxline_store::SigningGroupId;
 use sqlx::Connection;
 
 on_both_databases! {
- an_empty_group_id_is_none,
+ disabled_uses, disabled_planned, disabled_group, an_empty_group_id_is_none,
     create_read_change_delete, each_entry_alone, limits_by_count, an_address_once,
     a_new_address_is_a_new_member, admins_write_all_read, other_types_are_empty,
     name_defaults_to_the_groups, group_conflicts,
@@ -453,14 +453,115 @@ async fn a_deleted_group_cant_be_sent() {
     unsendable(true).await;
 }
 
+async fn disabled_uses() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut template = definition(&id);
+    template["name"] = json!("Review");
+    template["status"] = json!("created");
+    let path = account_path(e.a.id, "/templates");
+    let (s, _, fixed) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&template),
+        )
+        .await;
+    assert_eq!(s, 201, "{fixed}");
+    let mut role = template.clone();
+    role["name"] = json!("Role");
+    role["recipients"]["signers"][0] =
+        json!({"roleName":"reviewer","recipientId":"1","templateRequired":"true"});
+    let (s, _, roles) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&role),
+        )
+        .await;
+    assert_eq!(s, 201, "{roles}");
+    let draft = e
+        .create_envelope(&token, &json!({"status":"created","emailSubject":"Review"}))
+        .await;
+    let sent = e.create_envelope(&token, &definition(&id)).await;
+    let other = call(
+        &e,
+        Method::POST,
+        "",
+        json!({"groups":[{"groupName":"Other","users":[user(2)]}]}),
+    )
+    .await;
+    let next = &other["groups"][0]["signingGroupId"];
+    e.set_settings(&json!({"allowSigningGroups":"false"})).await;
+    for body in [
+        definition(&id),
+        json!({"status":"created","recipients":template["recipients"]}),
+        json!({"status":"sent","templateId":fixed["templateId"]}),
+        json!({"status":"sent","templateId":roles["templateId"],"templateRoles":[{"roleName":"reviewer","signingGroupId":id}]}),
+    ] {
+        let (s, _, v) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &account_path(e.a.id, "/envelopes"),
+                Some(&token),
+                Some(&body),
+            )
+            .await;
+        assert_eq!(s, 400, "{v}");
+        assert!(v.to_string().contains("signingGroupId"), "{v}");
+    }
+    let (s, _, v) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&template),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+    assert!(v.to_string().contains("signingGroupId"), "{v}");
+    for (op, m, envelope) in [
+        ("Recipients_PostRecipients", Method::POST, draft),
+        ("Recipients_PutRecipients", Method::PUT, sent),
+    ] {
+        let (_, v) = e
+            .on_envelope(
+                (op, m),
+                envelope,
+                "/recipients",
+                &token,
+                Some(&json!({"signers":[{"recipientId":"1","signingGroupId":next}]})),
+            )
+            .await;
+        assert!(
+            v.to_string().contains("turned off") && v.to_string().contains("signingGroupId"),
+            "{v}"
+        );
+    }
+}
+async fn disabled_group() {
+    blocked_send(false, true).await
+}
 async fn unsendable(delete: bool) {
+    blocked_send(delete, false).await
+}
+async fn blocked_send(delete: bool, disabled: bool) {
     let e = env().await;
     let id = team(&e).await;
     let token = e.token_a(&e.sender_a).await;
     let mut body = definition(&id);
     body["status"] = json!("created");
     let envelope = e.create_envelope(&token, &body).await;
-    if delete {
+    if disabled {
+        e.set_settings(&json!({"allowSigningGroups":"false"})).await;
+    } else if delete {
         call(
             &e,
             Method::DELETE,
@@ -501,13 +602,28 @@ async fn a_delayed_send_becomes_a_draft() {
 }
 
 async fn becomes_a_draft(kind: &str, plan: serde_json::Value) {
+    planned(kind, plan, false).await
+}
+async fn disabled_planned() {
+    planned(
+        "dispatch",
+        json!({"scheduledSending":{"rules":[{"delay":"1:00:00"}]}}),
+        true,
+    )
+    .await
+}
+async fn planned(kind: &str, plan: Value, disabled: bool) {
     let e = env().await;
     let id = team(&e).await;
     let token = e.token_a(&e.sender_a).await;
     let mut body = definition(&id);
     body["workflow"] = plan;
     let envelope = e.create_envelope(&token, &body).await;
-    empty(&e, &id).await;
+    if disabled {
+        e.set_settings(&json!({"allowSigningGroups":"false"})).await;
+    } else {
+        empty(&e, &id).await;
+    }
     e.clock.advance(time::Duration::HOUR);
     let mut tx = e.store.begin().await.unwrap();
     let all = tx.scan_due(i64::MAX, None, 9).await.unwrap();
@@ -523,7 +639,11 @@ async fn becomes_a_draft(kind: &str, plan: serde_json::Value) {
         .unwrap();
     assert_eq!(
         cancel.details["reason"],
-        "The signing group has no members."
+        if disabled {
+            "Signing groups are turned off."
+        } else {
+            "The signing group has no members."
+        }
     );
     assert_eq!(
         e.faults.mails()[0].kind,

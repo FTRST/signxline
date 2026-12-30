@@ -4,8 +4,8 @@ use signxline_core::look::Look;
 use signxline_store::{Brand, LandingPage, Logo};
 
 pub fn company<'a>(b: &'a Brand, account: &'a str) -> &'a str {
-    if b.overrides_company && !b.company.is_empty() {
-        &b.company
+    if b.overrides_company && !b.company.trim().is_empty() {
+        b.company.trim()
     } else {
         account
     }
@@ -49,6 +49,14 @@ pub fn landing(event: &str, read_only: bool) -> Option<LandingPage> {
         "access_code_failed" => AuthenticationFailure,
         _ => return None,
     })
+}
+
+#[test]
+fn blank_company_uses_account() {
+    let mut brand = Brand::new(time::OffsetDateTime::UNIX_EPOCH);
+    brand.overrides_company = true;
+    brand.company = "   ".into();
+    assert_eq!(company(&brand, "Farm"), "Farm");
 }
 
 #[test]

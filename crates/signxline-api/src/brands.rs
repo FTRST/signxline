@@ -85,7 +85,10 @@ fn edit(b: &mut Brand, v: &Value) -> Result<(), ApiError> {
         return Err(Invalid);
     }
     if let Some(x) = v.get("brandCompany") {
-        b.company = label(x)?;
+        b.company = optional(x)?.trim().to_owned();
+        if b.company.chars().count() > 100 {
+            return Err(Invalid);
+        }
     }
     if let Some(x) = v.get("defaultBrandLanguage") {
         b.default_language = label(x)?;

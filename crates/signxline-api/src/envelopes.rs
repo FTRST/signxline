@@ -1466,7 +1466,7 @@ async fn write_rows(
     let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
     crate::signing_groups::unique(rows.recipients.iter())?;
     for row in &mut rows.recipients {
-        crate::signing_groups::resolve(tx, account, row, new.sent.is_some()).await?;
+        crate::signing_groups::resolve(tx, target.state, account, row, new.sent.is_some()).await?;
     }
     let account_fields = fields_for(account_fields, target.kind);
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {

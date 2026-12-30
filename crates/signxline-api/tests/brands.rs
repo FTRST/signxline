@@ -137,10 +137,19 @@ async fn two_admins_change_the_default() {
 async fn put_changes_what_it_sends() {
     let e = env().await;
     let id = create(&e, "A").await;
-    put(&e, &id, json!({"brandCompany":"Acme"})).await;
+    put(
+        &e,
+        &id,
+        json!({"brandCompany":format!("{}Acme  "," ".repeat(100))}),
+    )
+    .await;
     let v = put(&e, &id, json!({"brandName":"B"})).await;
     assert_eq!(v["brandCompany"], "Acme");
     assert_eq!(v["brandName"], "B");
+    assert_eq!(
+        put(&e, &id, json!({"brandCompany":"   "})).await["brandCompany"],
+        ""
+    );
 }
 async fn lists_are_replaced_whole() {
     let e = env().await;

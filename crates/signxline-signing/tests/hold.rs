@@ -11,7 +11,7 @@ use signxline_store::{SigningGroup, SigningLinkRow};
 use time::Duration;
 
 on_both_databases! {
-    one_member_two_tabs,
+    disabled_next_turn, renamed_decline, renamed_return, renamed_open, one_member_two_tabs,
     answers_before_during_after,
     the_trail_names_who_came,
     connect_says_the_same,
@@ -45,6 +45,13 @@ async fn group(code: bool) -> (Signing, EnvelopeId, SigningGroup) {
     make_group(code, false).await
 }
 async fn make_group(code: bool, certified: bool) -> (Signing, EnvelopeId, SigningGroup) {
+    routed_group(code, certified, false).await
+}
+async fn routed_group(
+    code: bool,
+    certified: bool,
+    again: bool,
+) -> (Signing, EnvelopeId, SigningGroup) {
     let s = signing().await;
     let body = json!({"groups":[{"groupName":"Team","groupEmail":"team@example.org","users":[
         {"userName":"Ann","email":"ann@example.org"},
@@ -67,6 +74,12 @@ async fn make_group(code: bool, certified: bool) -> (Signing, EnvelopeId, Signin
         });
         let made = s.rest(Method::POST, "/envelopes", &body).await;
         made["envelopeId"].as_str().unwrap().parse().unwrap()
+    } else if again {
+        r["routingOrder"] = json!("1");
+        let mut next = r.clone();
+        next["routingOrder"] = json!("2");
+        next["recipientId"] = json!("2");
+        s.sent(vec![r, next]).await
     } else {
         s.sent(vec![r]).await
     };
@@ -427,6 +440,72 @@ async fn finish_against_removal() {
     on_postgres(race(true)).await
 }
 
+#[tokio::test]
+async fn decline_during_directory_change() {
+    on_postgres(directory_change(true)).await
+}
+#[tokio::test]
+async fn next_turn_during_directory_change() {
+    on_postgres(directory_change(false)).await
+}
+
+async fn directory_change(decline: bool) {
+    use sqlx::Connection;
+    let (s, _, g) = routed_group(false, false, !decline).await;
+    let second = if g.members[0].id.0 > g.members[1].id.0 {
+        "first"
+    } else {
+        "second"
+    };
+    let b = s.enter("link", second).await;
+    let c = fields(&s, &b).await;
+    let (path, data) = if decline {
+        ("/decline", json!({"reason":"no"}))
+    } else {
+        ("/finish", json!({"revision":c["revision"],"values":{}}))
+    };
+    let mut db = sqlx::PgConnection::connect(&common::rest::POSTGRES.with(Clone::clone))
+        .await
+        .unwrap();
+    let f = &s.env.faults;
+    f.pause_at.lock().unwrap().push("mail_members");
+    let gate = tokio::sync::Barrier::new(2);
+    let directory = async {
+        f.reached.notified().await;
+        let mut tx = db.begin().await.unwrap();
+        // Take the directory locks in ID order, stopping before the signer.
+        let mut members = g.members;
+        members.sort_by_key(|m| m.id.0);
+        for (i, m) in members.iter().enumerate() {
+            sqlx::query("SELECT id FROM signing_group_member WHERE id=$1 FOR UPDATE")
+                .bind(m.id.0.to_string())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            if i == 0 {
+                gate.wait().await;
+            }
+        }
+        members[0].name = "Renamed".into();
+        sqlx::query("UPDATE signing_group_member SET details=$1 WHERE id=$2")
+            .bind(sqlx::types::Json(&members[0]))
+            .bind(members[0].id.0.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let release = async {
+        gate.wait().await;
+        f.release.notify_one();
+    };
+    let (answer, _, _) = tokio::join!(call(&s, &b, path, Some(data)), directory, release);
+    assert_eq!(
+        answer.body["step"],
+        if decline { "declined" } else { "done" }
+    );
+}
+
 async fn race(finish_first: bool) {
     let (s, e, mut g) = group(false).await;
     let a = s.enter("link", "first").await;
@@ -606,6 +685,70 @@ async fn answers_before_during_after() {
     .await;
     s.advance(Duration::minutes(21));
     assert_eq!(answer(&s, e).await["name"], "Bob");
+}
+async fn disabled_next_turn() {
+    let (s, e, _) = routed_group(false, false, true).await;
+    s.env
+        .set_settings(&json!({"allowSigningGroups":"false"}))
+        .await;
+    let a = s.enter("link", "first").await;
+    let c = fields(&s, &a).await;
+    let done = call(
+        &s,
+        &a,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{}})),
+    )
+    .await;
+    assert_eq!(done.body["step"], "done", "{}", done.body);
+    assert_eq!(
+        s.recipients(e).await[1].status,
+        signxline_core::envelope::RecipientStatus::Sent
+    );
+}
+async fn renamed_decline() {
+    let (s, e, mut g) = group(false).await;
+    let a = s.enter("link", "first").await;
+    g.members[0].name = "Anne".into();
+    let mut tx = s.env.store.begin().await.unwrap();
+    let lock = tx.change_rights(s.env.a.id).await.unwrap();
+    tx.save_signing_group(&lock, &g).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    call(&s, &a, "/decline", Some(json!({"reason":"no"}))).await;
+    assert_eq!(answer(&s, e).await["name"], "Anne");
+}
+async fn renamed_return() {
+    renamed(true).await
+}
+async fn renamed_open() {
+    renamed(false).await
+}
+async fn renamed(leave: bool) {
+    let (s, e, mut g) = group(false).await;
+    let mut a = s.enter("link", "first").await;
+    if leave {
+        call(&s, &a, "/later", Some(json!({}))).await;
+    }
+    g.members[0].name = "Anne".into();
+    let mut tx = s.env.store.begin().await.unwrap();
+    let lock = tx.change_rights(s.env.a.id).await.unwrap();
+    tx.save_signing_group(&lock, &g).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    if leave {
+        a = s.enter("link", "first").await;
+        assert_eq!(answer(&s, e).await["name"], "Anne");
+    }
+    let c = fields(&s, &a).await;
+    call(
+        &s,
+        &a,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{}})),
+    )
+    .await;
+    assert_eq!(answer(&s, e).await["name"], "Anne");
+    assert!(s.trail(e).await.iter().any(|r| r.action == "completed"
+        && matches!(&r.actor,signxline_core::audit::Actor::Recipient{name,..} if name=="Anne")));
 }
 async fn the_trail_names_who_came() {
     use signxline_core::audit::Actor;

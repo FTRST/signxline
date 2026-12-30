@@ -180,6 +180,23 @@ pub(crate) struct VisibleContent<'a> {
 }
 
 impl VisibleContent<'_> {
+    // A directory rename leaves the holder's work valid. The signed values
+    // still include the name printed at completion.
+    pub(crate) fn revision(&self, member: Option<signxline_store::MemberId>) -> [u8; 32] {
+        let mut fields = std::borrow::Cow::Borrowed(self.fields.as_slice());
+        if let Some(id) = member {
+            for (i, p) in self.fields.iter().enumerate() {
+                if matches!(
+                    p.field.kind,
+                    Kind::FullName | Kind::FirstName | Kind::LastName
+                ) {
+                    fields.to_mut()[i].field.initial = Some(Answer::Text(id.0.to_string()));
+                }
+            }
+        }
+        signxline_core::fields::content_revision(&self.hashes, &fields)
+    }
+
     pub(crate) fn require_visible(&self, id: u32) -> Result<(), Error> {
         if self.documents.iter().any(|d| d.document_id == id) {
             Ok(())
@@ -314,7 +331,8 @@ pub(crate) async fn content(
     s: Signer,
 ) -> Result<Json<Value>, Error> {
     readable(&s)?;
-    let visible = visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
+    let grant = s.writer.signer().ok_or(Error::SessionOver)?;
+    let visible = visible_content(&s.fresh, grant)?;
     let mut documents = vec![];
     for d in &visible.documents {
         let (sizes, texts) = pages(&state, &s.writer, &visible, d.document_id).await?;
@@ -331,11 +349,8 @@ pub(crate) async fn content(
         documents.push(item);
     }
     let signed = s.recipient.signed_hash.is_some();
-    let VisibleContent {
-        fields: placed,
-        hashes,
-        ..
-    } = visible;
+    let revision = hex(visible.revision(grant.member));
+    let placed = visible.fields;
     let mut adopted = json!({});
     if signed {
         for p in &placed {
@@ -352,7 +367,6 @@ pub(crate) async fn content(
             adopted[if a.initials { "initials" } else { "signature" }] = json!(a.id);
         }
     }
-    let revision = hex(signxline_core::fields::content_revision(&hashes, &placed));
     let (fields, values) = wire(&s.fresh, &placed, signed)?;
     Ok(Json(
         json!({"documents":documents,"fields":fields,"values":values,"adopted":adopted,"revision":revision}),

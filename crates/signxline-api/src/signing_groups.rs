@@ -395,10 +395,14 @@ pub(crate) fn bad_group(reason: &str) -> ApiError {
 
 pub(crate) async fn lookup(
     tx: &mut dyn Tx,
+    state: &ApiState,
     account: signxline_core::AccountId,
     id: Id,
     sending: bool,
 ) -> Result<Result<Group, &'static str>, ApiError> {
+    if !allow_signing_groups(tx, state, account).await? {
+        return Ok(Err("Signing groups are turned off."));
+    }
     Ok(
         match tx.signing_group(account, id).await.map_err(store_error)? {
             None => Err("The signing group does not exist."),
@@ -410,12 +414,13 @@ pub(crate) async fn lookup(
 
 pub(crate) async fn resolve(
     tx: &mut dyn Tx,
+    state: &ApiState,
     account: signxline_core::AccountId,
     row: &mut signxline_store::RecipientRow,
     sending: bool,
 ) -> Result<(), ApiError> {
     if let Some(place) = &mut row.group {
-        let g = lookup(tx, account, place.id, sending)
+        let g = lookup(tx, state, account, place.id, sending)
             .await?
             .map_err(bad_group)?;
         place.name = g.name;

@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { t } from "./strings.ts";
 import { ID, at, fill, held, openApp, opened, press, refused, settle, type Answer } from "./test/server.ts";
@@ -148,7 +148,7 @@ test("an error of Finish later doesn't stay at the next step", async () => {
   expect(place.querySelector(".others .error")).toBeNull();
 });
 
-test("a name with markup and a timeout link that is never followed", async () => {
+test.each([true, false])("a timeout link only after expiry (%s)", async (expired) => {
   const pair = { background: "#123", text: "#fff" };
   const brand = { name: "<b>Farm</b>", logo: false, header: pair, button: pair };
   const timeoutPage = "https://farm.example/time";
@@ -157,8 +157,13 @@ test("a name with markup and a timeout link that is never followed", async () =>
   expect(place.querySelector(".top b")).toBeNull();
   expect(document.documentElement.style.getPropertyValue("--header-bg")).toBe("#123");
   expect(place.querySelector('a[href="https://farm.example/time"]')).toBeNull();
-  await run((await import("./api.ts")).getState);
-  expect(place.querySelector('a[href="https://farm.example/time"]')).toBeTruthy();
+  if (expired) vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1201000);
+  try {
+    await run((await import("./api.ts")).getState);
+    expect(!!place.querySelector('a[href="https://farm.example/time"]')).toBe(expired);
+  } finally {
+    vi.restoreAllMocks();
+  }
   expect(replace).not.toHaveBeenCalled();
 });
 

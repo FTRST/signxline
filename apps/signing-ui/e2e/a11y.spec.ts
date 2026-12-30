@@ -120,7 +120,7 @@ test("a guest signs on the device of a host", async ({ page, server }) => {
   await expect(sign(page)).toBeVisible();
 });
 
-for (const width of [390, 1280]) {
+for (const width of [320, 390, 768, 1280]) {
   for (const colorScheme of ["light", "dark"] as const) {
     test(`brand at ${width} in ${colorScheme} mode`, async ({ page, server }) => {
       await page.setViewportSize({ width, height: 844 });

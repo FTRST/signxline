@@ -199,6 +199,8 @@ struct Delivery {
 
 #[derive(Clone, Serialize)]
 struct MailInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    members: Option<usize>,
     #[serde(skip_serializing_if = "String::is_empty")]
     name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -602,10 +604,22 @@ pub(super) async fn effects(
     let mut people: Vec<&RecipientRow> = fresh.recipients.iter().collect();
     people.sort_by_key(|r| (r.routing_order, r.recipient_id));
 
+    let mut counts = std::collections::BTreeMap::new();
+    for id in people.iter().filter_map(|r| r.group_id()) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = counts.entry(id) {
+            entry.insert(tx.mail_members(id, None).await.map_err(store_error)?.len());
+        }
+    }
     let mail = |to: Option<&RecipientRow>, kind: MailKind, when| {
         let host = to.and_then(|r| r.host.as_ref());
         let (name, email): (&str, &str) = match (to, host) {
             (None, _) => (&sender.name, &sender.email),
+            (
+                Some(RecipientRow {
+                    group: Some(group), ..
+                }),
+                _,
+            ) => (&group.name, ""),
             // The host is told of the guest's turn, the guest gets the files.
             (_, Some(h)) if kind != MailKind::Completed => (&h.name, &h.email),
             (Some(r), _) => (r.person().name, r.person().email),
@@ -618,6 +632,7 @@ pub(super) async fn effects(
             when
         };
         MailInfo {
+            members: to.and_then(RecipientRow::group_id).map(|id| counts[&id]),
             name: name.to_owned(),
             email: email.to_owned(),
             kind: named(kind),
@@ -640,7 +655,7 @@ pub(super) async fn effects(
     if fresh.envelope.status.is_open() && seal.action != Action::Resend {
         for r in &people {
             let waits = r.kind.can_act() && r.status == RecipientStatus::Created;
-            if r.group.is_none() && waits && r.client_user_id.is_none() {
+            if waits && r.client_user_id.is_none() {
                 mails.push(mail(Some(r), MailKind::Invitation, "later"));
             }
         }

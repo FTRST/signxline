@@ -24,7 +24,7 @@ const full: api.Review = {
     { id: "3", order: 2, method: "copy", subject: "Copy subject", body: "Copy message", completionCopy: true },
     { id: "2", order: 1, method: "mail", subject: "Private", body: "Two\nlines", completionCopy: true },
   ],
-  mail: [{ kind: "invitation", when: "maybe" }, { kind: "invitation", when: "soon", name: "Host" }, { name: "Jo", email: "jo@example.test", kind: "invitation", when: "now" },
+  mail: [{ name: "Team", members: 2, kind: "invitation", when: "later" }, { kind: "invitation", when: "maybe" }, { kind: "invitation", when: "soon", name: "Host" }, { name: "Jo", email: "jo@example.test", kind: "invitation", when: "now" },
     { name: "Pat", email: "pat@example.test", kind: "completed", when: "end" }],
 };
 
@@ -71,7 +71,7 @@ it("review waits for the files, then shows who is told what and when", async () 
       .toEqual(["/console/api/envelopes/a/review", "POST", '{"action":"send"}', '"1"']);
     const text = shown(root);
     for (const part of ["Your own application has to open", "Has to enter an access code", "Private", "Two\nlines", "Copy subject", "Copy message", "Within a few minutes", "Only if the rule", "lease.pdf · 1 page",
-      "Text · Jo · Page 1: This field overlaps", "Invitation: Jo", "Completed files: Pat", "Expires:", "Reminder · Jo", "1 field", "First reminder after 2 days, then every 3 days."]) expect(text).toContain(part);
+      "Text · Jo · Page 1: This field overlaps", "Invitation: Jo", "Invitation: Team (2 members)", "Completed files: Pat", "Expires:", "Reminder · Jo", "1 field", "First reminder after 2 days, then every 3 days."]) expect(text).toContain(part);
     expect(text).not.toContain("secret");
     // The editor can't change what is under review.
     expect((root.querySelector("form")!.closest("div[style]") as HTMLElement).style.display).toBe("none");

@@ -502,7 +502,7 @@ async fn apply_brand(
         && let Some(b) = tx.brand(account, id).await.map_err(store_error)?
         && !b.company.trim().is_empty()
     {
-        d.company_name = Some(b.company);
+        d.company_name = Some(b.company.trim().to_owned());
         return Ok(true);
     }
     Ok(false)

@@ -17,9 +17,9 @@ use signxline_store::{MemberId, SigningGroup};
 use time::Duration;
 
 on_both_databases! {
-    protected_download,
+    missing_member_mail, protected_download,
     a_finished_envelope_keeps_the_group,
-    the_certificate_names_signer_and_group,
+    certificate_after_return, the_certificate_names_signer_and_group,
     fields_print_the_signer,
     targets_by_kind,
     all_members_at_once,
@@ -147,6 +147,9 @@ async fn a_new_member_by_resend() {
     let (s, e, g) = setup(false).await;
     s.mails().await;
     change(&s, g, true).await;
+    s.env
+        .set_settings(&json!({"allowSigningGroups":"false"}))
+        .await;
     s.rest(
         Method::PUT,
         &format!("/envelopes/{e}?resend_envelope=true"),
@@ -159,6 +162,9 @@ async fn a_new_member_by_resend() {
 async fn a_reminder_once_for_each_member() {
     let (s, _, _) = setup(false).await;
     s.mails().await;
+    s.env
+        .set_settings(&json!({"allowSigningGroups":"false"}))
+        .await;
     for days in [1, 3] {
         s.advance(Duration::days(days));
         let now = (s.env.clock.now().unix_timestamp_nanos() / 1_000_000) as i64;
@@ -451,11 +457,58 @@ async fn a_finished_envelope_keeps_the_group() {
     }
 }
 
-async fn printed() -> (Vec<String>, String, String) {
+async fn missing_member_mail() {
     let (s, e, _) = setup(false).await;
-    finish(&s).await;
+    let guid = s.recipients(e).await[0].recipient_id_guid;
+    let mut tx = s.env.store.begin().await.unwrap();
+    let id = uuid::Uuid::new_v4();
+    tx.insert_mail(&signxline_store::MailRow {
+        notice: None,
+        carries_warning: false,
+        id,
+        to: signxline_store::MailTarget::Member(guid, MemberId(uuid::Uuid::new_v4())),
+        kind: signxline_core::mail::MailKind::Invitation,
+        status: signxline_store::MailStatus::Queued,
+    })
+    .await
+    .unwrap();
+    assert!(tx.mail_place(id).await.unwrap().is_none());
+    tx.commit().await.unwrap();
+    let mut job = s.jobs().await.remove(0);
+    job.payload["mail"] = json!(id);
+    s.deliver(&job).await.unwrap();
+    assert!(s.mailer.take().is_empty());
+}
+async fn printed(leave: bool) -> (Vec<String>, String, String) {
+    let (s, e, mut g) = setup(false).await;
+    let m = s.mails().await;
+    let mut b = s.enter("link", &token_in(&m[0])).await;
+    let mut c = fields(&s, &b).await;
+    if leave {
+        call(&s, &b, "/later", Some(json!({}))).await;
+    }
+    for member in &mut g.members {
+        member.name.push_str(" New");
+    }
+    let mut tx = s.env.store.begin().await.unwrap();
+    let lock = tx.change_rights(s.env.a.id).await.unwrap();
+    tx.save_signing_group(&lock, &g).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    if leave {
+        b = s.enter("link", &token_in(&m[0])).await;
+        c = fields(&s, &b).await;
+    }
+    let done = call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{}})),
+    )
+    .await;
+    assert_eq!(done.body["step"], "done", "{}", done.body);
     let rows = s.recipients(e).await;
     let signer = rows[0].person();
+    assert!(signer.name.ends_with(" New"));
     let mails = seal(&s, e).await;
     let m = mails.iter().find(|m| m.to == signer.email).unwrap();
     let page = open(&s, m).await;
@@ -470,14 +523,20 @@ async fn printed() -> (Vec<String>, String, String) {
         .collect();
     (pages, signer.name.to_owned(), signer.email.to_owned())
 }
+async fn certificate_after_return() {
+    certificate(true).await
+}
 async fn the_certificate_names_signer_and_group() {
-    let (pages, name, email) = printed().await;
+    certificate(false).await
+}
+async fn certificate(leave: bool) {
+    let (pages, name, email) = printed(leave).await;
     let cert = pages[1..].concat();
     assert!(cert.contains(&format!("{name} for Team")), "{cert}");
     assert!(cert.contains(&email));
 }
 async fn fields_print_the_signer() {
-    let (pages, name, email) = printed().await;
+    let (pages, name, email) = printed(false).await;
     assert!(
         pages[0].contains(&name) && pages[0].contains(&email),
         "{pages:?}"

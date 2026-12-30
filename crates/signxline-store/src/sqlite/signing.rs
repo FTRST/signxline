@@ -649,7 +649,11 @@ impl SigningTx for SqliteTx {
         if grant.member.is_some() && grant.hold.is_none() {
             return Ok(None);
         }
-        self.challenge_session(grant, idle, now).await
+        let session = self.challenge_session(grant, idle, now).await?;
+        if session.is_some() {
+            self.refresh_holder(grant).await?;
+        }
+        Ok(session)
     }
 
     async fn host_session(
@@ -1245,9 +1249,17 @@ impl SigningTx for SqliteTx {
         let (recipient, envelope, address) = match m.to {
             MailTarget::Sender(envelope) => (None, Some(envelope.to_string()), None),
             MailTarget::Member(guid, member) => {
-                let person = crate::SigningGroupTx::member(self, member)
+                let Some(sqlx::types::Json(person)) =
+                    sqlx::query_scalar::<_, sqlx::types::Json<crate::Member>>(
+                        "SELECT details FROM signing_group_member WHERE id=$1",
+                    )
+                    .bind(member.0.to_string())
+                    .fetch_optional(&mut *self.tx)
                     .await?
-                    .ok_or_else(|| missing("the member"))?;
+                else {
+                    // Removed since the list was read. The job can finish without a mail.
+                    return Ok(());
+                };
                 let guid = guid.to_string();
                 let address = address_hash(&guid, &person.email);
                 (Some(guid), None, Some(address.to_vec()))

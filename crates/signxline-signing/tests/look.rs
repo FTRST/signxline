@@ -4,7 +4,7 @@ use common::rest::{on_both_databases, on_postgres};
 use common::{signer, signing};
 use serde_json::json;
 on_both_databases! {
-    mail_prefers_the_email_logo,
+    blank_brand_company, mail_prefers_the_email_logo,
     only_a_lock_redirects,
     the_logo_needs_the_session,
     before_the_code_only_the_look,
@@ -93,6 +93,14 @@ async fn upload(s: &common::Signing, slot: &str, bytes: &[u8]) {
     assert!(status.is_success());
 }
 
+async fn blank_brand_company() {
+    let s = signing().await;
+    s.rest(Method::POST,"/brands",&json!({"brandName":"Test","brandCompany":"   ","isOverridingCompanyName":true,"isSigningDefault":true})).await;
+    s.sent(vec![signer(1, 1)]).await;
+    let mail = s.mails().await.remove(0);
+    assert!(mail.text.contains(&s.env.a.name));
+    assert!(mail.html.contains(&s.env.a.name));
+}
 async fn mail_prefers_the_email_logo() {
     let s = branded().await;
     upload(&s, "primary", GIF).await;

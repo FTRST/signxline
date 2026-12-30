@@ -53,8 +53,9 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
-- **Brands.** Give mails and the signing page your name, logo, colours, links
-  and landing pages, for one envelope, a template or the whole account.
+- **Brands.** Give mails and the signing page your name, logo and colours.
+  Add links and landing pages to the signing page. Choose a brand for one
+  envelope, a template or the whole account.
 - **Signing groups.** Send to a team, and any one member signs. Each member gets
   a link of their own, and one at a time can have the documents open. The
   certificate names the member who signed.

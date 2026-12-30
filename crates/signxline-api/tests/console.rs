@@ -6881,11 +6881,11 @@ async fn group_review() {
     let (c, s) = signed_in(&e, &app).await;
     let (status,_,v)=e.call("SigningGroups_PostSigningGroups",axum::http::Method::POST,
  &common::account_path(e.a.id,"/signing_groups"),Some(&admin),
- Some(&json!({"groups":[{"groupName":"Team","users":[{"userName":"One","email":"one@example.org"}]}]}))).await;
+ Some(&json!({"groups":[{"groupName":"Team","users":[{"userName":"One","email":"one@example.org"},{"userName":"Two","email":"two@example.org"}]}]}))).await;
     assert_eq!(status, 201, "{v}");
     let id=e.create_envelope(&token,&json!({"status":"created","emailSubject":"Review",
  "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
- "recipients":{"signers":[{"roleName":"reviewer","recipientId":"1","signingGroupId":v["groups"][0]["signingGroupId"]}]}})).await;
+ "recipients":{"signers":[{"routingOrder":"1","roleName":"reviewer","recipientId":"1","signingGroupId":v["groups"][0]["signingGroupId"]},{"recipientId":"2","routingOrder":"2","signingGroupId":v["groups"][0]["signingGroupId"]}],"carbonCopies":[{"recipientId":"3","routingOrder":"3","signingGroupId":v["groups"][0]["signingGroupId"]}]}})).await;
     assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
     let snap = console_snapshot(&app, &c, &s, id).await;
     let answer = write(
@@ -6900,4 +6900,15 @@ async fn group_review() {
     .await;
     let review: Value = serde_json::from_str(&body(answer).await).unwrap();
     assert_eq!(review["errors"], json!([]), "{review}");
+    let mut times = Vec::new();
+    for m in review["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["name"] == "Team")
+    {
+        assert_eq!(m["members"], 2, "{review}");
+        times.push(m["when"].as_str().unwrap());
+    }
+    assert_eq!(times, ["now", "later", "end", "end", "end"], "{review}");
 }
