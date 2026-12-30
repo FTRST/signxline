@@ -78,7 +78,7 @@ commits; the runs of 2026-12-30 agree:
 - Node's 17 writes one new text tab with field names in another style. The SDK drops them, so
   the tab arrives without a label or a place. signxline leaves such an item out (D-0214).
   The check for Node asks for the other values only.
-- Node's 17 sets no number, because its SDK can't. The others may.
+- No language's 17 sets the number. The signer types it, and it has to arrive.
 - C# asks for the template by name in its launcher, not in the example's function.
 
 The runs found two faults of signxline, both mended (D-0260): a role's value for a list tab

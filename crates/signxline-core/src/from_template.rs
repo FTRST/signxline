@@ -504,13 +504,15 @@ fn select_option(tab: &mut Value, item: &Value, path: &str) -> Result<(), FromTe
     let exact = options.iter().any(|o| o["value"] == value);
     let mut found = false;
     for option in options {
-        let selected = option["value"].as_str().is_some_and(|v| {
-            if exact {
-                v == value
-            } else {
-                v.eq_ignore_ascii_case(value)
-            }
-        });
+        // An empty value clears the choice, also when an option has none.
+        let selected = !value.is_empty()
+            && option["value"].as_str().is_some_and(|v| {
+                if exact {
+                    v == value
+                } else {
+                    v.eq_ignore_ascii_case(value)
+                }
+            });
         if selected && found {
             return Err(bad());
         }

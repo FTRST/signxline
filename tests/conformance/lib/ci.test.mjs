@@ -19,8 +19,9 @@ test("weekly issue accepts only known cells", () => {
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
   validate([cell, { ...cell, scenario: SCENARIOS.length, result: "not_offered" }], "node");
+  validate([{ ...cell, scenario: "settings" }], "node");
   validate([{ language: "php", scenario: "smoke", result: "pass" }], "php");
-  for (const change of [{ scenario: SCENARIOS.length + 1 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
+  for (const change of [{ scenario: SCENARIOS.length + 1 }, { scenario: "1" }, { scenario: "smoke" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
     assert.throws(() => validate([{ ...cell, ...change }], "node"));
   }
   assert.throws(() => validate([{ language: "php", scenario: 1, result: "pass" }], "php"));

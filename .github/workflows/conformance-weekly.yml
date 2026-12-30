@@ -31,15 +31,16 @@ jobs:
           import { execFileSync } from "node:child_process";
 
           // The examples in four languages, and one check of our own per SDK.
-          const COUNT = {node: 33, python: 33, java: 33, csharp: 33, php: 1, ruby: 1};
+          const COUNT = {node: 33, python: 33, java: 33, csharp: 33, php: 0, ruby: 0};
+          const own = language => COUNT[language] ? "settings" : "smoke";
 
           function validate(cells, language) {
-            if (!Array.isArray(cells) || cells.length > COUNT[language]) throw Error("invalid list");
+            if (!Array.isArray(cells) || cells.length > COUNT[language] + 1) throw Error("invalid list");
             for (const c of cells) {
               if (Object.keys(c).sort().join() !== "language,result,scenario" ||
                   c.language !== language ||
-                  (COUNT[language] === 1 ? c.scenario !== "smoke" :
-                    !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > COUNT[language]) ||
+                  (c.scenario !== own(language) &&
+                    (!Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > COUNT[language])) ||
                   !["pass","fail","not_run","faulty","not_offered"].includes(c.result)) throw Error("invalid cell");
             }
           }
@@ -56,7 +57,7 @@ jobs:
               lines.push("- " + language + " invalid report");
               continue;
             }
-            if (new Set(cells.map(c => c.scenario)).size !== COUNT[language]) lines.push("- " + language + " incomplete");
+            if (new Set(cells.map(c => c.scenario)).size !== COUNT[language] + 1) lines.push("- " + language + " incomplete");
             for (const c of cells) {
               if (!["pass","faulty","not_offered"].includes(c.result)) lines.push("- " + language + " " + c.scenario + " " + c.result);
             }

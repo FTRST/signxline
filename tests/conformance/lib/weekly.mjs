@@ -4,15 +4,16 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { CLIENTS, parsePins } from "./pins.mjs";
-import { ownProblems, verdicts } from "./results.mjs";
+import { OWN, ownProblems, verdicts } from "./results.mjs";
 
 // Only the checked result travels to the weekly issue.
 export function weeklyCells(report) {
   const cells = verdicts(report, report.pins).map(({ scenario, language, result }) => ({ scenario, language, result }));
-  for (const language of CLIENTS) {
-    if (!report.own?.some(item => item.language === language)) continue;
-    const result = ownProblems(report, [language]).length ? "fail" : "pass";
-    cells.push({ language, scenario: "smoke", result });
+  for (const [scenario, { languages }] of Object.entries(OWN)) {
+    for (const language of languages) {
+      if (!report.own?.some(own => own.check === scenario && own.language === language)) continue;
+      cells.push({ language, scenario, result: ownProblems(report, [language]).length ? "fail" : "pass" });
+    }
   }
   return cells;
 }

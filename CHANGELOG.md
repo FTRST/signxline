@@ -186,6 +186,10 @@ The desktop app has versions and releases of its own.
 
 ### Fixed
 
+- A template role's value for a list now selects that option of the template. It was
+  ignored before.
+- In an envelope from composite templates, signers get their recipient IDs before
+  carbon copies. Applications that ask for the view of recipient 1 rely on it.
 - Applications that sign people in with DocuSign's SDKs couldn't get a token, because
   signxline wanted the `redirect_uri` again when the code is exchanged. It is optional
   now, as DocuSign documents it (D-0317).

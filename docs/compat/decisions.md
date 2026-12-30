@@ -1222,7 +1222,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     may pre-select a list item (`listItems[].selected`), as the spec file's
     `listItem` allows, although the index page contradicts itself on lists.
     A list's `value` is answered as its selected item's `value`, and a sent
-    `value` is ignored. A `numberTabs` value is a decimal number, an
+    `value` is ignored, except in a template role (D-0214). A `numberTabs` value is a decimal number, an
     `emailTabs` value an address of the shape recipients have.
   - **`numericalTabs`.**
     - `numericalValue` is an optional `-`, digits either plain or in comma

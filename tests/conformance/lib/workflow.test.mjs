@@ -46,6 +46,6 @@ test("the weekly issue knows what a full run has", () => {
   const workflow = read("../../../.github/workflows/conformance-weekly.yml");
   const [, text] = workflow.match(/const COUNT = \{([^}]+)\};/);
   const count = Object.fromEntries(text.split(", ").map(pair => pair.split(": ")));
-  const expected = LANGUAGES.map(name => [name, String(SCENARIOS.length)]).concat(CLIENTS.map(name => [name, "1"]));
+  const expected = LANGUAGES.map(name => [name, String(SCENARIOS.length)]).concat(CLIENTS.map(name => [name, "0"]));
   assert.deepEqual(count, Object.fromEntries(expected));
 });
