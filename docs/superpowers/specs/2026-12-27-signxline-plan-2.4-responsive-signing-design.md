@@ -507,7 +507,10 @@ with the stored tab label, and `fields` carries that tab. A spot of another
 recipient becomes `{"other": "<kind>"}` with the template format's kind name
 (`sign`, `text`, …): the session holds only the signer's own tabs, so it
 shows what kind of field another person fills and nothing of theirs, even
-after they signed (the pages show their values). The answer is 404 for a
+after they signed. The pages don't show them either: the signing page's
+images come from the document's prepared copy, or the document itself
+before it is prepared (`read_document` in `crates/signxline-api/src/pages.rs`),
+and neither holds a signer's values. The answer is 404 for a
 document the signer can't see, one without a reflow, one whose stored
 resolved document is gone, and one where a spot of the signer has no tab at
 its place or a field of the signer on that document is at no spot (a tab
@@ -818,6 +821,61 @@ the §13 pass:
    changes many of the same files and takes the next migration number; this
    plan's migration is then probably `0029`. Rebase after both are in. #116
    is right as the follow-up.
+
+### 12.2 The maintainer's review of PR #124 (2026-12-30)
+
+The review of commit `6379d10` asked for eleven changes, with a test for
+each of the first eight. What changed:
+
+1. **Composite items** (§7, D-0245). An HTML source sent in a composite
+   template's item names only that item's recipients. `DocumentSource`
+   carries, for each new recipient ID, the IDs and roles the item gave it;
+   an ID or role the item gives two recipients is left out, so it names
+   neither and the tag is refused. The HTML is not rewritten. Test:
+   `a_composite_source_names_its_own_items_recipients`.
+2. **A list inside a heading** (§4.3, D-0241) becomes lines of the heading
+   instead of losing its text; nothing inside a heading may become a block of
+   its own. Test: `heading_keeps_every_line`.
+3. **Refused tags stay refused as fields** (§4.1, D-0241). The field branch
+   no longer skips the tag's class: `<del>`, `<sup>`, `<details>`, images and
+   unknown tags with `data-ds-type` are refused; form controls (`FORM_TAGS`)
+   still become fields. Test: `refused_tags_stay_refused_as_fields`.
+4. **Styles read as CSS reads them** (§4.3, D-0241). Comments and `;` are
+   looked for outside quoted strings and `url(…)` only. A value of
+   `display`, `visibility`, `content-visibility`, `opacity`, `font-size` or
+   `font` with a function
+   in it, or a size that is not a plain number or keyword, is refused as
+   unreadable. Test: `styles_read_as_css_reads_them`.
+5. **The text view's own styles** (§6). `<pre>` text keeps its spaces
+   (`white-space: pre-wrap` on the view; the reader already makes runs of
+   spaces one space outside `<pre>`); lists get their own markers and indent at each
+   level, since the page's style sheet resets them. Tests: `ReflowView.test.ts`
+   and the browser test `lists keep their levels, <pre> its spaces, and a wide
+   table scrolls by keyboard`.
+6. **One count per replaced document** (§4.2, D-0242). The first size check
+   of `PUT …/documents` leaves out the old size of a document an HTML source
+   replaces. Test: `put_documents_counts_a_replaced_html_document_once`.
+7. **`source: "document"` ignores the whole object** (§3, D-0242), even
+   fields of the wrong type: the object is kept raw until `source` is known.
+   Test: `a_definition_for_pages_is_ignored_whole`.
+8. **The worker's answer is checked** (§13.4 item 5, D-0242). Each field of
+   the source must be placed once with exactly one tab; otherwise the call is
+   a 500 and nothing is stored. Test:
+   `a_reply_without_a_tab_for_each_field_is_refused`.
+9. **A wide table** (§6) that scrolls sideways takes the keyboard focus and
+   is a named region ("Table, scrolls sideways") while it is wider than
+   the screen, and loses both once it fits.
+10. **The page's own words** (§6) inside the document, such as "Field for
+    another signer", carry the page's `lang` and `dir`, so a reader of a
+    Hebrew contract hears them in the page's language.
+11. **Docs.** The matrix row says a checkbox is optional unless its tag
+    says `required`; D-0243 links the public reference page and the pinned
+    schema for the `{}` answer; §6 no longer says the pages show another
+    signer's values.
+
+The migration is planned as `0030_reflow.sql`: Plan 3.1 (#121) takes 0029
+and merges first. A follow-up issue asks that the 100,000-element limit be
+counted while the document is built.
 
 ## 13. Full-spec pass (2026-12-29)
 

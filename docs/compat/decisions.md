@@ -3184,7 +3184,14 @@ explicit opt-out.
   text or set it as a subscript or superscript, and text hidden by inline
   style (`display: none`, `visibility: hidden`, zero size or opacity, the
   `font` shorthand with a zero size included, the `hidden` attribute), and
-  `value` or `type` on `<li>`, which would renumber a list. Ignore `<style>`, `<link>` and `<base>` and log their names.
+  `value` or `type` on `<li>`, which would renumber a list. A refused tag
+  stays refused when it carries a field attribute; only form controls
+  (`<input>`, `<select>`, `<textarea>`, …) become fields. An inline style is
+  read as CSS reads it: a `/*` or `;` inside a quoted string or `url(…)`
+  neither starts a comment nor ends a declaration. A style value that could
+  hide text and can't be checked, such as `calc(…)`, `var(…)` or an
+  unknown font size, is refused. A list inside a heading becomes lines of
+  the heading. Ignore `<style>`, `<link>` and `<base>` and log their names.
   `number` is a spot kind of the resolved document only.
 - **Rationale:** The signer must see what the sender wrote. Ignoring a tag
   that hides or strikes text would change what is signed.
@@ -3203,8 +3210,12 @@ explicit opt-out.
   them, `showMobileOptimizedToggle` included, asks for nothing. Ignore
   and log `displayOrder`, `displayPageNumber` and `documentGuid`. Ignore
   `source: "document"`, or no `source`, beside document bytes, as before,
-  and refuse it without them. The PDF that HTML lays out counts against the
-  document and envelope size limits like bytes sent. Every HTML read of one
+  the whole object with it, even fields of the wrong type, and refuse it
+  without them. The PDF that HTML lays out counts against the
+  document and envelope size limits like bytes sent; on `PUT …/documents`
+  a document replaced by HTML no longer counts its old size. The worker's
+  answer must place each field of the source once, with one tab; any other
+  answer is the server's fault, 500, and nothing is stored. Every HTML read of one
   call shares one `api.send_budget_secs`, as the worker work of
   `POST …/recipients` does: a read still running at its end fails its
   document with `UNABLE_TO_LOAD_DOCUMENT`, and a later read is not started.
@@ -3246,7 +3257,13 @@ explicit opt-out.
 - **Rationale:** The server keeps no native templates (D-0219). The public
   pages don't show a preview's HTML; one written from the stored layout
   shows what the signer will get and parses no sender HTML in the server.
-- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §5 and §13.3.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §5 and §13.3;
+  the public reference page
+  [EnvelopeDocumentHtmlDefinitions: get](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopedocumenthtmldefinitions/get/)
+  ("If an invalid document ID is provided, this endpoint will return a
+  200-OK response and an empty JSON body"); `docusign/OpenAPI-Specifications`
+  commit `858a3ae5`, `esignature.rest.swagger-v2.1.json`, operation
+  `ResponsiveHtml_GetEnvelopeDocumentHtmlDefinitions`, which says the same.
 
 ## D-0244: The phone-friendly view
 
@@ -3269,7 +3286,10 @@ explicit opt-out.
   signer saw. The copy's spots get the recipient IDs that Plan 2.1 gives
   the copied recipients (equal recipients of composite templates become one):
   each spot takes the ID of the recipient that holds the copied tab in its
-  place. The spots of a role left out are dropped and read as plain text.
+  place. An HTML source sent in a composite template's item names only
+  that item's recipients: a tag's recipient ID or role is matched against
+  the ID or role the item gave each recipient, without rewriting the HTML,
+  and an ID or role the item gives two recipients names neither. The spots of a role left out are dropped and read as plain text.
   The copy holds the PDF, not the HTML as sent, so it is stored as a
   `template` reflow, and its `htmlDefinitions` answer is the HTML written
   from the resolved document. A bulk send copies the resolved document with

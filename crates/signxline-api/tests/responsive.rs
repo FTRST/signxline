@@ -1332,7 +1332,10 @@ async fn a_composite_source_names_its_own_items_recipients() {
     let got = create(&e, &token, &body).await;
     assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
     // An ID the item gave two recipients names neither.
-    let mut both = item(1, "<ds-signature data-ds-recipient-id=\"1\"></ds-signature>");
+    let mut both = item(
+        1,
+        "<ds-signature data-ds-recipient-id=\"1\"></ds-signature>",
+    );
     let mut cc = person(1, 1);
     cc["name"] = json!("Copy");
     cc["email"] = json!("copy@example.test");
@@ -1345,5 +1348,9 @@ async fn a_composite_source_names_its_own_items_recipients() {
     });
     let got = create(&e, &token, &body).await;
     assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
-    assert!(got.1["message"].as_str().unwrap().contains("recipientId"), "{}", got.1);
+    assert!(
+        got.1["message"].as_str().unwrap().contains("recipientId"),
+        "{}",
+        got.1
+    );
 }

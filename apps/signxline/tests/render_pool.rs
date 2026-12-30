@@ -2286,7 +2286,6 @@ fn html_job(source: &[u8]) -> signxline_api::render::HtmlJob {
             role_name: Some("Signer".into()),
             signer: true,
             names: None,
-
         }],
         tabs: vec![],
         made_at: time::OffsetDateTime::UNIX_EPOCH,
