@@ -194,7 +194,11 @@ pub(crate) fn visible_content(f: &Fresh, grant: SessionGrant) -> Result<VisibleC
     if at.account != f.envelope.account_id
         || at.envelope != f.envelope.id
         || !f.session.as_ref().is_some_and(|s| {
-            s.id == grant.session && s.guid == at.guid && s.auth_version == at.auth_version
+            s.id == grant.session
+                && s.member == grant.member
+                && s.hold == grant.hold
+                && s.guid == at.guid
+                && s.auth_version == at.auth_version
         })
     {
         return Err(Error::SessionOver);
@@ -227,6 +231,7 @@ pub(crate) fn visible_content(f: &Fresh, grant: SessionGrant) -> Result<VisibleC
 }
 fn failed(e: pages::Failed) -> Error {
     match e {
+        pages::Failed::SessionOver => Error::SessionOver,
         pages::Failed::Busy => Error::Busy,
         pages::Failed::Api(e) => e.into(),
     }
@@ -242,12 +247,15 @@ pub(crate) async fn pages(
     let pages = pages::page_list_of(&state.api, writer.account(), grant, id)
         .await
         .map_err(failed)?;
-    let text = pages::document_text(&state.api, writer.account(), grant, id, pages.len())
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(document = id, "no text for the pages of a document");
-            vec![String::new(); pages.len()]
-        });
+    let text =
+        match pages::document_text(&state.api, writer.account(), grant, id, pages.len()).await {
+            Ok(text) => text,
+            Err(pages::Failed::SessionOver) => return Err(Error::SessionOver),
+            Err(_) => {
+                tracing::warn!(document = id, "no text for the pages of a document");
+                vec![String::new(); pages.len()]
+            }
+        };
     Ok((pages, text))
 }
 pub(crate) fn readable(s: &Signer) -> Result<(), Error> {
@@ -470,17 +478,24 @@ pub(crate) fn project(
             Kind::SignHere | Kind::InitialHere if recipient.signed_hash.is_some() => {
                 t.value.parse().ok().map(Answer::Adopted)
             }
-            Kind::FullName => text(&recipient.name),
-            Kind::FirstName => text(recipient.name.split_whitespace().next().unwrap_or_default()),
+            Kind::FullName => text(recipient.person().name),
+            Kind::FirstName => text(
+                recipient
+                    .person()
+                    .name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default(),
+            ),
             Kind::LastName => text(
                 {
-                    let mut words = recipient.name.split_whitespace();
+                    let mut words = recipient.person().name.split_whitespace();
                     words.next();
                     words.next_back()
                 }
                 .unwrap_or_default(),
             ),
-            Kind::EmailAddress => text(&recipient.email),
+            Kind::EmailAddress => text(recipient.person().email),
             Kind::DateSigned => text(&f.signing_date),
             Kind::Numerical => t
                 .props

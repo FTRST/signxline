@@ -79,7 +79,7 @@ pub use oauth::{
 pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub use signing::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
-    DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
+    DELIVER_MAIL_MAX_ATTEMPTS, Hold, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
     MailTarget, NoticeStamp, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save,
     SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
 };

@@ -46,6 +46,7 @@ use completion::*;
 use connect::*;
 use reflow::*;
 use seal::*;
+pub use signing::group_hold;
 use signing::*;
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;

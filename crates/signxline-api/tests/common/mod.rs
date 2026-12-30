@@ -1776,6 +1776,8 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
     open_recipient_view(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    enter_hold(grant:&SessionGrant,idle:StdDuration,now:OffsetDateTime)->Result<signxline_store::Hold,StoreError>;
+    challenge_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     host_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     hand_over(grant: &SessionGrant, session: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
@@ -2253,6 +2255,8 @@ pub async fn signer_writer(
     };
     tx.commit().await.unwrap();
     let grant = SessionGrant {
+        member: None,
+        hold: None,
         session: session.id,
         secret_hash,
         at,
@@ -2265,6 +2269,7 @@ pub async fn link(e: &Env, row: &RecipientRow) -> String {
     let token = random::token().expose().to_owned();
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_signing_link(&SigningLinkRow {
+        member: None,
         token_hash: random::hash(&token),
         guid: row.recipient_id_guid,
         link_version: row.link_version,

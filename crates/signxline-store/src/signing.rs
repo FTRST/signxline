@@ -4,7 +4,7 @@
 //! **Whose.** Every row belongs to a recipient by GUID, and goes with it. The
 //! account and the envelope come from the joins, never from the row.
 //!
-//! **Lock order.** The envelope, the recipient, the session, then the rest.
+//! **Lock order.** The envelope, the recipient, the member, the session, then the rest.
 //! On PostgreSQL each method that works on a session, or opens one, takes the
 //! row locks of its envelope and its recipient before it checks anything;
 //! whoever else writes the envelope takes that lock first
@@ -64,6 +64,8 @@ pub(crate) const EXPIRED_VIEW_KEPT: time::Duration = time::Duration::days(30);
 /// A link of an invitation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SigningLinkRow {
+    pub member: Option<crate::MemberId>,
+
     /// SHA-256 of the link's token.
     pub token_hash: [u8; 32],
     pub guid: RecipientIdGuid,
@@ -98,6 +100,8 @@ pub struct RecipientAt {
 /// What a transaction needs to check a session again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SessionGrant {
+    pub member: Option<crate::MemberId>,
+    pub hold: Option<u32>,
     pub session: Uuid,
     pub secret_hash: [u8; 32],
     pub at: RecipientAt,
@@ -146,6 +150,8 @@ impl fmt::Debug for RecipientViewRow {
 /// A browser that came in by a link or a view.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SigningSessionRow {
+    pub member: Option<crate::MemberId>,
+    pub hold: Option<u32>,
     /// In the API's paths; no secret.
     pub id: Uuid,
     /// SHA-256 of the cookie's secret.
@@ -379,6 +385,13 @@ impl fmt::Debug for AdoptedSignatureRow {
 /// is only ever a fault.
 #[async_trait]
 pub trait SigningTx: Send {
+    /// Admit a member after any required code, under the envelope lock.
+    async fn enter_hold(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Hold, StoreError>;
     /// Back a download code challenge with the shared attempt ledger.
     /// The hash has no corresponding wire credential.
     async fn download_challenge(
@@ -436,6 +449,15 @@ pub trait SigningTx: Send {
         now: OffsetDateTime,
     ) -> Result<ViewUse, StoreError>;
 
+    /// Check membership and the session for a code or waiting screen.
+    /// This allows a pending session. It never grants access to content.
+    async fn challenge_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<SigningSessionRow>, StoreError>;
+
     /// The session of `grant`, if it holds at `now` as
     /// [`signing_session`](Self::signing_session) says, and is the one of the
     /// whole `grant.at`. One that isn't stays as it was: a refused call is no
@@ -473,6 +495,7 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Checked, StoreError>;
+    /// Includes members waiting for a code or hold. Use granted_session for content.
     /// The session, for whoever knows only its ID and secret, if it holds at
     /// `now`: not ended, seen less than `idle` ago, no older than [`SIGNING_SESSION_MAX`], and at its recipient's
     /// `auth_version`. Moves its `last_seen_at`. Takes the row locks of the
@@ -510,6 +533,7 @@ pub trait SigningTx: Send {
         now: OffsetDateTime,
     ) -> Result<Checked, StoreError>;
 
+    /// Checks membership, without requiring or taking a hold.
     /// Counts an attempt at the access code, before the code is checked, under
     /// the recipient's lock. The fifth in a row still counts as allowed and
     /// locks the recipient for 15 minutes; after that the count starts again.
@@ -523,6 +547,7 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError>;
+    /// Only a right code tries to take the hold. Busy leaves the code accepted.
     /// Ends the open attempt `number` of the session, once, with what `check`
     /// says of its code. One compared with another hash than the attempt was
     /// given is wrong, and so is any begun [`CODE_CHECK_MAX`] ago or longer.
@@ -722,6 +747,8 @@ pub(crate) fn new_session(
     now: OffsetDateTime,
 ) -> SigningSessionRow {
     SigningSessionRow {
+        member: None,
+        hold: None,
         id,
         secret_hash,
         guid: at.guid,
@@ -745,7 +772,10 @@ pub(crate) async fn session_holds(
     idle: Duration,
     now: OffsetDateTime,
 ) -> Result<bool, StoreError> {
-    Ok(tx.granted_session(grant, idle, now).await?.is_some())
+    Ok(tx
+        .granted_session(grant, idle, now)
+        .await?
+        .is_some_and(|s| s.member.is_none() || !s.read_only))
 }
 
 /// `now` minus `idle`: a session last seen at or before it is over.
@@ -868,6 +898,170 @@ pub(crate) fn mail_from_db(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Mine { number: u32, taken_over: bool },
+    Busy,
+    Over,
+}
+
+// Both drivers have the envelope and recipient locked before looking at members.
+macro_rules! group_hold {
+    ($tx:ty, $share:literal, $stamp:path) => {
+        impl $tx {
+            // Completing a group recipient closes the other tabs, including any waiting for a code.
+            async fn close_other_tabs(&mut self, grant: &SessionGrant) -> Result<(), StoreError> {
+                if grant.member.is_some() {
+                    sqlx::query(
+                        "UPDATE signing_session SET ended_at = last_seen_at
+                         WHERE recipient_guid = $1 AND id <> $2 AND ended_at IS NULL
+                           AND EXISTS (SELECT 1 FROM recipient WHERE recipient_id_guid = $1
+                                       AND status IN ('completed','declined'))",
+                    )
+                    .bind(grant.at.guid.to_string())
+                    .bind(grant.session.to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
+                }
+                Ok(())
+            }
+
+            async fn current_member(
+                &mut self,
+                member: Option<crate::MemberId>,
+                group: Option<i64>,
+            ) -> Result<bool, StoreError> {
+                match (member, group) {
+                    (None, None) => Ok(true),
+                    (Some(m), Some(g)) => Ok(sqlx::query(concat!(
+                        "SELECT id FROM signing_group_member WHERE id=$1 AND group_id=$2",
+                        $share
+                    ))
+                    .bind(m.0.to_string())
+                    .bind(g)
+                    .fetch_optional(&mut *self.tx)
+                    .await?
+                    .is_some()),
+                    _ => Ok(false),
+                }
+            }
+
+            // Before renewing last_seen_at. A pending session can only check its code or try entry.
+            async fn valid_hold(
+                &mut self,
+                session: Uuid,
+                secret: [u8; 32],
+                expected: Option<&SessionGrant>,
+            ) -> Result<bool, StoreError> {
+                let row = sqlx::query(
+                    "SELECT s.member_id,s.hold,r.signing_group_id,
+                         (s.hold IS NULL OR (s.hold=r.hold AND s.member_id=COALESCE(r.holder_id,''))) AS current_hold
+                         FROM signing_session s JOIN recipient r ON r.recipient_id_guid=s.recipient_guid
+                         WHERE s.id=$1 AND s.secret_hash=$2",
+                )
+                .bind(session.to_string())
+                .bind(secret.to_vec())
+                .fetch_optional(&mut *self.tx)
+                .await?;
+                let Some(row) = row else { return Ok(false) };
+                let member = row
+                    .try_get::<Option<String>, _>("member_id")?
+                    .as_deref()
+                    .map(id)
+                    .transpose()?
+                    .map(crate::MemberId);
+                let hold = row
+                    .try_get::<Option<i64>, _>("hold")?
+                    .map(u32_from_db)
+                    .transpose()?;
+                if expected.is_some_and(|g| g.member != member || g.hold != hold)
+                    || !row.try_get::<bool, _>("current_hold")?
+                {
+                    return Ok(false);
+                }
+                self.current_member(member, row.try_get("signing_group_id")?)
+                    .await
+            }
+
+            async fn admit(
+                &mut self,
+                grant: &SessionGrant,
+                idle: Duration,
+                now: OffsetDateTime,
+            ) -> Result<crate::Hold, StoreError> {
+                use crate::Hold;
+                let Some(member) = grant.member else {
+                    return Ok(Hold::Over);
+                };
+                let Some((session, _)) = self
+                    .hold_session(grant.session, grant.secret_hash, Some(grant), idle, now)
+                    .await?
+                else {
+                    return Ok(Hold::Over);
+                };
+                if session.read_only || !session.access_ok {
+                    return Ok(Hold::Over);
+                }
+                let guid = grant.at.guid.to_string();
+                let row = sqlx::query(
+                    "SELECT r.hold, r.holder_id,
+                            EXISTS (SELECT 1 FROM signing_session s
+                                    JOIN signing_group_member m ON m.id = s.member_id
+                                    WHERE s.recipient_guid = r.recipient_id_guid
+                                      AND s.member_id = r.holder_id AND m.group_id = r.signing_group_id
+                                      AND s.hold = r.hold AND s.auth_version = r.auth_version
+                                      AND NOT s.read_only AND s.ended_at IS NULL
+                                      AND s.last_seen_at > $2 AND s.created_at > $3) AS busy
+                     FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+                     WHERE r.recipient_id_guid = $1 AND e.status IN ('sent','delivered')
+                       AND r.status IN ('sent','delivered')",
+                )
+                .bind(&guid)
+                .bind($stamp(idle_cutoff(now, idle)?))
+                .bind($stamp(now - SIGNING_SESSION_MAX))
+                .fetch_optional(&mut *self.tx)
+                .await?;
+                let Some(row) = row else {
+                    return Ok(Hold::Over);
+                };
+                let mut number = u32_from_db(row.try_get("hold")?)?;
+                let taken_over =
+                    row.try_get::<Option<String>, _>("holder_id")? != Some(member.0.to_string());
+                if taken_over {
+                    if row.try_get::<bool, _>("busy")? {
+                        return Ok(Hold::Busy);
+                    }
+                    number = number
+                        .checked_add(1)
+                        .ok_or_else(|| StoreError::Db("hold overflow".into()))?;
+                    let Some(person) = crate::SigningGroupTx::member(self, member).await? else {
+                        return Ok(Hold::Over);
+                    };
+                    delete_entered(&mut self.tx, grant.at.account, &guid).await?;
+                    sqlx::query(
+                        "UPDATE recipient SET hold=$1, holder_id=$2, holder_name=$3,
+                          holder_email=$4, disclosure=NULL WHERE recipient_id_guid=$5",
+                    )
+                    .bind(i64::from(number))
+                    .bind(member.0.to_string())
+                    .bind(person.name)
+                    .bind(person.email)
+                    .bind(&guid)
+                    .execute(&mut *self.tx)
+                    .await?;
+                }
+                sqlx::query("UPDATE signing_session SET hold=$1 WHERE id=$2")
+                    .bind(i64::from(number))
+                    .bind(grant.session.to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
+                Ok(Hold::Mine { number, taken_over })
+            }
+        }
+    };
+}
+pub(crate) use group_hold;
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -880,6 +1074,7 @@ mod tests {
         let hash = [171u8; 32];
         let guid = RecipientIdGuid::new();
         let link = SigningLinkRow {
+            member: None,
             token_hash: hash,
             guid,
             link_version: 1,
@@ -887,6 +1082,8 @@ mod tests {
             expires_at: at,
         };
         let grant = SessionGrant {
+            member: None,
+            hold: None,
             session: Uuid::new_v4(),
             secret_hash: hash,
             at: RecipientAt {
@@ -909,6 +1106,8 @@ mod tests {
             used_at: None,
         };
         let session = SigningSessionRow {
+            member: None,
+            hold: None,
             id: Uuid::new_v4(),
             secret_hash: hash,
             guid,

@@ -12,6 +12,7 @@ import AccessCode from "./screens/AccessCode.vue";
 import Disclosure from "./screens/Disclosure.vue";
 import Documents from "./screens/Documents.vue";
 import Ended from "./screens/Ended.vue";
+import Held from "./screens/Held.vue";
 import Hosted from "./screens/Hosted.vue";
 import Overview from "./screens/Overview.vue";
 import Problem from "./screens/Problem.vue";
@@ -21,6 +22,7 @@ import { problemText, t } from "./strings.ts";
 const { state, busy, live, start, leave, draft } = useSession();
 
 const screens: Partial<Record<Step, Component>> = {
+  held: Held,
   access_code: AccessCode,
   locked: AccessCode,
   disclosure: Disclosure,

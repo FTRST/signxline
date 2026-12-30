@@ -125,10 +125,12 @@ impl Visit {
             && signer(&writer, fresh)?.disclosure.is_none()
         {
             let langs = preferred_languages(headers);
-            Some(
-                disclosure::preferred(&state.api, writer.account(), fresh.envelope.brand, &langs)
-                    .await?,
-            )
+            let mut tx = member_tx(state, &writer).await?;
+            let shown =
+                disclosure::preferred(&mut *tx, writer.account(), fresh.envelope.brand, &langs)
+                    .await?;
+            tx.rollback().await.map_err(fault)?;
+            Some(shown)
         } else {
             None
         };
@@ -136,7 +138,7 @@ impl Visit {
         let key = match &view {
             SignerView::Envelope(f) => f.envelope.brand,
             _ => {
-                let mut tx = state.api.store.begin().await.map_err(fault)?;
+                let mut tx = member_tx(state, &writer).await?;
                 let row = tx
                     .get_envelope(
                         account,
@@ -151,7 +153,7 @@ impl Visit {
             }
         };
         let brand = if let Some(key) = key {
-            let mut tx = state.api.store.begin().await.map_err(fault)?;
+            let mut tx = member_tx(state, &writer).await?;
             let brand = tx.brand(account, key).await.map_err(fault)?;
             tx.rollback().await.map_err(fault)?;
             brand.map(Box::new)
@@ -171,6 +173,7 @@ impl Visit {
     pub(crate) async fn state(&self, state: &SigningState) -> Result<State, SigningError> {
         let only = |step| self.only(step, state);
         let fresh = match &self.view {
+            SignerView::Held => return Ok(State::only(Step::Held, state.api.session_idle)),
             SignerView::Waiting => return Ok(only(Step::Waiting)),
             SignerView::AccessCode { locked_until: None } => return Ok(only(Step::AccessCode)),
             SignerView::AccessCode {
@@ -239,15 +242,20 @@ impl Visit {
                 without_text: None,
             };
             if step == Step::Overview {
-                item.pages = signxline_api::pages::page_list_of(
+                item.pages = match signxline_api::pages::page_list_of(
                     &state.api,
                     self.writer.account(),
                     grant,
                     doc.document_id,
                 )
                 .await
-                .ok()
-                .map(|p| p.len());
+                {
+                    Ok(p) => Some(p.len()),
+                    Err(signxline_api::pages::Failed::SessionOver) => {
+                        return Err(SigningError::SessionOver);
+                    }
+                    Err(_) => None,
+                };
             }
             listed.push(item);
         }
@@ -286,6 +294,19 @@ impl Visit {
         out
     }
 
+    pub(crate) async fn retry(
+        self,
+        state: &SigningState,
+        headers: &HeaderMap,
+    ) -> Result<Self, SigningError> {
+        if !matches!(self.view, SignerView::Held) {
+            return Ok(self);
+        }
+        let grant = self.writer.signer().ok_or(SigningError::SessionOver)?;
+        let writer = entry::retry_hold(&state.api, grant).await?;
+        Self::of(state, writer, headers).await
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         matches!(self.view, SignerView::Host(..))
     }
@@ -312,7 +333,7 @@ impl Visit {
     }
 
     async fn sender(&self, state: &SigningState) -> Result<Sender, SigningError> {
-        let mut tx = state.api.store.begin().await.map_err(fault)?;
+        let mut tx = member_tx(state, &self.writer).await?;
         let user = tx
             .get_user(self.writer.viewer().owner)
             .await
@@ -352,7 +373,7 @@ impl Visit {
                 locked_until: Some(_),
             } if event == "access_code_failed" => {
                 // A guest can be challenged before their identity step.
-                let mut tx = state.api.store.begin().await.map_err(fault)?;
+                let mut tx = member_tx(state, &self.writer).await?;
                 let rows = tx
                     .recipients(
                         grant.at.account,
@@ -552,7 +573,7 @@ pub(crate) async fn logo(
         return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
     };
     let account = visit.writer.account();
-    let mut tx = state.api.store.begin().await.map_err(fault)?;
+    let mut tx = member_tx(&state, &visit.writer).await?;
     let meta = tx
         .get_blob_meta(account.id, image.blob)
         .await
@@ -575,4 +596,30 @@ pub(crate) async fn logo(
         bytes,
     )
         .into_response())
+}
+
+// Extra reads after extraction (including branding before the code).
+pub(crate) async fn member_tx<'a>(
+    state: &'a SigningState,
+    writer: &Writer,
+) -> Result<Box<dyn signxline_store::Tx + 'a>, SigningError> {
+    let mut tx = state.api.store.begin().await.map_err(fault)?;
+    if let Some(g) = writer.signer()
+        && g.member.is_some()
+    {
+        let now = state.api.oauth.clock.now();
+        let idle = state.api.session_idle;
+        if g.hold.is_some() {
+            tx.granted_session(&g, idle, now)
+                .await
+                .map_err(fault)?
+                .ok_or(SigningError::SessionOver)?;
+        } else {
+            tx.challenge_session(&g, idle, now)
+                .await
+                .map_err(fault)?
+                .ok_or(SigningError::SessionOver)?;
+        }
+    }
+    Ok(tx)
 }

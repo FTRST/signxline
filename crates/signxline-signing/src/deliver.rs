@@ -572,6 +572,7 @@ async fn link(
 ) -> Result<String, JobFailure> {
     let token = random::token();
     let row = SigningLinkRow {
+        member: None,
         token_hash: random::hash(token.expose()),
         guid: to.recipient_id_guid,
         link_version: to.link_version,

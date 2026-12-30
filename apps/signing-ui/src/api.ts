@@ -6,6 +6,7 @@ import { ref } from "vue";
 export type Step =
   // The server's.
   | "waiting"
+  | "held"
   | "host_presence"
   | "guest_identity"
   | "returned"

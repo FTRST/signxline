@@ -13,6 +13,7 @@ const leaving = [t("later"), t("decline"), t("help")];
 
 // What the page shows at each step: its heading, and its buttons.
 test.each([
+  ["held", t("held.title"), [t("waiting.again")]],
   ["waiting", t("waiting.title"), [t("waiting.again")]],
   ["access_code", t("code.title"), [t("continue")]],
   ["locked", t("locked.title"), [t("retry")]],
@@ -170,4 +171,13 @@ test("the close link appears on the last screen", async () => {
   expect(link()).toBeNull();
   await run(async () => at("done", { brand }));
   expect(link()?.textContent).toBe("<Return>");
+});
+
+test("a waiting member can retry without entering the code again", async () => {
+  const { place, calls } = await openApp(LINK, opened(at("held")), { body: at("held") }, { body: at("overview") });
+  await press(place, t("waiting.again"));
+  expect(place.querySelector('[role="alert"]')?.textContent).toBe(t("held.still"));
+  await press(place, t("waiting.again"));
+  expect(heading(place)?.textContent).toBe(t("overview.title"));
+  expect(calls).toHaveLength(3);
 });

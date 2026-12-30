@@ -871,7 +871,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
@@ -1010,10 +1010,18 @@ fn reflow_binds(reflow: Option<(&crate::ReflowSettings, &[u8])>) -> ReflowBinds 
 fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
         group: match r.try_get::<Option<i64>, _>("signing_group_id")? {
-            Some(id) => Some(crate::GroupPlace {
-                id: crate::SigningGroupId(id),
+            Some(group) => Some(crate::GroupPlace {
+                id: crate::SigningGroupId(group),
                 name: r.try_get("signing_group_name")?,
                 hold: u32_from_db(r.try_get("hold")?)?,
+                holder: match r.try_get::<Option<String>, _>("holder_id")? {
+                    Some(key) => Some(crate::Member {
+                        id: crate::MemberId(id(&key)?),
+                        name: r.try_get("holder_name")?,
+                        email: r.try_get("holder_email")?,
+                    }),
+                    None => None,
+                },
                 ..Default::default()
             }),
             None => None,
@@ -3403,6 +3411,9 @@ impl Tx for PgTx {
         kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        // A sender can have read the disclosure before a takeover.
+        // Only a row from the same hold can supply it.
+        let hold = r.group.as_ref().map(|g| i64::from(g.hold));
         let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let done = visible_query(
             format!(
@@ -3413,13 +3424,18 @@ impl Tx for PgTx {
                     delivered_at = $17, completed_at = $18, declined_at = $19,
                     delivery_ip = $21, signing_ip = $22, user_agent = $23,
                     decline_reason = $24, signed_hash = $25,
-                    disclosure = CASE WHEN name = $8 AND {SAME_WAY_IN} THEN $26 END,
+                    disclosure = CASE WHEN name = $8 AND {SAME_WAY_IN} THEN
+                        CASE WHEN signing_group_id IS NULL OR hold = $34 THEN $26 ELSE disclosure END
+                    END,
                     auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                     link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
                     host_user_id = $27, host_name = $28, host_email = $29, role_name = $30,
                     template_required = $31, signing_group_id=$32, signing_group_name=$33,
+                    holder_id = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_id END,
+                    holder_name = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_name END,
+                    holder_email = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_email END,
                     handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                     guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
                  WHERE envelope_id = $2 AND recipient_id = $20
@@ -3459,6 +3475,7 @@ impl Tx for PgTx {
         .bind(r.template_required)
         .bind(r.group_id().map(|id| id.0))
         .bind(r.group.as_ref().map(|g| &g.name))
+        .bind(hold)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {

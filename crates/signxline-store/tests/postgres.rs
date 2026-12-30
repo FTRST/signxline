@@ -948,3 +948,12 @@ async fn brand_scope() {
     storetest::brand_scope(Arc::new(PgStore::open(&url).await.unwrap())).await;
     drop_schema(&base, &schema).await;
 }
+
+#[tokio::test]
+async fn group_hold() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::group_hold(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}

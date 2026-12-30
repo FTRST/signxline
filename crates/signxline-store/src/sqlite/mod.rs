@@ -931,7 +931,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
@@ -1053,10 +1053,18 @@ fn reflow_settings(r: &SqliteRow) -> Result<Option<crate::ReflowSettings>, Store
 fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
         group: match r.try_get::<Option<i64>, _>("signing_group_id")? {
-            Some(id) => Some(crate::GroupPlace {
-                id: crate::SigningGroupId(id),
+            Some(group) => Some(crate::GroupPlace {
+                id: crate::SigningGroupId(group),
                 name: r.try_get("signing_group_name")?,
                 hold: u32_from_db(r.try_get("hold")?)?,
+                holder: match r.try_get::<Option<String>, _>("holder_id")? {
+                    Some(key) => Some(crate::Member {
+                        id: crate::MemberId(id(&key)?),
+                        name: r.try_get("holder_name")?,
+                        email: r.try_get("holder_email")?,
+                    }),
+                    None => None,
+                },
                 ..Default::default()
             }),
             None => None,
@@ -3379,6 +3387,9 @@ impl Tx for SqliteTx {
         kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        // A sender can have read the disclosure before a takeover.
+        // Only a row from the same hold can supply it.
+        let hold = r.group.as_ref().map(|g| i64::from(g.hold));
         let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE recipient SET
@@ -3388,7 +3399,9 @@ impl Tx for SqliteTx {
                 signed_hash = ?, name = new.name, email = new.email,
                 client_user_id = new.client_user_id, access_code_hash = new.access_code_hash,
                 disclosure = CASE WHEN recipient.name = new.name AND {SAME_WAY_IN}
-                                  THEN new.disclosure END,
+                    THEN CASE WHEN recipient.signing_group_id IS NULL OR recipient.hold = new.hold
+                              THEN new.disclosure ELSE recipient.disclosure END
+                END,
                 auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                 link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                 code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
@@ -3396,11 +3409,14 @@ impl Tx for SqliteTx {
                 host_user_id = new.host_user_id, host_name = new.host_name,
                 host_email = new.host_email, role_name = new.role_name,
                 template_required = new.template_required, signing_group_id=new.signing_group_id, signing_group_name=new.signing_group_name,
+                    holder_id = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_id END,
+                    holder_name = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_name END,
+                    holder_email = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_email END,
                 handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                 guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
                           ? AS disclosure, ? AS host_user_id, ? AS host_name,
-                          ? AS host_email, ? AS role_name, ? AS template_required, ? AS signing_group_id, ? AS signing_group_name) new
+                          ? AS host_email, ? AS role_name, ? AS template_required, ? AS signing_group_id, ? AS signing_group_name, ? AS hold) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -3430,6 +3446,7 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
         .bind(r.template_required).bind(r.group_id().map(|id|id.0)).bind(r.group.as_ref().map(|g|&g.name))
+        .bind(hold)
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer, kind)

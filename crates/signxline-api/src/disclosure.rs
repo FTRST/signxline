@@ -408,12 +408,11 @@ fn query_lang(query: Result<Query<LangQuery>, QueryRejection>) -> Result<String,
 
 /// Try the browser's languages in preference order before falling back to English.
 pub async fn preferred(
-    state: &ApiState,
+    tx: &mut dyn signxline_store::Tx,
     account: &signxline_store::Account,
     brand: Option<signxline_store::BrandId>,
     langs: &[String],
 ) -> Result<Shown, ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut result = placeholder();
     for lang in langs.iter().map(String::as_str).chain([EN]) {
@@ -427,8 +426,8 @@ pub async fn preferred(
             break;
         }
     }
-    let shown = effective(&mut *tx, account, brand, result).await?;
-    tx.rollback().await.map_err(store_error)?;
+    let shown = effective(tx, account, brand, result).await?;
+
     Ok(shown)
 }
 

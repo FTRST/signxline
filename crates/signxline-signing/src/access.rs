@@ -38,6 +38,14 @@ pub(crate) async fn access_code(
     }
     let writer = visit.writer;
     let entry = check(&state, peer, writer.clone(), body).await?;
+    let writer = if entry == CodeEntry::Right
+        && let Some(g) = writer.signer()
+        && g.member.is_some()
+    {
+        signxline_api::entry::resume(&state.api, g.session, g.secret_hash).await?
+    } else {
+        writer
+    };
     let now = Visit::of(&state, writer, &headers)
         .await?
         .state(&state)

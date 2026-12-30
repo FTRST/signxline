@@ -186,6 +186,8 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
             // cookie digest and no signing secret is minted or returned.
             let session_id = Uuid::from_bytes(std::array::from_fn(|i| hash[i]));
             let grant = SessionGrant {
+                member: None,
+                hold: None,
                 session: session_id,
                 // A NUL cannot appear in an HTTP Cookie header.
                 secret_hash: random::hash(&format!("download\0{session_id}")),

@@ -122,10 +122,13 @@ pub fn router(state: Arc<SigningState>) -> Router {
 
 /// `GET /signing/api/sessions/{id}`: the state. It counts as activity.
 async fn look(
+    headers: axum::http::HeaderMap,
     Shared(state): Shared<Arc<SigningState>>,
     visit: Visit,
 ) -> Result<Json<State>, SigningError> {
-    Ok(Json(visit.state(&state).await?))
+    Ok(Json(
+        visit.retry(&state, &headers).await?.state(&state).await?,
+    ))
 }
 
 async fn own_host(Shared(state): Shared<Arc<SigningState>>, req: Request, next: Next) -> Response {

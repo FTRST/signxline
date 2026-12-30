@@ -487,6 +487,7 @@ pub struct Fresh {
 /// What a signer may be told, by the first steps of the spec's table (Plan 1.5
 /// spec §6). Until they have given the code, nothing of the envelope is in it.
 pub enum SignerView {
+    Held,
     /// It isn't their turn: someone was put before them.
     Waiting,
     /// The session has not given the access code.
@@ -671,6 +672,25 @@ impl Fresh {
         };
         let tx = target.state.store.begin().await.map_err(store_error)?;
         let mut tx = crate::timers::enter(tx, target.state, &grant.at).await?;
+        if grant.member.is_some() && grant.hold.is_none() {
+            let session = tx
+                .challenge_session(grant, target.state.session_idle, target.now)
+                .await
+                .map_err(store_error)?
+                .ok_or(WriteError::SessionOver)?;
+            let view = if session.access_ok {
+                SignerView::Held
+            } else {
+                SignerView::AccessCode {
+                    locked_until: tx
+                        .code_locked_until(&grant.at, target.now)
+                        .await
+                        .map_err(store_error)?,
+                }
+            };
+            tx.commit().await.map_err(store_error)?;
+            return Ok(view);
+        }
         if check_host(&mut *tx, target, grant).await? {
             let fresh = Fresh::read_held(&mut *tx, target).await?;
             let row = signer_row(&fresh, grant)?;
@@ -2798,15 +2818,7 @@ async fn write_people(
                 guid: row.recipient_id_guid,
                 auth_version: row.auth_version,
             };
-            for adoption in tx.adopted_signatures(&at).await.map_err(store_error)? {
-                if let Some(meta) = tx
-                    .get_blob_meta(account, adoption.blob)
-                    .await
-                    .map_err(store_error)?
-                {
-                    images.push(meta);
-                }
-            }
+            images.extend(adopted_images(tx, &at).await?);
             if !removed {
                 continue;
             }
@@ -2818,6 +2830,29 @@ async fn write_people(
         }
     }
     write_recipients(tx, target, gone, recipients).await?;
+    without_row(tx, account, images).await
+}
+
+/// The images of the signatures a recipient has adopted.
+pub(crate) async fn adopted_images(
+    tx: &mut (dyn Tx + '_),
+    at: &RecipientAt,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    let mut images = Vec::new();
+    for adoption in tx.adopted_signatures(at).await.map_err(store_error)? {
+        let meta = tx.get_blob_meta(at.account, adoption.blob).await;
+        images.extend(meta.map_err(store_error)?);
+    }
+    Ok(images)
+}
+
+/// Those of `images` that the store has dropped. Their files may go once the
+/// transaction is committed.
+pub(crate) async fn without_row(
+    tx: &mut (dyn Tx + '_),
+    account: signxline_core::AccountId,
+    images: Vec<BlobMeta>,
+) -> Result<Vec<BlobMeta>, ApiError> {
     let mut discard = Vec::new();
     for meta in images {
         if tx

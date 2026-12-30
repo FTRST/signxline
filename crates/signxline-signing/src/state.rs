@@ -115,6 +115,7 @@ pub struct SigningState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
+    Held,
     Waiting,
     Later,
     /// The host of a guest is asked whether the guest is there.

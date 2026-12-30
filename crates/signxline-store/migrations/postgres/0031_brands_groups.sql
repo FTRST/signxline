@@ -42,3 +42,9 @@ ALTER TABLE recipient ADD COLUMN holder_email TEXT;
 ALTER TABLE recipient ADD COLUMN signing_group_users JSONB;
 CREATE INDEX recipient_signing_group ON recipient(signing_group_id)
     WHERE signing_group_id IS NOT NULL;
+
+ALTER TABLE signing_link ADD COLUMN member_id TEXT;
+ALTER TABLE signing_session ADD COLUMN member_id TEXT;
+ALTER TABLE signing_session ADD COLUMN hold BIGINT;
+CREATE INDEX signing_session_hold ON signing_session(recipient_guid, hold)
+    WHERE hold IS NOT NULL AND ended_at IS NULL;

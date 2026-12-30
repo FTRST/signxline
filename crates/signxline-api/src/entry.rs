@@ -17,8 +17,8 @@ use signxline_core::envelope::{Action, Effect, RecipientStatus, apply};
 use signxline_core::{Secret, UserId};
 use signxline_oauth::random;
 use signxline_store::{
-    Checked, CodeAttempt, CodeLock, LinkUse, LostCode, LostCodes, RecipientAt, RecipientRow,
-    RecipientViewRow, SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
+    BlobMeta, Checked, CodeAttempt, CodeLock, LinkUse, LostCode, LostCodes, RecipientAt,
+    RecipientRow, RecipientViewRow, SessionGrant, Settled, SigningSessionRow, Tx, ViewUse, Viewer,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -31,7 +31,7 @@ use crate::error::{ApiError, unfinished};
 use crate::state::ApiState;
 use crate::views::return_to;
 use crate::write::{
-    Barred, Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_host,
+    self, Barred, Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_host,
     check_session,
 };
 
@@ -96,7 +96,7 @@ pub async fn open(
     };
     tx = crate::timers::enter(tx, state, &place).await?;
     let now = now_millis(&*state.oauth.clock);
-    let (action, session, at, view) = match door {
+    let (action, mut session, at, view) = match door {
         Door::Link => {
             let used = tx.open_signing_link(token, id, hash, now).await;
             match used.map_err(store_error)? {
@@ -114,11 +114,14 @@ pub async fn open(
             }
         }
     };
-    let grant = SessionGrant {
+    let mut grant = SessionGrant {
+        member: session.member,
+        hold: session.hold,
         session: id,
         secret_hash: hash,
         at,
     };
+    let discard = admit(&mut *tx, state, &mut session, &mut grant, now).await?;
     let writer = signer(&mut *tx, grant, session.host).await?;
     let target = Target {
         kind: signxline_store::EnvelopeKind::Envelope,
@@ -130,6 +133,7 @@ pub async fn open(
     };
     record(&mut *tx, &target, &at, action, []).await?;
     commit(tx).await?;
+    crate::intake::discard(&state.blobs, &discard).await;
     Ok(Opening::Opened(Box::new(Opened {
         session,
         secret,
@@ -145,6 +149,49 @@ pub async fn resume(
     id: Uuid,
     secret_hash: [u8; 32],
 ) -> Result<Writer, WriteError> {
+    resume_session(state, id, secret_hash, false).await
+}
+
+/// Lets a member in who has given the code, if there is one and nobody of the
+/// group is at work. Returns the signature images of the former holder that
+/// are no longer needed, to be deleted after the commit.
+async fn admit(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    session: &mut SigningSessionRow,
+    grant: &mut SessionGrant,
+    now: OffsetDateTime,
+) -> Result<Vec<BlobMeta>, WriteError> {
+    if session.member.is_some() && session.hold.is_none() && session.access_ok {
+        let images = write::adopted_images(tx, &grant.at).await?;
+        match tx
+            .enter_hold(grant, state.session_idle, now)
+            .await
+            .map_err(store_error)?
+        {
+            signxline_store::Hold::Mine { number, .. } => {
+                grant.hold = Some(number);
+                session.hold = grant.hold;
+                return Ok(write::without_row(tx, grant.at.account, images).await?);
+            }
+            signxline_store::Hold::Busy => {}
+            signxline_store::Hold::Over => return Err(WriteError::SessionOver),
+        }
+    }
+    Ok(vec![])
+}
+
+/// Only a check of the waiting screen retries admission.
+pub async fn retry_hold(state: &ApiState, grant: SessionGrant) -> Result<Writer, WriteError> {
+    resume_session(state, grant.session, grant.secret_hash, true).await
+}
+
+async fn resume_session(
+    state: &ApiState,
+    id: Uuid,
+    secret_hash: [u8; 32],
+    retry: bool,
+) -> Result<Writer, WriteError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let (_, place) = tx
         .session_for_redirect(id, secret_hash)
@@ -154,17 +201,25 @@ pub async fn resume(
     tx = crate::timers::enter(tx, state, &place).await?;
     let now = now_millis(&*state.oauth.clock);
     let held = tx.signing_session(id, secret_hash, state.session_idle, now);
-    let (session, at) = held
+    let (mut session, at) = held
         .await
         .map_err(store_error)?
         .ok_or(WriteError::SessionOver)?;
-    let grant = SessionGrant {
+    let mut grant = SessionGrant {
+        member: session.member,
+        hold: session.hold,
         session: id,
         secret_hash,
         at,
     };
+    let discard = if retry {
+        admit(&mut *tx, state, &mut session, &mut grant, now).await?
+    } else {
+        vec![]
+    };
     let writer = signer(&mut *tx, grant, session.host).await?;
     commit(tx).await?;
+    crate::intake::discard(&state.blobs, &discard).await;
     Ok(writer)
 }
 
@@ -234,7 +289,15 @@ async fn try_code(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     tx = crate::timers::require_live(tx, state, &grant.at).await?;
     target.stamp();
-    check_session(&mut *tx, &target, &grant).await?;
+    // A code challenge precedes admission. begin_code_attempt checks it again.
+    if grant.member.is_some() {
+        tx.challenge_session(&grant, idle, target.now)
+            .await
+            .map_err(store_error)?
+            .ok_or(WriteError::SessionOver)?;
+    } else {
+        check_session(&mut *tx, &target, &grant).await?;
+    }
     settle_lost(&mut *tx, state, &grant.at, target.now).await?;
     let attempt = tx.begin_code_attempt(&grant, idle, target.now).await;
     let attempt = attempt.map_err(store_error)?;
@@ -250,8 +313,15 @@ async fn try_code(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     tx = crate::timers::require_live(tx, state, &grant.at).await?;
     target.stamp();
+    let images = if grant.member.is_some() {
+        write::adopted_images(&mut *tx, &grant.at).await?
+    } else {
+        vec![]
+    };
     let settled = tx.settle_code_attempt(&grant, idle, target.now, number, &check);
     let settled = settled.await.map_err(store_error)?;
+    // The right code can take the place over from another member.
+    let discard = write::without_row(&mut *tx, grant.at.account, images).await?;
     let at = &grant.at;
     match settled {
         Settled::Right => record(&mut *tx, &target, at, "access_code_accepted", []).await?,
@@ -268,6 +338,7 @@ async fn try_code(
         tell_lock(&mut *tx, &target, &grant.at, lock.clone()).await?;
     }
     commit(tx).await?;
+    crate::intake::discard(&state.blobs, &discard).await;
     match settled {
         Settled::Right => Ok(CodeEntry::Right),
         // Refused: the check took so long that the attempt has counted as
@@ -484,6 +555,8 @@ pub async fn hand_over(
         None => None,
     };
     let grant = SessionGrant {
+        member: session.member,
+        hold: session.hold,
         session: id,
         secret_hash: hash,
         at,

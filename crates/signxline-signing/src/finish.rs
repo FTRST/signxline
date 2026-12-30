@@ -199,14 +199,14 @@ async fn decide(
     let target = Target::new(&state.api, &s.writer, s.fresh.envelope.id, ip.clone());
     use signxline_oauth::random;
     let secret = random::token();
-    let (problem, own) = write_envelope(&target, Retry::Fresh, |f| {
+    let (problem, own, ended) = write_envelope(&target, Retry::Fresh, |f| {
         let unchanged = |value| {
             Ok(Change::new(
                 Transition {
                     state: f.state(),
                     effects: vec![],
                 },
-                (value, false),
+                (value, false, false),
             ))
         };
         let mut recipient = f
@@ -258,11 +258,14 @@ async fn decide(
                 },
             )
             .own_copy;
-        let mut change = Change::new(next, (None, own));
+        let ended = s.session.member.is_some() && !own;
+        let mut change = Change::new(next, (None, own, ended));
         change.signing = Some(SigningChange {
             recipient,
             session: if own {
                 SessionChange::OwnCopy(random::hash(secret.expose()))
+            } else if ended {
+                SessionChange::End
             } else {
                 SessionChange::Keep
             },
@@ -295,6 +298,20 @@ async fn decide(
                 Json(done),
             )
                 .into_response())
+        }
+        None if ended => {
+            // All tabs ended in the decision transaction.
+            let (step, page) = if decision.is_ok() {
+                (Step::Done, signxline_store::LandingPage::Completed)
+            } else {
+                (Step::Declined, signxline_store::LandingPage::Decline)
+            };
+            let mut done = State::only(step, state.api.session_idle);
+            if let Some(brand) = s.brand {
+                done.brand = Some(crate::brand::page(&brand, &s.writer.account().name, true));
+                done.redirect = brand.landing_pages.get(&page).cloned();
+            }
+            Ok(Json(done).into_response())
         }
         None => Ok(Json(
             Visit::of(&state, s.writer, &headers)

@@ -854,3 +854,13 @@ async fn brand_scope() {
     );
     storetest::brand_scope(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
 }
+
+#[tokio::test]
+async fn group_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("group_hold.db").display()
+    );
+    storetest::group_hold(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}

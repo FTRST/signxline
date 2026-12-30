@@ -60,7 +60,7 @@ pub(crate) async fn reflow(
         Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
     };
     let envelope = &s.fresh.envelope;
-    let mut tx = state.api.store.begin().await.map_err(fault)?;
+    let mut tx = crate::session::member_tx(&state, &s.writer).await?;
     let stored = tx
         .document_reflow(
             envelope.account_id,

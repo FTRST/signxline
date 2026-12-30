@@ -146,3 +146,18 @@ for (const width of [390, 1280]) {
     });
   }
 }
+
+for (const width of [320, 390, 768, 1280]) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test(`held at ${width} in ${colorScheme} mode`, async ({ page, server }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.emulateMedia({ colorScheme });
+      await page.route(/\/signing\/api\/sessions$/, route => route.fulfill({
+        json: { id: "00000000-0000-4000-8000-000000000001", state: { step: "held", idleSeconds: 1200 } },
+      }));
+      await page.goto(await (await server.send({ text: true })).mail());
+      await expect(button(page, "Check again")).toBeVisible();
+      await audit(page);
+    });
+  }
+}

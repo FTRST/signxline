@@ -54,7 +54,7 @@ function show(next: State) {
     }
   }
   const retryable = next.step === "problem" && ["offline", "too_many", "fault"].includes(next.problem ?? "");
-  const terminal = !LIVE.includes(next.step) && !["checking", "waiting", "locked"].includes(next.step)
+  const terminal = !LIVE.includes(next.step) && !["checking", "held", "waiting", "locked"].includes(next.step)
     && !retryable;
   if (draft.size && (terminal || next.redirect)) {
     destination = next.redirect;
