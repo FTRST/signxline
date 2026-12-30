@@ -408,7 +408,63 @@ pub(crate) fn activation_link(
     )))
 }
 
+use signxline_oauth::signup;
 impl MailHandler {
+    async fn signup(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        use signxline_oauth::{Clock, SystemClock, random};
+        if !app.config.signup.enabled {
+            return Ok(());
+        }
+        let (email, token) = signup::read_job(&app.keys, &job.kind, &job.payload)
+            .ok_or_else(|| JobError::Permanent("Invalid sign-up job".into()))?;
+        let retry = |_: StoreError| JobError::Retry("Cannot read sign-up".into());
+        let now = SystemClock.now();
+        if job.kind == signup::REQUEST {
+            return signup::prepare(&*app.store, &app.keys, &app.config.signup, &email, now)
+                .await
+                .map_err(retry);
+        }
+        let url = app
+            .config
+            .oauth_url
+            .as_ref()
+            .ok_or_else(|| JobError::Permanent("Missing oauth_url".into()))?;
+        let mut tx = app.store.begin().await.map_err(retry)?;
+        let user = tx.find_user_by_email(&email).await.map_err(retry)?;
+        let link = if let Some(token) = &token {
+            if user.is_some()
+                || !tx
+                    .signup(random::hash(token.expose()))
+                    .await
+                    .map_err(retry)?
+                    .is_some_and(|row| {
+                        row.used_at.is_none() && row.expires_at > now && row.email == email
+                    })
+            {
+                return Ok(());
+            }
+            format!("{url}oauth/signup/finish#{}", token.expose())
+        } else {
+            if !user.is_some_and(|u| u.status == signxline_store::UserStatus::Active) {
+                return Ok(());
+            }
+            format!("{url}console/login")
+        };
+        tx.rollback().await.map_err(retry)?;
+        let message = signxline_mail::signup(
+            &email,
+            &link,
+            token.is_none(),
+            self.mailer.message_id(job.id.0),
+        );
+        self.mailer.send(&message).await.map_err(|e| match e {
+            signxline_mail::MailError::Retry(_) => {
+                JobError::Retry("Sign-up delivery failed".into())
+            }
+            _ => JobError::Permanent("Sign-up delivery failed".into()),
+        })
+    }
+
     async fn invite(&self, app: &App, job: &Job) -> Result<(), JobError> {
         use signxline_oauth::{Clock, SystemClock, activate, random};
         let nonce = job.payload["nonce"]
@@ -455,6 +511,9 @@ impl JobHandler for MailHandler {
             return entry::phone::run(&self.state.api, job)
                 .await
                 .map_err(job_error);
+        }
+        if matches!(job.kind.as_str(), signup::REQUEST | signup::MAIL) {
+            return self.signup(app, job).await;
         }
         if job.kind == signxline_store::INVITATION_KIND {
             return self.invite(app, job).await;
@@ -528,6 +587,7 @@ impl JobHandler for MailHandler {
             return;
         }
         if job.kind == entry::phone::EXPIRE
+            || matches!(job.kind.as_str(), signup::REQUEST | signup::MAIL)
             || job.kind == signxline_store::INVITATION_KIND
             || job.kind == signxline_store::AUTHORIZATION_KIND
         {
@@ -608,6 +668,8 @@ pub fn mail_handlers(app: &App) -> anyhow::Result<HashMap<&'static str, Arc<dyn 
         (entry::phone::EXPIRE, handler.clone()),
         (DELIVER_MAIL_KIND, handler.clone()),
         (signxline_store::AUTHORIZATION_KIND, handler.clone()),
+        (signup::REQUEST, handler.clone()),
+        (signup::MAIL, handler.clone()),
         (signxline_store::INVITATION_KIND, handler),
     ]))
 }

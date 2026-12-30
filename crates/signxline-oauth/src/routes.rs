@@ -47,6 +47,7 @@ pub const PATHS: [&str; 10] = [
 /// method: another host gets `404` with an empty body, never a `405` with
 /// an `Allow` header (axum adds that header outside a route's layers).
 pub fn router(state: Arc<OAuthState>) -> Router {
+    let signup = state.signup.enabled;
     let enabled = state.oidc.is_some();
     let guarded = Router::new()
         .fallback_service(inner(state.clone()))
@@ -55,6 +56,11 @@ pub fn router(state: Arc<OAuthState>) -> Router {
         .into_service::<Body>();
     PATHS
         .iter()
+        .chain(
+            ["/oauth/signup", "/oauth/signup/finish"]
+                .iter()
+                .filter(|_| signup),
+        )
         .chain(crate::oidc::PATHS.iter().filter(|_| enabled))
         .fold(Router::new(), |router, path| {
             router.route_service(path, guarded.clone())
@@ -64,6 +70,14 @@ pub fn router(state: Arc<OAuthState>) -> Router {
 /// The OAuth routes by method, without the host check.
 fn inner(state: Arc<OAuthState>) -> Router {
     crate::oidc::routes(&state)
+        .route(
+            "/oauth/signup",
+            get(crate::signup::start).post(crate::signup::request),
+        )
+        .route(
+            "/oauth/signup/finish",
+            get(crate::signup::open).post(crate::signup::finish),
+        )
         .route(
             "/oauth/activate",
             get(crate::activate::start).post(crate::activate::submit),

@@ -124,6 +124,7 @@ async fn env_limits(dev_http: bool, limits: LimitsConfig) -> Env {
     tx.commit().await.unwrap();
 
     let state = OAuthState {
+        signup: Default::default(),
         oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
@@ -2554,7 +2555,16 @@ fn oidc_get(path: &str, cookie: &str) -> Request<Body> {
 #[tokio::test]
 async fn oidc_disabled() {
     let e = env().await;
-    for path in ["/oauth/oidc/start", "/oauth/oidc/callback"] {
+    let key = add_key(&e, "test", &[REDIRECT], true).await;
+    let login = send(&e.app, get_auth(&params(key, &[]), &[])).await;
+    assert!(login.body.contains("Sign in"));
+    assert!(!login.body.contains("/oauth/signup"));
+    for path in [
+        "/oauth/oidc/start",
+        "/oauth/oidc/callback",
+        "/oauth/signup",
+        "/oauth/signup/finish",
+    ] {
         assert_eq!(send(&e.app, oidc_get(path, "")).await.status, 404);
     }
 }
@@ -2567,11 +2577,130 @@ mod federation {
         testing::{ID, ISSUER, Provider},
     };
     async fn setup() -> (Env, Provider) {
+        configured(false).await
+    }
+    #[tokio::test]
+    async fn signup_provider() {
+        for case in ["verified", "missing", "wrong", "linked", "expired"] {
+            let (e, p) = configured(true).await;
+            let link = random::token();
+            let mut tx = e.store.begin().await.unwrap();
+            tx.insert_signup(&signxline_store::Signup {
+                id: Uuid::new_v4(),
+                email: "User@example.org".into(),
+                token_hash: random::hash(link.expose()),
+                created_at: t0(),
+                expires_at: t0() + Duration::days(1),
+                used_at: None,
+                provider: None,
+            })
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            match case {
+                "linked" => {
+                    let u = add_user(&e, "other@example.org", None, UserStatus::Active).await;
+                    let mut tx = e.store.begin().await.unwrap();
+                    assert!(
+                        tx.insert_identity(&signxline_store::Identity {
+                            issuer: ISSUER.into(),
+                            subject: "user".into(),
+                            user_id: u.id,
+                            linked_at: t0()
+                        })
+                        .await
+                        .unwrap()
+                    );
+                    tx.commit().await.unwrap();
+                }
+                "missing" => p.edit(|s| {
+                    s.claims.as_object_mut().unwrap().remove("email_verified");
+                }),
+                "wrong" => p.edit(|s| s.claims["email"] = json!("other@example.org")),
+                _ => {}
+            }
+            let path = "/oauth/signup/finish";
+            let first = send(&e.app, oidc_get(path, "")).await;
+            let cookie = set_cookies(&first)[0].split(';').next().unwrap();
+            let review = send(
+                &e.app,
+                post_form(
+                    path,
+                    &[
+                        ("csrf", &hidden(&first.body, "csrf")),
+                        ("link", link.expose()),
+                    ],
+                    &[cookie],
+                ),
+            )
+            .await;
+            assert!(!review.body.contains("Choose a password"));
+            let pre = pre_cookie(&e, &cookie_value(&review, pre_name(true)));
+            let id = review
+                .body
+                .split("request_id=")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let callback = attempt(&e, &p, &pre, id).await;
+            let page = send(&e.app, oidc_get(&callback, &pre)).await;
+            assert!(
+                e.store
+                    .begin()
+                    .await
+                    .unwrap()
+                    .find_user_by_email("user@example.org")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            if case == "linked" {
+                assert!(page.body.contains("already have"));
+                continue;
+            }
+            if matches!(case, "missing" | "wrong") {
+                assert!(page.body.contains("must verify"));
+                continue;
+            }
+            let csrf = hidden(&page.body, "csrf");
+            let form = [
+                ("csrf", csrf.as_str()),
+                ("create", "true"),
+                ("provider", "true"),
+                ("name", "Ada"),
+                ("account", "Test"),
+            ];
+            if case == "expired" {
+                e.clock.advance(Duration::minutes(10))
+            }
+            let result = send(&e.app, post_form(path, &form, &[&pre])).await;
+            if case == "expired" {
+                assert!(result.body.contains("no longer valid"));
+                continue;
+            }
+            assert!(result.body.contains("account is ready"), "{}", result.body);
+            let mut tx = e.store.begin().await.unwrap();
+            let u = tx
+                .find_user_by_email("user@example.org")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(u.password_hash.is_none());
+            assert_eq!(
+                tx.identity(ISSUER, "user").await.unwrap().unwrap().user_id,
+                u.id
+            );
+        }
+    }
+    async fn configured(signup: bool) -> (Env, Provider) {
         let mut e = env().await;
         let p = Provider::default();
         let clock: Arc<dyn Clock> = e.clock.clone();
         let config = OidcConfig {
             name: "Test".into(),
+            password_login: !signup,
             issuer: ISSUER.into(),
             client_id: ID.into(),
             client_secret: Some(Secret("secret".into())),
@@ -2580,6 +2709,11 @@ mod federation {
         .check(false, Some(&"https://auth.example".parse().unwrap()))
         .unwrap();
         let state = Arc::new(OAuthState {
+            signup: signxline_oauth::signup::Config {
+                enabled: signup,
+                quotas: Some(Default::default()),
+                ..Default::default()
+            },
             oidc: Some(Arc::new(config)),
             store: e.store.clone(),
             keyring: e.ring.clone(),

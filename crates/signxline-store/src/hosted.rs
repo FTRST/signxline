@@ -122,6 +122,7 @@ pub trait HostedTx: Send {
     async fn insert_signup(&mut self, row: &Signup) -> Result<(), StoreError>;
     /// Used and expired links are visible until cleanup.
     async fn signup(&mut self, token_hash: [u8; 32]) -> Result<Option<Signup>, StoreError>;
+    /// Locks the row until the transaction ends.
     async fn signup_by_id(&mut self, id: Uuid) -> Result<Option<Signup>, StoreError>;
     async fn set_signup_provider(
         &mut self,
@@ -450,7 +451,7 @@ macro_rules! hosted_tx {
                 }
 
                 async fn signup_by_id(&mut self, id: Uuid) -> Result<Option<Signup>, StoreError> {
-                    sqlx::query("SELECT * FROM signup WHERE id=$1")
+                    sqlx::query(concat!("SELECT * FROM signup WHERE id=$1",$lock))
                         .bind(id.to_string())
                         .fetch_optional(&mut *self.tx)
                         .await?
@@ -502,6 +503,10 @@ macro_rules! hosted_tx {
 
                 async fn cleanup_signups(&mut self, now: OffsetDateTime) -> Result<(), StoreError> {
                     let now = now.to_offset(UtcOffset::UTC);
+                    sqlx::query("UPDATE signup SET issuer=NULL,subject=NULL,binding=NULL,provider_expires_at=NULL WHERE provider_expires_at<=$1")
+                        .bind($stamp(now))
+                        .execute(&mut *self.tx)
+                        .await?;
                     sqlx::query("DELETE FROM signup WHERE created_at<=$1")
                         .bind($stamp(now - time::Duration::days(7)))
                         .execute(&mut *self.tx)

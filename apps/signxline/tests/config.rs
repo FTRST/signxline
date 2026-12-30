@@ -951,3 +951,21 @@ fn kms_sources_and_endpoints() {
         Ok(())
     });
 }
+
+#[test]
+fn signup_loads() {
+    Jail::expect_with(|jail| {
+        assert!(!load_config(None).unwrap().signup.enabled);
+        for quotas in ["{}", "{users: 0, envelopes_per_month: 20}"] {
+            jail.create_file("signup.yaml",&format!("signup:\n  enabled: true\n  quotas: {quotas}\n  blocked_domains: [example.org]\n"))?;
+            let signup = load_config(Some("signup.yaml".as_ref())).unwrap().signup;
+            assert!(signup.enabled);
+            assert_eq!(signup.per_day, 100);
+            assert_eq!(signup.blocked_domains, ["example.org"]);
+            let q = signup.quotas.unwrap();
+            assert_eq!(q.users, (quotas != "{}").then_some(0));
+            assert_eq!(q.envelopes_per_month, (quotas != "{}").then_some(20));
+        }
+        Ok(())
+    });
+}

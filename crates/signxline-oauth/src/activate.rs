@@ -24,7 +24,7 @@ use signxline_core::{UserId, password_rules::PasswordRules};
 use signxline_store::{AccountChange, Invitation, StoreError, User, UserStatus};
 use std::{net::SocketAddr, sync::Arc};
 
-const SCRIPT: &str = "if(location.hash){document.getElementById('link').value=location.hash.slice(1);history.replaceState(null,'',location.pathname);document.forms[0].requestSubmit()}";
+pub(crate) const SCRIPT: &str = "if(location.hash){document.getElementById('link').value=location.hash.slice(1);history.replaceState(null,'',location.pathname);document.forms[0].requestSubmit()}";
 
 fn limit(state: &OAuthState, peer: SocketAddr) -> Result<(), PageError> {
     state

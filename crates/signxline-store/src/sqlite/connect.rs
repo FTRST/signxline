@@ -622,7 +622,7 @@ impl ConnectTx for SqliteTx {
         .execute(&mut *self.tx)
         .await?;
         sqlx::query(
-            "DELETE FROM job WHERE (kind LIKE 'connect.%' OR kind IN ('invite_user','authorization_mail')) AND status IN ('done', 'failed')
+            "DELETE FROM job WHERE (kind LIKE 'connect.%' OR kind IN ('invite_user','authorization_mail','signup_request','signup_mail')) AND status IN ('done', 'failed')
                 AND run_at < ?1",
         )
         .bind(millis(before))

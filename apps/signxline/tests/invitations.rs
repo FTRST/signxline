@@ -125,3 +125,89 @@ async fn check_mail(pg: Option<String>) {
     }
     assert_eq!(seen[0], seen[1]);
 }
+
+#[tokio::test]
+async fn sqlite_signup_mail() {
+    signup_mail(None).await;
+}
+#[tokio::test]
+async fn postgres_signup_mail() {
+    let Some(pg) = common::PgSchema::new().await else {
+        return;
+    };
+    signup_mail(Some(pg.url())).await;
+    pg.drop().await;
+}
+async fn signup_mail(pg: Option<String>) {
+    use signxline_oauth::{Clock, SystemClock, random, signup};
+    let e = rest(|config| {
+        config.oauth_url = Some("https://localhost:9443".parse().unwrap());
+        config.signup.enabled = true;
+        config.signup.quotas = Some(Default::default());
+        if let Some(url) = pg {
+            config.store.url = url
+        }
+    })
+    .await;
+    let app = &e.app;
+    let handlers = mail_handlers(app).unwrap();
+    let dir = &app.config.email.as_ref().unwrap().dir;
+    for (email, known) in [("new@example.test", false), ("admin@example.test", true)] {
+        signup::prepare(
+            &*app.store,
+            &app.keys,
+            &app.config.signup,
+            email,
+            SystemClock.now(),
+        )
+        .await
+        .unwrap();
+        let jobs = app
+            .store
+            .claim_jobs("test", &[signup::MAIL], 10, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        handlers[signup::MAIL].run(app, &jobs[0]).await.unwrap();
+        let path = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        let message = eml::Eml::parse(&fs::read_to_string(&path).unwrap());
+        fs::remove_file(path).unwrap();
+        assert!(message.header("to").contains(email));
+        for part in ["text/plain", "text/html"] {
+            let body = message.part(part);
+            if known {
+                assert!(body.contains("already have"));
+                assert!(body.contains("https://localhost:9443/console/login"));
+                assert!(!body.contains("signup/finish"));
+            } else {
+                assert!(body.contains("https://localhost:9443/oauth/signup/finish#"));
+            }
+        }
+        if !known {
+            let plain = message.part("text/plain");
+            let token = plain
+                .split_once("/finish#")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert_eq!(token.len(), 43);
+            assert!(message.part("text/html").contains(token));
+            assert!(
+                app.store
+                    .begin()
+                    .await
+                    .unwrap()
+                    .signup(random::hash(token))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        app.store
+            .complete_job(jobs[0].id, jobs[0].lease.as_deref().unwrap())
+            .await
+            .unwrap();
+    }
+}

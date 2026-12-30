@@ -31,13 +31,14 @@ use time::{Duration, OffsetDateTime};
 use crate::random;
 use crate::state::OAuthState;
 
-/// The period every limit is counted over: a limit of `n` allows `n`
+/// The usual period (an hour for sign-up): a limit of `n` allows `n`
 /// requests at once, then one more every `WINDOW / n`.
 pub const WINDOW: Duration = Duration::minutes(1);
 
 /// What a bucket limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
+    SignupIp,
     ActivationIp,
     /// Sign-in attempts at one email address, by [`email_bucket`], from
     /// browsers without a valid device cookie for that address.
@@ -108,9 +109,17 @@ impl Buckets {
     }
 }
 
+impl Kind {
+    fn window(self) -> Duration {
+        match self {
+            Self::SignupIp => Duration::hours(1),
+            _ => WINDOW,
+        }
+    }
+}
 impl Limiter {
     /// Takes one request at `now` from the bucket of `kind` and `key`, which
-    /// holds `per_minute` requests and refills at `per_minute` a minute.
+    /// holds `per_minute` requests and refills over the kind’s window.
     /// Refused, with nothing taken, when the bucket is empty: the error says
     /// how long until it holds one again. A limit of `0` refuses every
     /// request with a wait of a [`WINDOW`] (fail closed). A clock that goes
@@ -146,7 +155,7 @@ impl Limiter {
         if per_minute == 0 {
             return;
         }
-        let interval = WINDOW / per_minute;
+        let interval = kind.window() / per_minute;
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         buckets.prune(now);
         let slot = (kind, key.to_owned());
@@ -169,12 +178,13 @@ impl Limiter {
         take: bool,
     ) -> Result<(), RetryAfter> {
         if per_minute == 0 {
-            return Err(RetryAfter::ceil(WINDOW));
+            return Err(RetryAfter::ceil(kind.window()));
         }
         // One request every `interval`; `tolerance` is how far ahead of the
         // clock a bucket may be and still hold one request.
-        let interval = WINDOW / per_minute;
-        let tolerance = WINDOW - interval;
+        let window = kind.window();
+        let interval = window / per_minute;
+        let tolerance = window - interval;
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         buckets.prune(now);
         let slot = (kind, key.to_owned());
@@ -187,7 +197,7 @@ impl Limiter {
             return Err(RetryAfter::ceil(ahead - tolerance));
         }
         let Some(next) = full_at.checked_add(interval) else {
-            return Err(RetryAfter::ceil(WINDOW));
+            return Err(RetryAfter::ceil(kind.window()));
         };
         if take {
             buckets.full_at.insert(slot, next);
@@ -333,6 +343,22 @@ mod tests {
         for i in 0..n {
             assert_eq!(l.check(Kind::LoginIp, key, n, at), Ok(()), "{key}: {i}");
         }
+    }
+
+    #[test]
+    fn signup_refills_over_an_hour() {
+        let limiter = Limiter::default();
+        for _ in 0..5 {
+            assert_eq!(limiter.check(Kind::SignupIp, "a", 5, t0()), Ok(()));
+        }
+        assert_eq!(
+            limiter.check(Kind::SignupIp, "a", 5, t0()),
+            Err(RetryAfter(720))
+        );
+        assert_eq!(
+            limiter.check(Kind::SignupIp, "a", 5, t0() + Duration::minutes(12)),
+            Ok(())
+        );
     }
 
     #[test]
