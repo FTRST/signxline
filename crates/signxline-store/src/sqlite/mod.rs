@@ -468,9 +468,10 @@ impl Store for SqliteStore {
         per_lane: u32,
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError> {
-        let now = millis(OffsetDateTime::now_utc());
         let _turn = self.turn().await?;
         let mut tx = self.pool.begin_with(BEGIN).await?;
+        // After the wait, so that the lease has its whole length.
+        let now = millis(OffsetDateTime::now_utc());
         sqlx::query(
             "UPDATE job SET status = 'failed', locked_by = NULL, locked_until = NULL,
                 last_error = ?
@@ -523,8 +524,8 @@ impl Store for SqliteStore {
     }
 
     async fn heartbeat(&self, id: JobId, token: &str, lease: Duration) -> Result<(), StoreError> {
-        let until = millis(OffsetDateTime::now_utc()) + lease_millis(lease)?;
         let _turn = self.turn().await?;
+        let until = millis(OffsetDateTime::now_utc()) + lease_millis(lease)?;
         let done = sqlx::query(
             "UPDATE job SET locked_until = ?
              WHERE id = ? AND locked_by = ? AND status = 'running'",
@@ -5317,26 +5318,23 @@ mod tests {
     async fn writers_queue_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}/q.db?mode=rwc", dir.path().display());
-        let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+        let store = SqliteStore::open(&url).await.unwrap();
         store.migrate().await.unwrap();
         let first = store.begin().await.unwrap();
-        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut tasks = Vec::new();
-        for i in 0..20 {
-            let (store, order) = (store.clone(), order.clone());
-            tasks.push(tokio::spawn(async move {
-                let tx = store.begin().await.unwrap();
-                order.lock().unwrap().push(i);
-                tx.rollback().await.unwrap();
-            }));
-            // One thread runs all of this test: now the task is in the queue.
-            tokio::task::yield_now().await;
+        let mut waiting: Vec<_> = (0..20).map(|_| store.begin()).collect();
+        // The first look puts each in the queue.
+        let mut look = std::task::Context::from_waker(std::task::Waker::noop());
+        for turn in &mut waiting {
+            assert!(turn.as_mut().poll(&mut look).is_pending());
         }
         first.rollback().await.unwrap();
-        for task in tasks {
-            task.await.unwrap();
+        // Only the front one can get in, so each of the others still waits.
+        while !waiting.is_empty() {
+            for later in waiting.iter_mut().skip(1) {
+                assert!(later.as_mut().poll(&mut look).is_pending());
+            }
+            waiting.remove(0).await.unwrap().rollback().await.unwrap();
         }
-        assert_eq!(*order.lock().unwrap(), (0..20).collect::<Vec<_>>());
     }
 
     /// A migration waits longer for the lock than a write may. A cancelled one
