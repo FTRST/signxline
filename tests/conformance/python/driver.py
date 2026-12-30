@@ -39,6 +39,10 @@ def read(controller):
     return {"data": plain(controller.worker(controller.get_args()))}
 
 
+def branded(controller):
+    return {"envelopeId": controller.worker(controller.get_args()).envelope_id}
+
+
 def embedded(controller, given):
     args = controller.get_args()
     # The page would name itself.
@@ -222,6 +226,9 @@ SCENARIOS = {
     "31": lambda given: embedded(example("eg013_add_doc_to_template").Eg013AddDocToTemplateController, given),
     "32": lambda given: embedded(example("eg017_set_template_tab_values").Eg017SetTemplateTabValuesController, given),
     "33": responsive,
+    "34": lambda _: read(example("eg028_brand_creating").Eg028BrandCreatingController),
+    "35": lambda _: branded(example("eg029_brands_apply_to_envelope").Eg029BrandsApplyToEnvelopeController),
+    "36": lambda _: branded(example("eg030_brands_apply_to_template").Eg030BrandsApplyToTemplateController),
     "24": lambda _: read(example("eg024_permissions_creating").Eg024PermissionsCreatingController),
     "25": lambda _: read(example("eg025_permissions_set_user_group").Eg025PermissionsSetUserGroupController),
     "26": change_setting,
@@ -277,6 +284,9 @@ def main(scenario, text):
         raise RuntimeError(f"no driver for scenario {scenario}")
     given = json.loads(text)
     form = {
+        "brand_name": given.get("brandName"),
+        "default_language": given.get("defaultBrandLanguage"),
+        "brand": given.get("brandId"),
         "signer_email": given["signer"]["email"],
         "signer_name": given["signer"]["name"],
         "cc_email": given["copy"]["email"],

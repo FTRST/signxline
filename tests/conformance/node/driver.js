@@ -41,6 +41,35 @@ function pair({ signer, second }) {
 }
 
 const SCENARIOS = {
+  34: ({ session }, { brandName, defaultBrandLanguage }) =>
+    read(example('createBrand').createBrand({ ...session, brandName, defaultBrandLanguage })),
+  35: async ({ session, signer }, { brandId }) =>
+    made(await example('applyBrandToEnvelope').applyBrandToEnvelope({
+      ...session, envelopeArgs: { ...signer, brandId, status: 'sent', doc2File: DOCX, doc3File: PDF },
+    })),
+  36: async ({ session }, { signer, copy, brandId, templateId }) =>
+    made(await example('applyBrandToTemplate').applyBrandToTemplate({
+      ...session, brandId, templateId, templateRoles: [{ ...signer, roleName: 'signer' }, { ...copy, roleName: 'cc' }],
+    })),
+  groups: async ({ session: { basePath, accessToken, accountId } }, { users, document }) => {
+    const { ApiClient, SigningGroupsApi, EnvelopesApi } = require('docusign-esign');
+    const client = new ApiClient();
+    client.setBasePath(basePath);
+    client.addDefaultHeader('Authorization', `Bearer ${accessToken}`);
+    const { groups } = await new SigningGroupsApi(client).createList(accountId, {
+      signingGroupInformation: { groups: [{ groupName: 'Conformance group', users }] },
+    });
+    const signingGroupId = groups[0].signingGroupId;
+    if (!signingGroupId) throw new Error('missing signing group ID');
+    const tabs = { signHereTabs: [{ anchorString: 'Sign here', documentId: '1', anchorYOffset: '25' }] };
+    const { envelopeId } = await new EnvelopesApi(client).createEnvelope(accountId, {
+      envelopeDefinition: {
+        emailSubject: 'Group signature', documents: [document], status: 'sent',
+        recipients: { signers: [{ recipientId: '1', signingGroupId, tabs }] },
+      },
+    });
+    return { envelopeId, data: { signingGroupId } };
+  },
   29: ({ session }) => read(example('createTemplate').createTemplate({
     ...session, templateName: 'Example Signer and CC template v2', docFile: demo('World_Wide_Corp_fields.pdf'),
   })),
@@ -206,6 +235,11 @@ async function main([scenario, text]) {
 main(process.argv.slice(2)).then(
   (answer) => console.log(JSON.stringify(answer)),
   (error) => {
+    if (process.argv[2] === "groups") {
+      console.log(JSON.stringify({ error: "signing group request failed" }));
+      process.exitCode = 1;
+      return;
+    }
     const { status, data, body } = error.response ?? {};
     const said = status ? `: ${status} ${JSON.stringify(data ?? body)}` : '';
     console.log(JSON.stringify({ error: `${error.message}${said}` }));

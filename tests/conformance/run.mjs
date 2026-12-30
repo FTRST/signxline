@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <number, settings or smoke>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <number, settings, groups or smoke>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -15,7 +15,7 @@
 // what `prepare` fetches (.cache here).
 //
 // A run leaves its report, with a log for each cell that ran, in `report` in the
-// cache. The report keeps our own checks, `settings` and `smoke`,
+// cache. The report keeps our own checks, `settings`, `groups` and `smoke`,
 // apart from the examples. Only a full run of the pins can populate the release matrix.
 // Exit status: 0 for success, 1 for failure, 2 if unable to start, 3 if incomplete.
 

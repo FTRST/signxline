@@ -91,6 +91,9 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
 
 - Plan 3.2 adds users, groups, permission profiles and shared access to
   the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
+- Plan 3.3 (brands and signing groups) is built, for the API. A brand puts your name,
+  logo and colours on mails and the signing page. An envelope can go to a group, of
+  which any one member signs.
 - Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
   codes, types of fields, password rules, and custom fields of the account. There
   is no page for it yet.

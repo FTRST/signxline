@@ -229,6 +229,8 @@ async function settings(call, api) {
 }
 
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if ([34, 35, 36].includes(number)) return brands(number, call, api, made, browser);
+  if (number === "groups") return signingGroup(call, api, browser);
   if ([29, 30, 31, 32, 33].includes(number)) return templates(number, call, api, made, browser, language, returnUrl);
   if (number === 28) return sharedAccess(call, api, browser, language);
   if (number >= 24 && number <= 27) return profiles(number, call, api, language);
@@ -269,6 +271,12 @@ export async function runScenario(number, call, api, made, browser, returnUrl = 
 // What a driver answered: the last line it printed. `status` is how it ended.
 export function answerOf(stdout, status, scenario) {
   const line = stdout.trim().split("\n").at(-1);
+  if (scenario === "groups") {
+    let result;
+    try { result = JSON.parse(line); } catch { /* Keep member details out of diagnostics. */ }
+    if (status || result?.error || !result?.envelopeId) throw new Error("signing group driver failed");
+    return result;
+  }
   if (scenario === 22 || scenario === 23) {
     // Even malformed output can contain a working ticket.
     let result;
@@ -805,6 +813,71 @@ function expectedPlaces(language) {
     at("radioGroup", ["radio1", "white"], 142, 384), at("radioGroup", ["radio1", "red"], 74, 384),
     at("radioGroup", ["radio1", "blue"], 220, 384),
   ].sort();
+}
+
+async function brands(number, call, api, made, browser) {
+  const name = "Conformance " + randomBytes(6).toString("hex");
+  if (number === 34) {
+    const input = { brandName: name, defaultBrandLanguage: "en" };
+    const { data } = await call(input);
+    const brandId = data?.brands?.[0]?.brandId;
+    if (!brandId) throw new Error("missing brand ID");
+    const stored = await api.get("/brands/" + brandId);
+    same("brand", pick(["brandId", ...Object.keys(input)])(stored), { brandId, ...input });
+    return { brandId, brandName: name };
+  }
+
+  const signer = { ...PEOPLE.signer, email: `brand${number}@example.test` };
+  const copy = { ...PEOPLE.copy, email: "brandcopy@example.test" };
+  let brandId, since;
+  if (number === 35) {
+    brandId = made.brandId;
+    // The mail names the account unless the brand supplies a company.
+    await api.put("/brands/" + brandId, { brandCompany: made.brandName, isOverridingCompanyName: "true" });
+    since = await browser("snapshot");
+  } else {
+    // Use 29's template and a fresh brand so 36 can run without 34.
+    const result = await api.post("/brands", { brandName: name, defaultBrandLanguage: "en" });
+    brandId = result.brands?.[0]?.brandId;
+    if (!brandId) throw new Error("missing brand ID");
+  }
+  const { envelopeId } = await call({ signer, copy, brandId, templateId: made.templateId });
+  if (!envelopeId) throw new Error("missing envelope ID");
+  const path = "/envelopes/" + envelopeId;
+  const stored = await api.get(path);
+  same("brand", stored.brandId, brandId);
+  same("status", stored.status, "sent");
+  if (number === 35) {
+    checkLink(await browser("invitation", { since, to: signer.email, company: made.brandName }), false);
+  } else {
+    const people = await api.get(path + "/recipients?include_tabs=true");
+    same("template tabs", placements(templateRoles(people, { signer, cc: copy })), placements(made.tabs));
+  }
+}
+
+async function signingGroup(call, api, browser) {
+  const users = [1, 2].map(i => ({ userName: "Member " + i, email: `member${i}@example.test` }));
+  const since = await browser("snapshot");
+  const { envelopeId, data } = await call({ users, document: pdf("1", "Sign here") });
+  if (!envelopeId || !data?.signingGroupId) throw new Error("missing envelope or group ID");
+  const links = [];
+  for (const { email } of users) {
+    const url = await browser("invitation", { since, to: email });
+    checkLink(url, false);
+    links.push(url);
+  }
+  same("distinct invitations", links[0] !== links[1], true);
+  const answer = await browser("sign", { url: links[0], expect: { name: users[0].userName } });
+  same("finished", answer.finished, true);
+  same("second member refused", (await browser("closed", { url: links[1] })).refused, true);
+  const path = "/envelopes/" + envelopeId;
+  await completed(api, path);
+  const { signers } = await api.get(path + "/recipients");
+  same("one signer", signers?.length, 1);
+  const [person] = signers;
+  same("group", person.signingGroupId, data.signingGroupId);
+  same("status", person.status, "completed");
+  same("acting member", person.name === users[0].userName && person.email === users[0].email, true);
 }
 
 async function createTemplate(call, api, language) {

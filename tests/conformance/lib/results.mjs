@@ -44,6 +44,7 @@ export const SCENARIOS = [
   "Delete a permission profile", "Shared access (example 43, web app not run)",
   "Create a template", "Use a template", "Add a document to a template",
   "Set template tab values", "Responsive signing with formulas",
+  "Create a brand", "Apply a brand to an envelope", "Apply a brand to a template",
 ];
 // Rows in the last published matrix. New scenarios come after them.
 export const PUBLISHED = 33;
@@ -51,10 +52,11 @@ const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
 export const OWN = {
   settings: { title: "Account settings (signxline's own check)", languages: LANGUAGES },
+  groups: { title: "Signing groups (signxline's own check)", languages: ["node"] },
   smoke: { title: "SDK smoke test", languages: CLIENTS },
 };
 // The scenario whose envelope or template each of these uses.
-export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15, 30: 29, 31: 29, 32: 29 };
+export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15, 30: 29, 31: 29, 32: 29, 35: 34, 36: 29 };
 // Examples with upstream tests, and those repeated for both seal levels.
 const SUITE = [1, 2, 10];
 const SIGNED = [1, 2, 10, 11];
@@ -261,9 +263,9 @@ function cellProblems(report, languages) {
 }
 
 // What is wrong with our own checks in these languages: each once, and passed.
-export function ownProblems(report, languages) {
+export function ownProblems(report, languages, only) {
   return Object.entries(OWN).flatMap(([check, { title, languages: supported }]) => languages.flatMap((language) => {
-    if (!supported.includes(language)) return [];
+    if ((only && only !== check) || !supported.includes(language)) return [];
     const found = list(report.own).filter((own) => own?.check === check && own?.language === language);
     const [own] = found;
     const passed = found.length === 1 && own.result === "pass" && list(own.runs).length === 1 &&
