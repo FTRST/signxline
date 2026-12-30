@@ -110,13 +110,13 @@ pub(crate) async fn totp_step(
     let new = LoginSession {
         session_hash: random::hash(new_id.expose()),
         user_id: user,
-        created_at: now,
+        created_at: flow.session.created_at,
         expires_at: flow.session.expires_at,
         totp_passed: true,
         totp_failures: 0,
     };
     let request_hash = random::hash(&request_id);
-    match pass(&*state.store, user, step, old, &new, request_hash).await {
+    match pass(&state, user, step, old, &new, request_hash).await {
         Err(e) => server_error("store", &e).into_response(),
         Ok(Pass::Used) => {
             // A step accepted before: a wrong code.
@@ -159,14 +159,14 @@ enum Pass {
 /// user's email address. Rolled back unless all of it holds (a user gone
 /// since the flow was read counts as `Gone`).
 async fn pass(
-    store: &dyn Store,
+    state: &crate::OAuthState,
     user: UserId,
     step: u64,
     old: [u8; 32],
     new: &LoginSession,
     request_hash: [u8; 32],
 ) -> Result<Pass, StoreError> {
-    let mut tx = store.begin().await?;
+    let mut tx = state.store.begin().await?;
     if !tx.accept_totp_step(user, step).await? {
         tx.rollback().await?;
         return Ok(Pass::Used);
@@ -181,7 +181,7 @@ async fn pass(
         request_hash,
         old,
         new.session_hash,
-        new.created_at,
+        state.clock.now(),
     )
     .await?
     {

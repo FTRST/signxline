@@ -143,6 +143,9 @@ it, copyleft must not pass its terms on to signxline's users either:
 
 ### Test-only exception
 
+zeroauthy 1.0.0 (Apache-2.0) runs only as an identity provider in the
+conformance suite. It never ships with signxline.
+
 The following packages in `tests/conformance/csharp/packages.lock` are
 allowed only in the local C# conformance test image.
 

@@ -285,6 +285,7 @@ mod tests {
         .await
         .unwrap();
         tx.insert_auth_request(&AuthRequest {
+            force_login_at: None,
             id_hash: request,
             session_hash: session,
             integration_key_id: key,

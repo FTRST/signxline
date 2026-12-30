@@ -3396,6 +3396,94 @@ the guest's turn. Reminders go to the host until the guest has signed.
 The sender, admins and authorized agents can manage workflow within their
 rights (D-0326). Only the sender sends in bulk. The first dispatch checks the sender again (D-0323).
 
+## D-0310: One login provider for a server
+
+- **Basis:** signxline's own choice.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** The operator configures one OpenID Connect provider in `oidc`. It serves
+  every account. It works with the authorization code flow, PKCE and a client secret.
+- **Rationale:** A provider for each account needs a way to find the account before the
+  sign-in. That belongs to hosted operations (Plan 3.6).
+
+## D-0311: What names a person at a provider
+
+- **Basis:** signxline's own choice, from OpenID Connect Core §5.7.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** The issuer and `sub` name a person. The email address counts only at the
+  first sign-in. A later change of it at the provider changes nothing here.
+- **Rationale:** An address can pass to another person. `sub` can't.
+
+## D-0312: The first sign-in with a provider
+
+- **Basis:** signxline's own choice.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** A new person needs an open invitation for the address and
+  `email_verified: true`. A person who has a user also needs the operator's permission,
+  which works once and lasts 14 days unless set otherwise. Otherwise the operator links
+  them. Everybody else gets the same `403` page, whatever the reason.
+- **Rationale:** With some providers a tenant's admin can set any address, and an address
+  may have a new owner since the user was made. The one page doesn't tell who has a user.
+
+## D-0313: The second factor beside a provider
+
+- **Basis:** signxline's own choice.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** A user with TOTP on in signxline is asked for it after the provider too.
+- **Rationale:** Leaving it out would weaken a user without the operator's knowledge. The
+  operator can turn it off for a user.
+
+## D-0314: Passwords beside a provider
+
+- **Basis:** signxline's own choice.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** Passwords stay on unless `password_login` is `false`. Then no password
+  opens a session or is set by an invitation. Stored ones stay, and work again when the
+  setting is turned back.
+- **Rationale:** That is the way in when the provider is lost.
+
+## D-0315: Ending access
+
+- **Basis:** signxline's own choice.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** Closing a person at the provider doesn't end sessions or refresh tokens
+  here, and signing out here doesn't sign out there. `user identity unlink` ends the
+  sessions and stops the same login from linking itself again.
+- **Rationale:** Not every provider reports a closed person. The
+  [guide](../sign-in.md#take-access-away) says what to do.
+
+## D-0316: A fresh sign-in with a provider
+
+- **Basis:** signxline's own choice, from OpenID Connect Core §3.1.2.1.
+- **Status:** Decided (Plan 3.1).
+- **Decision:** An authorization request with `prompt=login` passes `prompt=login` and
+  `max_age=0` to the provider. The ID token must then have an `auth_time` no older than
+  the request, with 60 seconds of difference between the clocks.
+- **Rationale:** Otherwise an application that asks for a fresh sign-in gets an old one
+  and can't tell.
+
+## D-0317: The code exchange without a redirect URI
+
+- **Basis:** DocuSign's documentation.
+- **Status:** Decided (Plan 3.1).
+- **Context:** RFC 6749 §4.1.3 wants `redirect_uri` again when a code is exchanged.
+  signxline refused an exchange without it, so no program that uses the sign-in of
+  DocuSign's SDKs could get a token.
+- **Sources:** developers.docusign.com, read 2026-12-29:
+  `/platform/auth/confidential-authcode-get-token` and
+  `/platform/auth/public-authcode-get-token` describe the exchange without
+  `redirect_uri`. The MIT-licensed SDKs send none (branch `master`, same date): node
+  `src/ApiClient.js`, python `docusign_esign/client/api_client.py`, java `ApiClient.java`,
+  C# `DocuSignClient.cs`.
+- **Decision:** `redirect_uri` is optional in the exchange. One that is sent must equal
+  the one of the authorization request exactly; sent twice, the request is refused. An
+  empty one counts as not sent, as everywhere (RFC 6749 §3.1).
+- **Rationale:** A code still works only for the application it was made for, which proves
+  itself with its secret or, without one, by PKCE. An authorization request still needs a
+  registered address. This departs from RFC 6749 and costs something: if an application
+  with a secret uses no PKCE, and a code leaks at another of its registered addresses,
+  whoever has it can slip it into a sign-in at the application (RFC 9700 §4.5). PKCE
+  prevents that and works with every key. Requiring either would shut out the SDKs.
+
 ## D-0350 Classes of account settings
 
 - **Basis:** signxline's own choice.

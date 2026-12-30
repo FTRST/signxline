@@ -71,7 +71,7 @@ function assertion(kid, privateKey) {
  * @param {number} idle
  * @param {(ready: () => boolean | Promise<boolean>) => Promise<void>} waitFor
  */
-export async function start(idle, waitFor) {
+export async function start(idle, waitFor, login = "password") {
   const cwd = mkdtempSync(resolve(".signing-"));
   const binary = resolve(process.env.SIGNXLINE_BIN ?? "../../target/debug/signxline");
   // Never let a developer's database or SMTP settings override the test config.
@@ -101,6 +101,15 @@ export async function start(idle, waitFor) {
     writeFileSync(join(cwd, "data/master.key"), run("keys", "generate-master"), { mode: 0o600 });
     run("dev", "certs", "--out", "certs");
     writeFileSync(join(cwd, "dev.yaml"), `
+${login === "password" ? "" : `
+oauth_url: ${origin}
+oidc:
+  issuer: https://provider.example
+  client_id: example
+  client_secret: example
+  name: "Example & Co"
+  password_login: ${login === "both"}
+`}
 seal: ${JSON.stringify({ tsa_url: process.env.VALIDATOR_TSA, tsa_ca_file: process.env.VALIDATOR_CA })}
 server:
   listen: 127.0.0.1:${port}

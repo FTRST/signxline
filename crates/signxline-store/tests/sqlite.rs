@@ -639,6 +639,7 @@ mod rights;
 async fn upgrade_keeps_rights() {
     upgrade_from("templates").await;
     upgrade_from("rights").await;
+    upgrade_from("identity").await;
 }
 async fn upgrade_from(next: &str) {
     let dir = tempfile::tempdir().unwrap();
@@ -652,10 +653,31 @@ async fn upgrade_from(next: &str) {
         .migrate_with(migrations_before(&*store, next))
         .await
         .unwrap();
-    sqlx::raw_sql(rights::OLD_MEMBERS)
+    if next == "identity" {
+        sqlx::query(
+            "INSERT INTO app_user (id,email,name,status,created_at)
+                     VALUES ('u','u@test','U','active',1000)",
+        )
         .execute(&mut raw)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO console_pending(id_hash,session_hash,expires_at,destination)
+                     VALUES ($1,$2,3000,'console')",
+        )
+        .bind(vec![1u8; 32])
+        .bind(vec![2u8; 32])
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO login_session(session_hash,user_id,created_at,expires_at,totp_passed,totp_failures)
+                     VALUES ($1,'u',1000,3000,FALSE,0)").bind(vec![3u8;32]).execute(&mut raw).await.unwrap();
+    } else {
+        sqlx::raw_sql(rights::OLD_MEMBERS)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
     if next == "rights" {
         sqlx::raw_sql(rights::OLD_TEMPLATE)
             .execute(&mut raw)
@@ -672,11 +694,43 @@ async fn upgrade_from(next: &str) {
             1
         );
     }
-    let n: i64 = sqlx::query_scalar(rights::UPGRADED)
-        .fetch_one(&mut raw)
-        .await
-        .unwrap();
-    assert_eq!(n, 2);
+    if next == "identity" {
+        sqlx::query("INSERT INTO identity_permit VALUES ('u',1)")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        // A legacy row has no freshness requirement. Exercise the optional
+        // console guard directly, since the console never asks for prompt=login.
+        assert_eq!(
+            sqlx::query(
+                "UPDATE console_pending SET force_login_at=2000 WHERE force_login_at IS NULL"
+            )
+            .execute(&mut raw)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        let mut tx = store.begin().await.unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(2).unwrap();
+        assert!(
+            !tx.rebind_console_pending([1; 32], [2; 32], [3; 32], now)
+                .await
+                .unwrap()
+        );
+        assert!(tx.console_pending([1; 32], [2; 32], now).await.unwrap());
+        tx.rollback().await.unwrap();
+        sqlx::query("SELECT force_login_at FROM auth_request")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    } else {
+        let n: i64 = sqlx::query_scalar(rights::UPGRADED)
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+    }
     raw.close().await.unwrap();
 }
 

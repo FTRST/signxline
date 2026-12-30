@@ -18,3 +18,11 @@ test("workflow_sources", () => {
   assert.equal(expected.length, 8);
   assert.deepEqual(rows(read("../../../docs/compat/matrix.md")), expected);
 });
+
+test("identity runs independently of the numbered language reports", () => {
+  const workflow = read("../../../.github/workflows/conformance.yml");
+  assert.match(workflow, /"node","identity","selftest"/);
+  assert.ok(workflow.includes("identity) make conformance-identity"));
+  assert.ok(workflow.includes("matrix.task != 'identity'"));
+  assert.match(parsePins(read("../pins.toml")).images.zeroauthy, /zeroauthy:1\.0\.0@sha256:[a-f0-9]{64}$/);
+});

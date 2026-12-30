@@ -286,6 +286,7 @@ enum Preparing {
 
 pub fn oauth_state(store: Arc<dyn Store>, ring: KeyRing, clock: Arc<dyn Clock>) -> Arc<OAuthState> {
     Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -1493,6 +1494,7 @@ macro_rules! fault_tx {
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     if stringify!($name) == "consistent_list" { self.faults.snapshots.fetch_add(1, Ordering::SeqCst); }
                     if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
+                    if matches!(stringify!($name),"rebind_console_pending"|"lock_seed_user"){self.faults.pause(stringify!($name)).await;}
                     if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
                     if matches!(stringify!($name),"get_connect_snapshot"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
@@ -1997,7 +1999,7 @@ fault_tx! {
     rotate_signing_key(key: &SigningKey, now: OffsetDateTime) -> Result<(), StoreError>;
     insert_console_pending(request:[u8;32], binding:[u8;32], expiry:OffsetDateTime)->Result<(),StoreError>;
     console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
-    rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32])->Result<bool,StoreError>;
+    rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
     take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<Option<OffsetDateTime>,StoreError>;
     console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
     insert_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],file:&signxline_store::ConsoleUpload)->Result<(),StoreError>;
@@ -2014,7 +2016,7 @@ fault_tx! {
     insert_auth_request(request: &AuthRequest) -> Result<(), StoreError>;
     get_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<AuthRequest>, StoreError>;
-    rebind_auth_request(id_hash: [u8; 32], old: [u8; 32], new: [u8; 32])
+    rebind_auth_request(id_hash: [u8; 32], old: [u8; 32], new: [u8; 32], now:OffsetDateTime)
         -> Result<bool, StoreError>;
     take_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<AuthRequest>, StoreError>;
@@ -2317,4 +2319,19 @@ remove_authorizations(lock:&signxline_store::RightsLock,ids:&[String],change:&si
 save_users(lock:&RightsLock,rows:&[signxline_store::DirectoryUser],renamed:&[String],at:OffsetDateTime)->Result<(),StoreError>;
 save_groups(lock:&RightsLock,rows:&[signxline_store::DirectoryGroup],deleted:&[i64])->Result<Vec<(String,i64)>,StoreError>;
 audit_directory(lock:&RightsLock,changes:&[signxline_store::AccountChange])->Result<(),StoreError>;
+}
+forward_tx! {IdentityTx,
+identity(issuer:&str,subject:&str) -> Result<Option<signxline_store::Identity>, StoreError>;
+identities_of(user:UserId) -> Result<Vec<signxline_store::Identity>, StoreError>;
+insert_identity(link:&signxline_store::Identity) -> Result<bool, StoreError>;
+delete_identity(issuer:&str,user:UserId) -> Result<bool, StoreError>;
+invitation_for(email:&str,now:OffsetDateTime) -> Result<Option<(AccountId,[u8;32])>, StoreError>;
+active_identity_users() -> Result<Vec<UserId>, StoreError>;
+permit_identity(user:UserId,until:OffsetDateTime) -> Result<(), StoreError>;
+take_identity_permit(user:UserId,now:OffsetDateTime) -> Result<bool, StoreError>;
+revoke_identity_permit(user:UserId) -> Result<(), StoreError>;
+oidc_attempt_matches(state:[u8;32], request:[u8;32], pre:[u8;32]) -> Result<bool, StoreError>;
+console_expiry(request:[u8;32], pre:[u8;32]) -> Result<Option<OffsetDateTime>, StoreError>;
+put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], until:OffsetDateTime) -> Result<(), StoreError>;
+take_oidc_attempt(state:[u8;32], pre:[u8;32], now:OffsetDateTime) -> Result<Option<[u8;32]>, StoreError>;
 }

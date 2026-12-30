@@ -13,9 +13,10 @@ export type App = Page | FrameLocator;
 type Server = Awaited<ReturnType<typeof start>>;
 const servers = new WeakMap<Page, Server>();
 
-export const test = base.extend<{ page: Page }, { server: Server }>({
-  server: [async ({}, use) => {
-    const server = await start(20, async ready => { await expect.poll(ready).toBe(true); });
+export const test = base.extend<{ page: Page }, { server: Server, login: string }>({
+  login: ["password", { scope: "worker", option: true }],
+  server: [async ({ login }, use) => {
+    const server = await start(20, async ready => { await expect.poll(ready).toBe(true); }, login);
     try {
       await use(server);
     } finally {
@@ -126,7 +127,11 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"):
   const press = (name: string) => activate(button(page, name));
   async function enter(target: Locator, value: string | (() => string)) {
     if (mode === "keyboard") await tabTo(target);
-    else await activate(target);
+    // Firefox can put the focus back into the field that a page focuses by itself.
+    else for (let n = 0; n < 5; n++) {
+      await activate(target);
+      if (await target.evaluate(el => el === document.activeElement)) break;
+    }
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.type(typeof value === "string" ? value : value());
   }

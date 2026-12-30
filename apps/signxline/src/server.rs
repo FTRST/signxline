@@ -46,7 +46,11 @@ pub struct RenderSetup {
 /// the setup's pool as its renderer, the setup's build, the converter
 /// of `convert` (Plan 1.7), and what `signing` says.
 pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
-    let mut state = plain_state(app, setup.pool.clone(), setup.build.clone());
+    api_state_with(app, setup, oauth_state(app))
+}
+
+fn api_state_with(app: &App, setup: &RenderSetup, oauth: OAuthState) -> Arc<ApiState> {
+    let mut state = plain_state(app, setup.pool.clone(), setup.build.clone(), oauth);
     match converter(&app.config.convert) {
         Ok(converter) => state.converter = converter,
         // `serve` has refused to start on it already.
@@ -97,9 +101,14 @@ pub fn router(app: Arc<App>, setup: &RenderSetup) -> Router {
 }
 
 /// A REST state without the converter.
-fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiState {
+fn plain_state(
+    app: &App,
+    renderer: Arc<dyn Renderer>,
+    build: BuildId,
+    oauth: OAuthState,
+) -> ApiState {
     let mut state = ApiState::new(
-        Arc::new(oauth_state(app)),
+        Arc::new(oauth),
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
@@ -124,7 +133,12 @@ fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiSta
 /// their state has [`NoRenderer`], and no build that a preparation could name.
 pub fn signing_state(app: &App) -> Result<SigningState, ConfigError> {
     let config = signing_config(&app.config)?.clone();
-    let api = plain_state(app, Arc::new(NoRenderer), BuildId::new("none"));
+    let api = plain_state(
+        app,
+        Arc::new(NoRenderer),
+        BuildId::new("none"),
+        oauth_state_with(app, None),
+    );
     Ok(SigningState {
         api: Arc::new(api),
         config,
@@ -146,8 +160,16 @@ fn converter(config: &ConvertConfig) -> anyhow::Result<Arc<dyn Converter>> {
 /// The OAuth routes' state, from the app: the system clock, and plain HTTP
 /// in `dev` mode without `server.tls` ([`dev_http`]).
 pub fn oauth_state(app: &App) -> OAuthState {
+    oauth_state_with(
+        app,
+        crate::config::oidc_settings(&app.config).expect("checked OAuth configuration"),
+    )
+}
+
+fn oauth_state_with(app: &App, oidc: Option<signxline_oauth::oidc::Oidc>) -> OAuthState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     OAuthState {
+        oidc: oidc.map(Arc::new),
         store: app.store.clone(),
         keyring: app.keys.clone(),
         token_keys: TokenKeys::new(app.store.clone(), app.keys.clone(), clock.clone()),
@@ -330,11 +352,11 @@ async fn run(
     seal.keys.warn_of_expiry();
     // The checks of the API roles, mail's among them. They return the TLS
     // configuration.
-    let tls = if role == ServeRole::Worker {
+    let (tls, oidc) = if role == ServeRole::Worker {
         crate::config::check_mail_config(&app.config)?;
-        None
+        (None, None)
     } else {
-        check_serve_config(&app.config)?;
+        let oidc = check_serve_config(&app.config)?;
         converter(&app.config.convert)?;
         // A certificate or key that cannot be read stops start-up here,
         // with nothing made or bound yet (spec §8.1).
@@ -355,7 +377,7 @@ async fn run(
                 );
             }
         }
-        tls
+        (tls, oidc)
     };
     // Every check that can refuse has passed, the `render` ranges that
     // `RenderPool::new` trusts among them. Now the one render setup and the
@@ -363,7 +385,7 @@ async fn run(
     // is made or bound. The API serves this state; the worker's jobs get the
     // same one (Plan 1.4b Task 10).
     let setup = render_setup(&app, role).await?;
-    let state = api_state(&app, &setup);
+    let state = api_state_with(&app, &setup, oauth_state_with(&app, oidc));
     if role != ServeRole::Worker {
         // The first token signing key, before the API listens (spec §7.6).
         // API processes starting at once leave one key between them.

@@ -103,6 +103,7 @@ async fn env() -> Env {
     tx.commit().await.unwrap();
 
     let state = Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -725,6 +726,38 @@ async fn code_wrong_redirect_refused() {
     }
 }
 
+/// The exchange as DocuSign documents it and its SDKs send it (D-0317).
+#[tokio::test]
+async fn code_without_redirect() {
+    let (e, key, user) = ready().await;
+    let public = add_key(&e, &[], &["signature"]).await;
+    let id = public.to_string();
+    let right = basic(key, SECRET);
+    let code = store_code(&e, key, user.id, &["signature"], None).await;
+    let sdk = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+    ];
+    let res = post_token(&e, &[right.as_str()], &sdk).await;
+    tokens(&e, &res, "with a secret").await;
+
+    for verifier in [None, Some(VERIFIER)] {
+        let code = store_code(&e, public, user.id, &["signature"], Some(CHALLENGE)).await;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", id.as_str()),
+        ];
+        form.extend(verifier.map(|v| ("code_verifier", v)));
+        let res = post_token(&e, &[], &form).await;
+        if verifier.is_some() {
+            tokens(&e, &res, "with PKCE").await;
+        } else {
+            assert_error(&res, OAuthError::InvalidGrant, "without a proof");
+        }
+    }
+}
+
 #[tokio::test]
 async fn code_wrong_verifier_refused() {
     let e = env().await;
@@ -1210,7 +1243,15 @@ async fn parameters_once() {
             "the code twice",
             vec![grant, ("code", c), ("code", c), ("redirect_uri", REDIRECT)],
         ),
-        ("no redirect_uri", vec![grant, ("code", c)]),
+        (
+            "redirect_uri twice",
+            vec![
+                grant,
+                ("code", c),
+                ("redirect_uri", REDIRECT),
+                ("redirect_uri", REDIRECT),
+            ],
+        ),
         (
             "the verifier twice",
             vec![

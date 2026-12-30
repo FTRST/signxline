@@ -71,7 +71,7 @@ const guard = (failed) => (handler) => (...args) => {
 // other than 0 is an error, unless `check` is false; a program that can't be
 // started or takes longer than `timeout` always is one. The error for the time
 // has what was said until then, as it was said, in `stdout` and `stderr`.
-export function run(program, args, { input = "", timeout = 300_000, check = true, ...options } = {}) {
+export function run(program, args, { input = "", timeout = 300_000, check = true, onStderr, ...options } = {}) {
   return new Promise((resolve, reject) => {
     const child = start(program, args, options);
     const name = hide([program, ...args.slice(0, 3)].join(" "));
@@ -89,7 +89,10 @@ export function run(program, args, { input = "", timeout = 300_000, check = true
       terminate(child);
     }), timeout);
     for (const stream of ["stdout", "stderr"]) {
-      child[stream].on("data", guarded((data) => out[stream].push(data)));
+      child[stream].on("data", guarded((data) => {
+        out[stream].push(data);
+        if (stream === "stderr") onStderr?.(data);
+      }));
     }
     child.on("error", guarded((error) => {
       clearTimeout(timer);

@@ -97,7 +97,8 @@ pub(crate) async fn authorize(
     let expires_at = now
         .checked_add(REQUEST_LIFETIME)
         .ok_or(PageError::ServerError)?;
-    let request_id = random::token();
+    let pre = random::token();
+    let request_id = crate::oidc::request_id(&state, pre.expose());
     let pending = Pending {
         id_hash: random::hash(request_id.expose()),
         key: &key,
@@ -110,7 +111,7 @@ pub(crate) async fn authorize(
     } else {
         CookieKind::Session.read(&headers, state.dev_http)
     };
-    let pre = random::token();
+
     let set_pre = CookieKind::PreLogin
         .set(state.dev_http, &pre)
         .map_err(|e| server_error("cookie", &e))?;
@@ -123,6 +124,7 @@ pub(crate) async fn authorize(
         Binding::PreLogin => {
             let csrf = csrf::token(&state.keyring, pre.expose());
             let page = LoginPage {
+                oidc: state.oidc.as_deref(),
                 key_name: &key.name,
                 request_id: request_id.expose(),
                 csrf: csrf.expose(),
@@ -574,6 +576,7 @@ async fn store_request<'s>(
         None => (random::hash(pre.expose()), Binding::PreLogin),
     };
     tx.insert_auth_request(&AuthRequest {
+        force_login_at: pending.request.force_login.then_some(now),
         id_hash: pending.id_hash,
         session_hash,
         integration_key_id: pending.key.id,
