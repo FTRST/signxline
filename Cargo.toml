@@ -59,6 +59,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"
 spdx = "0.13.7"
+# HTML sources of documents (Plan 2.4): the WHATWG tree-building rules, so a
+# document is read as a browser reads it. No DOM crate: the reader builds its
+# own small arena. 0.39, not 0.40: 0.40 brings a second `phf`.
+html5ever = "0.39"
 serde_norway = "0.9"
 memchr = "2"
 figment = { version = "0.10", features = ["yaml", "env"] }

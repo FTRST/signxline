@@ -81,6 +81,130 @@ pub struct DocumentRow {
     /// What the document was converted from. The rest of the row is then
     /// about the PDF.
     pub source: Option<SourceDocument>,
+    /// Set for a document with a reflowed view (Plan 2.4): its settings, and
+    /// on a write its resolved document.
+    pub reflow: Option<DocumentReflow>,
+}
+
+/// Where a document's reflowed view comes from (Plan 2.4, `reflow_kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflowKind {
+    /// An HTML source (`documents[].htmlDefinition`).
+    Html,
+    /// A resolved document without the HTML as sent: a create's copy of a
+    /// template's HTML-source document (D-0245). Its definition is HTML
+    /// written from the resolved document.
+    Template,
+}
+
+impl ReflowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Template => "template",
+        }
+    }
+
+    pub(crate) fn from_db(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "html" => Ok(Self::Html),
+            "template" => Ok(Self::Template),
+            _ => Err(StoreError::Db("bad reflow kind in the database".into())),
+        }
+    }
+}
+
+/// The settings of a document's reflowed view, from `htmlDefinition`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflowSettings {
+    pub kind: ReflowKind,
+    /// `maxScreenWidth`, 1 to 10000; `None` reflows at every width.
+    pub max_screen_width: Option<u16>,
+    /// `showMobileOptimizedToggle`; `None` is true.
+    pub toggle: Option<bool>,
+    /// `headerLabel`, 1 to 200 characters.
+    pub header_label: Option<String>,
+    /// `removeEmptyTags`, normalised by the caller.
+    pub remove_empty_tags: Option<String>,
+}
+
+/// A document's reflow on its row. [`crate::Tx::documents`] reads the
+/// settings only, with `document` `None`; `insert_document` and
+/// `replace_document` need the resolved document and refuse a row without
+/// it, so a copy can't drop it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DocumentReflow {
+    pub settings: ReflowSettings,
+    /// The resolved document JSON with the laid-out spots.
+    pub document: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for DocumentReflow {
+    // The resolved document holds the document's text: its length only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentReflow")
+            .field("settings", &self.settings)
+            .field("document", &self.document.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// What [`crate::Tx::document_reflow`] reads.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredReflow {
+    pub settings: ReflowSettings,
+    pub document: Vec<u8>,
+}
+
+impl fmt::Debug for StoredReflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredReflow")
+            .field("settings", &self.settings)
+            .field("document", &self.document.len())
+            .finish()
+    }
+}
+
+/// The resolved document of a row that is written; refuses a reflow
+/// without one.
+pub(crate) fn reflow_to_write(
+    d: &DocumentRow,
+) -> Result<Option<(&ReflowSettings, &[u8])>, StoreError> {
+    match &d.reflow {
+        None => Ok(None),
+        Some(DocumentReflow {
+            settings,
+            document: Some(doc),
+        }) => Ok(Some((settings, doc))),
+        Some(DocumentReflow { document: None, .. }) => Err(StoreError::Db(
+            "a reflowed document is written with its resolved document".into(),
+        )),
+    }
+}
+
+/// The reflow settings from their five columns.
+pub(crate) fn reflow_from_db(
+    kind: Option<String>,
+    max_screen_width: Option<i64>,
+    toggle: Option<bool>,
+    header_label: Option<String>,
+    remove_empty_tags: Option<String>,
+) -> Result<Option<ReflowSettings>, StoreError> {
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let max_screen_width = max_screen_width
+        .map(|w| {
+            u16::try_from(w).map_err(|_| StoreError::Db("bad reflow width in the database".into()))
+        })
+        .transpose()?;
+    Ok(Some(ReflowSettings {
+        kind: ReflowKind::from_db(&kind)?,
+        max_screen_width,
+        toggle,
+        header_label,
+        remove_empty_tags,
+    }))
 }
 
 /// The original of a converted document.

@@ -3,7 +3,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {bulk_copies_keep_it,a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
+on_both_databases! {bulk_copies_keep_it,an_html_document_is_copied_with_its_reflow,a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -804,4 +804,108 @@ async fn bulk_copies_keep_it() {
         .read_envelope(payload["childId"].as_str().unwrap().parse().unwrap())
         .await;
     assert_eq!(json!(child.brand.unwrap()), v["brands"][0]["brandId"]);
+}
+
+/// A source whose document came from HTML: each copy keeps the document's
+/// settings and resolved document (Plan 2.4).
+async fn an_html_document_is_copied_with_its_reflow() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let html = "<h1>Terms</h1><p>Sign: <ds-signature data-ds-role=\"Signer\"></ds-signature></p>";
+    let source = e
+        .create_envelope(
+            &token,
+            &json!({
+                "status": "created", "emailSubject": "Draft",
+                "documents": [{"documentId": "1", "name": "Terms",
+                    "htmlDefinition": {"source": html, "headerLabel": "Read me"}}],
+                "recipients": {"signers": [{"recipientId": 1, "roleName": "Signer"}]},
+            }),
+        )
+        .await;
+    let (_, _, list) = e
+        .call(
+            "BulkSendV2CRUD_PostBulkSendList",
+            Method::POST,
+            &account_path(e.a.id, "/bulk_send_lists"),
+            Some(&token),
+            Some(&json!({"name": "html", "bulkCopies": [{"recipients": [
+                {"roleName": "Signer", "name": "Ada", "email": "ada@example.test"}]}]})),
+        )
+        .await;
+    let id = list["listId"].as_str().unwrap_or_else(|| panic!("{list}"));
+    let (status, v) = e
+        .on_envelope(
+            ("CustomFields_PostCustomFields", Method::POST),
+            source,
+            "/custom_fields",
+            &token,
+            Some(&json!({"textCustomFields": [{"name": "mailingListId", "value": id}]})),
+        )
+        .await;
+    assert_eq!(status, 201, "{v}");
+    let path = account_path(e.a.id, &format!("/bulk_send_lists/{id}/send"));
+    let (_, _, batch) = e
+        .call(
+            "BulkSendV2Send_PostBulkSendRequest",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&json!({"envelopeOrTemplateId": source.to_string()})),
+        )
+        .await;
+    assert_eq!(batch["batchSize"], "1", "{batch}");
+    let jobs = e.faults.enqueued("bulk.copy");
+    assert_eq!(jobs.len(), 1);
+    signxline_api::jobs::bulk_job(&e.api, &jobs[0].1.payload, false)
+        .await
+        .unwrap();
+    let batch_id = batch["batchId"].as_str().unwrap();
+    let (_, _, status) = e
+        .call(
+            "BulkSendV2Batch_GetBulkSendBatchStatus",
+            Method::GET,
+            &account_path(e.a.id, &format!("/bulk_send_batch/{batch_id}")),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status["sent"], "1", "{status}");
+    let (_, _, v) = e
+        .call(
+            "BulkSendV2Envelopes_GetBulkSendBatchEnvelopes",
+            Method::GET,
+            &account_path(e.a.id, &format!("/bulk_send_batch/{batch_id}/envelopes")),
+            Some(&token),
+            None,
+        )
+        .await;
+    let child: signxline_core::EnvelopeId = v["envelopes"][0]["envelopeId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{v}"))
+        .parse()
+        .unwrap();
+    let doc = e.read_documents(child).await.remove(0);
+    let settings = &doc.reflow.as_ref().expect("the copy's reflow").settings;
+    assert_eq!(settings.header_label.as_deref(), Some("Read me"));
+    let viewer = signxline_store::Viewer::new(e.sender_a.id, false);
+    let mut tx = e.store.begin().await.unwrap();
+    let mut stored = vec![];
+    for id in [source, child] {
+        stored.push(
+            tx.document_reflow(
+                e.a.id,
+                &viewer,
+                id,
+                1,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap()
+            .expect("a resolved document")
+            .document,
+        );
+    }
+    tx.rollback().await.unwrap();
+    assert_eq!(stored[0], stored[1]);
 }

@@ -70,6 +70,15 @@ pub(crate) struct Used {
     /// The documents sent in composite items, as the parts of a multipart
     /// request name them (spec §6).
     pub(crate) parts: PartNames,
+    /// The reflow of each copied template document that has one, by its
+    /// `documentId` in the envelope (Plan 2.4 spec §7).
+    pub(crate) reflows: BTreeMap<u32, signxline_store::DocumentReflow>,
+    /// For each document of a composite item, by its `documentId` in the
+    /// envelope: the item's recipients (by `recipientId` in the envelope)
+    /// with the IDs and roles the item named them by. An HTML source's tags
+    /// name only these (PR #124 review 1 and 2.3).
+    pub(crate) html_scopes:
+        BTreeMap<u32, BTreeMap<u32, signxline_core::from_template::ItemRecipient>>,
 }
 
 impl Used {
@@ -240,6 +249,7 @@ async fn resolve_once(
     let mut used = Used::default();
     let mut templates = BTreeMap::new();
     let mut blobs = BTreeMap::new();
+    let mut reflows = BTreeMap::new();
     let account = caller.account.id;
     let kind = EnvelopeKind::Template;
     let mut tx = state.store.begin().await.map_err(store_error)?;
@@ -310,6 +320,14 @@ async fn resolve_once(
             }
             docs.push(Value::Object(d));
             blobs.insert((raw_id.clone(), doc.document_id.to_string()), doc.blob_id);
+            if doc.reflow.is_some() {
+                let stored = tx
+                    .document_reflow(account, &caller.viewer, id, doc.document_id, kind)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or_else(|| ApiError::internal("template document", &"no reflow"))?;
+                reflows.insert((raw_id.clone(), doc.document_id.to_string()), stored);
+            }
         }
         if !docs.is_empty() {
             definition.insert("documents".into(), Value::Array(docs));
@@ -395,6 +413,17 @@ async fn resolve_once(
         return Ok(None);
     };
     // The content of the templates' documents, as if it had been sent.
+    for source in &resolved.documents {
+        let (Some(scope), Ok(document_id)) = (&source.recipients, caller_id(&source.document_id))
+        else {
+            continue;
+        };
+        let scope = scope
+            .iter()
+            .filter_map(|(new, named)| Some((caller_id(new).ok()?, named.clone())))
+            .collect();
+        used.html_scopes.insert(document_id, scope);
+    }
     for (source, meta) in resolved.documents.iter().zip(metas) {
         match &source.from {
             DocumentFrom::Template { .. } => {}
@@ -433,10 +462,109 @@ async fn resolve_once(
         doc["documentBase64"] =
             Value::from(base64::engine::general_purpose::STANDARD.encode(&bytes));
     }
+    for source in &resolved.documents {
+        let DocumentFrom::Template {
+            template_id,
+            document_id,
+        } = &source.from
+        else {
+            continue;
+        };
+        let Some(stored) = reflows.get(&(template_id.clone(), document_id.clone())) else {
+            continue;
+        };
+        let new_id: u32 = source
+            .document_id
+            .parse()
+            .map_err(|_| ApiError::internal("template document", &"not a document ID"))?;
+        used.reflows.insert(
+            new_id,
+            copied_reflow(stored, &source.document_id, &definition)?,
+        );
+    }
     used.roles_left_out = resolved.roles_left_out;
     let raw = serde_json::to_vec(&definition)
         .map_err(|e| ApiError::internal("template definition", &e))?;
     Ok(Some((raw, used)))
+}
+
+/// The reflow of a template document as its copy `document_id` in
+/// `definition` keeps it (Plan 2.4 spec §7, §12.1 item 3). The copy's
+/// recipients have new IDs, and equal recipients of composite items are
+/// one, so each spot takes the `recipientId` of the recipient that holds
+/// the copied tab in its place: the same tab on the same document, page and
+/// point. A spot whose tab was not copied (its role was left out) is dropped,
+/// and the signing view shows it as plain text. The copy is a `template`
+/// reflow: it has the PDF, not the HTML as sent, so its definition is the
+/// HTML written from the resolved document.
+fn copied_reflow(
+    stored: &signxline_store::StoredReflow,
+    document_id: &str,
+    definition: &Value,
+) -> Result<signxline_store::DocumentReflow, ApiError> {
+    let mut read: Value = serde_json::from_slice(&stored.document)
+        .map_err(|e| ApiError::internal("reflow document", &e))?;
+    let spots = read
+        .get_mut("spots")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| ApiError::internal("reflow document", &"no spots"))?;
+    spots.retain_mut(|spot| match holder(definition, document_id, spot) {
+        Some(id) => {
+            spot["recipientId"] = Value::String(id);
+            true
+        }
+        None => false,
+    });
+    let document =
+        serde_json::to_vec(&read).map_err(|e| ApiError::internal("reflow document", &e))?;
+    Ok(signxline_store::DocumentReflow {
+        settings: signxline_store::ReflowSettings {
+            kind: signxline_store::ReflowKind::Template,
+            ..stored.settings.clone()
+        },
+        document: Some(document),
+    })
+}
+
+/// The `recipientId` of the one recipient of `definition` with a tab at
+/// `spot` on document `document_id`.
+fn holder(definition: &Value, document_id: &str, spot: &Value) -> Option<String> {
+    fn number(v: &Value) -> Option<i64> {
+        v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
+    }
+    let at = |tab: &Value| {
+        tab["documentId"].as_str() == Some(document_id)
+            && tab["tabLabel"].as_str().is_some()
+            && tab["tabLabel"] == spot["tabLabel"]
+            && number(&tab["pageNumber"]).is_some()
+            && number(&tab["pageNumber"]) == number(&spot["page"])
+            && number(&tab["xPosition"]) == number(&spot["x"])
+            && number(&tab["yPosition"]) == number(&spot["y"])
+    };
+    let mut found = None;
+    for list in RECIPIENT_LISTS {
+        for r in definition["recipients"][list]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let holds = r["tabs"]
+                .as_object()
+                .into_iter()
+                .flat_map(|lists| lists.values())
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(at);
+            if holds {
+                let id = r["recipientId"].as_str()?.to_owned();
+                if found.as_ref().is_some_and(|f| f != &id) {
+                    return None;
+                }
+                found = Some(id);
+            }
+        }
+    }
+    found
 }
 
 /// A template's tabs as a definition's: without what is the template's own.

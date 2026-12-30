@@ -2,7 +2,8 @@
 //
 //   node e2e/lighthouse.mjs [<url>]
 //
-// Without an address, it serves and measures the sample page in `dist-sample`.
+// Without an address, it serves and measures the sample page in `dist-sample`, then the
+// same agreement read as text (`?text`, Plan 2.4).
 // It prints times and judges nothing: they depend on the CPU, the RAM and the load of the
 // machine. Exit code 0, or 1 if no run could be measured.
 //
@@ -169,7 +170,8 @@ function launch(port) {
 }
 
 // Shows that the sample is what it should be, so that no empty page is measured.
-async function checkSample(url) {
+// The text sample has no image, and its words are in the page.
+async function checkSample(url, text = false) {
   const browser = await launch();
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -177,22 +179,24 @@ async function checkSample(url) {
     page.on("console", (message) => message.type() === "error" && problems.push(message.text()));
     page.on("pageerror", (error) => problems.push(error.message));
     page.on("request", (request) => {
-      if (!request.url().startsWith(url) && !request.url().startsWith("data:")) {
+      if (!request.url().startsWith(`${new URL(url).origin}/`) && !request.url().startsWith("data:")) {
         problems.push(`a request to ${request.url()}`);
       }
     });
     await page.goto(url, { waitUntil: "networkidle" });
-    const [width, fields] = await page.evaluate(() => [
+    const [width, fields, heading] = await page.evaluate(() => [
       document.querySelector("img")?.naturalWidth,
       document.querySelectorAll("input").length,
+      document.querySelector("[lang] h3")?.textContent,
     ]);
-    if (width !== 960 || fields !== 50) {
-      problems.push(`an image ${width} px wide and ${fields} fields`);
+    const right = text ? width === undefined && heading === "Sample agreement" : width === 960;
+    if (!right || fields !== 50) {
+      problems.push(`an image ${width} px wide, the heading ${heading} and ${fields} fields`);
     }
     if (problems.length > 0) {
       throw new Error(`the sample page is not right: ${problems.join("; ")}`);
     }
-    console.log(`Chromium ${browser.version()}; one image of 960 px, 50 fields`);
+    console.log(`Chromium ${browser.version()}; ${text ? "the text view" : "one image of 960 px"}, 50 fields`);
   } finally {
     await browser.close();
   }
@@ -242,22 +246,29 @@ async function main([given]) {
   };
   process.on("uncaughtException", (error) => lose(error));
   try {
-    if (sample) {
-      await checkSample(url);
+    const pages = sample
+      ? [["The sample page", url, false], ["The same agreement, read as text", `${url}?text`, true]]
+      : [[url, url]];
+    for (const [, address, text] of sample ? pages : []) {
+      await checkSample(address, text);
     }
     console.log(
       `${cpus()[0]?.model ?? "unknown CPU"}, ${cpus().length} cores, ` +
         `${(totalmem() / 2 ** 30).toFixed(0)} GiB of RAM`,
     );
-    const runs = [];
-    while (runs.length < RUNS) {
-      const lost = new Promise((_, reject) => {
-        lose = reject;
-      });
-      runs.push({ ...(await attempt(url, lost)), load: loadavg()[0].toFixed(1) });
+    let code = 0;
+    for (const [name, address] of pages) {
+      const runs = [];
+      while (runs.length < RUNS) {
+        const lost = new Promise((_, reject) => {
+          lose = reject;
+        });
+        runs.push({ ...(await attempt(address, lost)), load: loadavg()[0].toFixed(1) });
+      }
+      console.log(`${name}:\n${summary(runs)}`);
+      if (failed(runs)) code = 1;
     }
-    console.log(summary(runs));
-    return failed(runs) ? 1 : 0;
+    return code;
   } finally {
     sample?.close();
   }

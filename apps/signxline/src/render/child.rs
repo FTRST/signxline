@@ -175,6 +175,9 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), u8> {
     if json == super::finished::FLATTEN {
         return super::finished::serve_flatten(input, output).ok_or(EXIT_REQUEST);
     }
+    if json == super::html::START {
+        return super::html::serve(input, output).ok_or(EXIT_REQUEST);
+    }
     if json == super::finished::START {
         return super::finished::serve(input, output).ok_or(EXIT_REQUEST);
     }

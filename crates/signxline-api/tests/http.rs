@@ -73,10 +73,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 159);
+    assert_eq!(ROUTES.len(), 163);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 159);
+    assert_eq!(ops.len(), 163);
 }
 
 #[tokio::test]
@@ -453,6 +453,7 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::SourceRefused { .. }
         | ApiError::RevisionRequired
         | ApiError::ReceiptConflict
         | ApiError::RevisionChanged

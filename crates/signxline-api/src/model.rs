@@ -243,6 +243,9 @@ pub struct DocumentInput {
     /// §7.3), stored per document on create.
     #[serde(default, deserialize_with = "opt_str_or_num")]
     pub assign_tabs_to_recipient_id: Option<String>,
+    /// An HTML source, or `source: "document"` (Plan 2.4 spec §3).
+    #[serde(default)]
+    pub html_definition: Option<crate::html_definition::DocumentDefinition>,
 }
 
 impl fmt::Debug for DocumentInput {
@@ -261,6 +264,7 @@ impl fmt::Debug for DocumentInput {
                 "assign_tabs_to_recipient_id",
                 &self.assign_tabs_to_recipient_id.as_ref().map(String::len),
             )
+            .field("html_definition", &self.html_definition)
             .finish()
     }
 }

@@ -57,6 +57,7 @@ on_both_databases! {
     verify_command,
     last_signature_queues_completion,
     last_certified_delivery_queues_completion,
+    html_values_land_on_their_spots,
 }
 
 type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -1324,4 +1325,95 @@ async fn corpus_completes(files: impl Iterator<Item = (String, Vec<u8>)>) {
         accepted += 1;
     }
     assert!(accepted > 0);
+}
+
+/// Plan 2.4 (spec §13.4 item 6): an envelope made from an HTML source
+/// completes like any other, and each field's value is drawn inside the
+/// spot the layout gave it on the finished PDF.
+async fn html_values_land_on_their_spots() {
+    let e = Arc::new(env_pdf().await);
+    let token = e.token_a(&e.sender_a).await;
+    let source = "<h1>Terms</h1><p>City: <input data-ds-type=\"text\" name=\"city\" \
+        value=\"Springfield\" readonly></p><p>Zip: <input data-ds-type=\"text\" \
+        name=\"zip\" value=\"90210\" readonly></p>";
+    let definition = json!({"status":"sent","emailSubject":"Terms","documents":[{
+        "documentId":"1","name":"Terms","htmlDefinition":{"source":source}}],
+        "recipients":{"signers":[person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let stored = tx
+        .document_reflow(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap()
+        .expect("the resolved document");
+    tx.rollback().await.unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored.document).unwrap();
+    // The laid-out PDF leaves the spots empty: completion draws the values.
+    let doc = e.read_documents(id).await.remove(0);
+    let laid: String = Document::open(e.read_content(&doc).await)
+        .unwrap()
+        .text()
+        .unwrap()
+        .into_iter()
+        .flat_map(|p| p.glyphs)
+        .map(|g| g.text)
+        .collect();
+    assert!(laid.contains("City"), "{laid}");
+    assert!(
+        !laid.contains("Springfield") && !laid.contains("90210"),
+        "{laid}"
+    );
+    let c = Case {
+        e: e.clone(),
+        id,
+        w: Arc::new(Worker::default()),
+        keys: Arc::new(Keys::new(
+            e.store.clone(),
+            e.ring.clone(),
+            e.clock.clone(),
+            None,
+            None,
+        )),
+        fonts: Fonts::load(None).unwrap(),
+    };
+    c.finish().await;
+    c.run().await.unwrap();
+    c.done().await;
+    let file = c
+        .files()
+        .await
+        .into_iter()
+        .find(|f| f.kind != SealedKind::Certificate)
+        .unwrap();
+    let pages = Document::open(c.bytes(&file).await)
+        .unwrap()
+        .text()
+        .unwrap();
+    let spots = stored["spots"].as_array().unwrap();
+    assert_eq!(spots.len(), 2, "{stored}");
+    for (label, value) in [("city", "Springfield"), ("zip", "90210")] {
+        let spot = spots.iter().find(|s| s["tabLabel"] == label).unwrap();
+        let n = |k: &str| spot[k].as_f64().unwrap();
+        let (x, y, w, h) = (n("x"), n("y"), n("width"), n("height"));
+        let page = &pages[spot["page"].as_u64().unwrap() as usize - 1];
+        let inside: String = page
+            .glyphs
+            .iter()
+            .filter(|g| {
+                let b = &g.bounds;
+                b.x >= x - 1.0
+                    && b.x + b.width <= x + w + 1.0
+                    && b.y >= y - 1.0
+                    && b.y + b.height <= y + h + 1.0
+            })
+            .map(|g| g.text.as_str())
+            .collect();
+        assert_eq!(inside, value, "{label} at {spot}");
+    }
 }

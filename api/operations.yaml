@@ -82,6 +82,22 @@
   method: put
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents
   docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopedocuments/updatelist/
+- operationId: ResponsiveHtml_GetEnvelopeHtmlDefinitions
+  method: get
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/html_definitions
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopehtmldefinitions/list/
+- operationId: ResponsiveHtml_GetEnvelopeDocumentHtmlDefinitions
+  method: get
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/html_definitions
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopedocumenthtmldefinitions/get/
+- operationId: ResponsiveHtml_PostResponsiveHtmlPreview
+  method: post
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/responsive_html_preview
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/responsivehtmlpreview/create/
+- operationId: ResponsiveHtml_PostDocumentResponsiveHtmlPreview
+  method: post
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/responsive_html_preview
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/documentresponsivehtmlpreview/create/
 - operationId: Documents_PutDocument
   method: put
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}

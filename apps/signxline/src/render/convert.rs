@@ -405,3 +405,39 @@ pub fn signature(bytes: &[u8]) -> Result<Reply, PdfFailure> {
     writer.finish().map_err(|_| bad)?;
     Ok(Reply::Rewritten(output.into()))
 }
+
+/// Reads an HTML source and lays out what it gave (Plan 2.4 spec §4, §9).
+/// What the sender wrote wrong comes back as problems: a source that is
+/// not UTF-8, a refused tag, content that does not fit the page.
+pub fn read_html(
+    job: &signxline_api::render::HtmlJob,
+    fonts: &signxline_fonts::Fonts,
+) -> signxline_api::render::HtmlRead {
+    use signxline_api::render::{HtmlLaid, HtmlRead, html_too_large};
+    use signxline_templates::{Code, Problems, RenderError};
+    let refused = |place: &str, code: Code, text: &str| {
+        let mut problems = Problems::default();
+        problems.add(place, code, text);
+        HtmlRead::Refused(problems)
+    };
+    if let Some(problems) = html_too_large(job) {
+        return HtmlRead::Refused(problems);
+    }
+    let Ok(source) = std::str::from_utf8(&job.source) else {
+        return refused("source", Code::Invalid, "The source is not UTF-8.");
+    };
+    let document =
+        match signxline_templates::read_html(source, &job.settings, &job.recipients, &job.tabs) {
+            Ok(document) => document,
+            Err(problems) => return HtmlRead::Refused(problems),
+        };
+    match signxline_templates::render(&document.filled, fonts, job.made_at) {
+        Ok(rendered) => HtmlRead::Laid(HtmlLaid { document, rendered }),
+        // The library's own text is not the sender's to read.
+        Err(RenderError::Pdf(_)) => {
+            refused("", Code::Invalid, "The document could not be laid out.")
+        }
+        Err(RenderError::Pages) => refused("", Code::Limit, &RenderError::Pages.to_string()),
+        Err(e) => refused("", Code::Invalid, &e.to_string()),
+    }
+}

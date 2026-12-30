@@ -219,7 +219,7 @@ pub(crate) async fn create_from(
     let brand_locked = brand.is_some()
         && (definition.brand_lock.unwrap_or(false)
             || brands.iter().any(|(id, lock)| *lock && id.is_some()));
-    let signer_tabs = take_definition_tabs(definition.recipients.as_mut())?;
+    let mut signer_tabs = take_definition_tabs(definition.recipients.as_mut())?;
     let assigned = assigned_recipients(definition.documents.as_deref())?;
     let notification = match definition.event_notification.take() {
         Some(input) => input.into_settings(state.connect.allow_private_targets)?,
@@ -257,7 +257,11 @@ pub(crate) async fn create_from(
     if checked.send {
         require_filled(&account_fields, &fields)?;
     }
-    let tabs = definition_tabs(envelope_id, &checked, &signer_tabs, rules.tabs)?;
+    // The tabs on HTML sources are placed by the layout, after the read.
+    let html_documents = checked.documents.iter().filter(|d| d.has_html_source());
+    let html_documents = html_documents.map(|d| d.document_id).collect();
+    let markers = crate::html_intake::take_marker_tabs(&mut signer_tabs, &html_documents);
+    let mut tabs = definition_tabs(envelope_id, &checked, &signer_tabs, rules.tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
     let now = now_millis(&*state.oauth.clock);
 
@@ -310,9 +314,47 @@ pub(crate) async fn create_from(
         transform_pdf_fields,
         envelope_id_stamping,
     } = checked;
+    let document_ids: Vec<u32> = documents.iter().map(|d| d.document_id).collect();
     let names = used.as_ref().map(|u| &u.parts);
     let mut received = intake::receive(&state.config, documents, parts.as_mut(), names).await?;
     drop(parts);
+    // A copied template document keeps its reflow (Plan 2.4 spec §7).
+    if let Some(used) = &used {
+        for doc in &mut received {
+            if let Some(reflow) = used.reflows.get(&doc.document_id) {
+                doc.reflow = Some(reflow.clone());
+            }
+        }
+    }
+    let html_pdfs = if html_documents.is_empty() {
+        vec![None; received.len()]
+    } else {
+        let pages = BTreeMap::new();
+        let envelope = EnvelopeTabs {
+            envelope_id,
+            draft: true,
+            documents: document_ids,
+            pages: &pages,
+            tabs: &[],
+            sources: &[],
+            switches: rules.tabs,
+        };
+        let (pdfs, placed) = crate::html_intake::read_sources(
+            state,
+            caller.account.id,
+            &mut received,
+            &recipients,
+            &markers,
+            &signer_ids(&recipients),
+            &envelope,
+            &tabs,
+            now,
+            used.as_ref().map_or(&BTreeMap::new(), |u| &u.html_scopes),
+        )
+        .await?;
+        tabs.extend(placed);
+        pdfs
+    };
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
         brand,
@@ -344,15 +386,30 @@ pub(crate) async fn create_from(
     // Converting and preparing may take long: both come before the first
     // blob is put (module documentation), within one budget.
     let (pdfs, prepared) = if new.sent.is_some() {
+        // An HTML source is prepared as the PDF its layout gave.
         let mut inputs: Vec<PreparedInput> = received
             .iter()
-            .map(|doc| PreparedInput {
-                document_id: doc.document_id,
-                file_extension: doc.file_extension.clone(),
-                bytes: doc.bytes.clone(),
+            .zip(&html_pdfs)
+            .map(|(doc, html_pdf)| match html_pdf {
+                Some(pdf) => PreparedInput {
+                    document_id: doc.document_id,
+                    file_extension: PDF.to_owned(),
+                    bytes: pdf.clone(),
+                },
+                None => PreparedInput {
+                    document_id: doc.document_id,
+                    file_extension: doc.file_extension.clone(),
+                    bytes: doc.bytes.clone(),
+                },
             })
             .collect();
-        let (pdfs, deadline) = convert(state, inputs.iter_mut().collect(), Instant::now()).await?;
+        let (mut pdfs, deadline) =
+            convert(state, inputs.iter_mut().collect(), Instant::now()).await?;
+        for (pdf, html_pdf) in pdfs.iter_mut().zip(&html_pdfs) {
+            if html_pdf.is_some() {
+                pdf.clone_from(html_pdf);
+            }
+        }
         new.deadline = Some(deadline);
         let mut work = create_work(&new, inputs);
         let preparation = prepare(state, caller.account.id, &work, deadline).await?;
@@ -362,7 +419,7 @@ pub(crate) async fn create_from(
         }
         (pdfs, Some((work, preparation)))
     } else {
-        (vec![None; received.len()], None)
+        (html_pdfs, None)
     };
     let metas = intake::put_all(&state.blobs, &caller.account, &received).await?;
     release_uploads(&mut received);
@@ -539,6 +596,16 @@ fn document_prep(
         prepared_build: None,
         page_count: None,
     }
+}
+
+/// The IDs of the signers, in the order sent: the order of the signers'
+/// tabs.
+fn signer_ids(recipients: &[NewRecipient]) -> Vec<u32> {
+    recipients
+        .iter()
+        .filter(|r| r.kind == RecipientKind::Signer)
+        .map(|r| r.recipient_id)
+        .collect()
 }
 
 /// The rows of the signers' tabs of a checked definition: the signers are
@@ -1228,6 +1295,7 @@ impl Rows {
                     size: meta.size,
                     sha256: meta.sha256,
                     source: None,
+                    reflow: doc.reflow.clone(),
                 };
                 match pdf {
                     Some(pdf) => converted_row(row, pdf),
@@ -2640,6 +2708,8 @@ pub(crate) async fn create_staged(
         order: 1,
         transform_pdf_fields: false,
         bytes: Bytes::new(),
+        html: None,
+        reflow: None,
     };
     let new = NewEnvelope {
         brand: None,
@@ -2766,6 +2836,8 @@ mod tests {
             order: 1,
             transform_pdf_fields: false,
             bytes: bytes.clone(),
+            html: None,
+            reflow: None,
         }];
         release_uploads(&mut docs);
         assert!(bytes.is_unique());
