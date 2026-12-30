@@ -2268,6 +2268,45 @@ fn case(op: Operation) -> Case {
         Operation::BrandsDeleteGroupBrands => {
             Case::new(Method::DELETE, "/groups/{groupId}/brands", Kind::Refused)
         }
+        Operation::SigningGroupsGetSigningGroups => {
+            Case::new(Method::GET, "/signing_groups", AccountRead)
+        }
+        Operation::SigningGroupsPostSigningGroups => {
+            Case::new(Method::POST, "/signing_groups", AdminOnly)
+                .body(|_| json!({"groups":[{"groupName":"Created"}]}))
+        }
+        Operation::SigningGroupsPutSigningGroups => {
+            Case::new(Method::PUT, "/signing_groups", AdminOnly)
+                .body(|id| json!({"groups":[{"signingGroupId":id,"groupName":"Test"}]}))
+        }
+        Operation::SigningGroupsDeleteSigningGroups => {
+            Case::new(Method::DELETE, "/signing_groups", AdminOnly)
+                .body(|id| json!({"groups":[{"signingGroupId":id}]}))
+        }
+        Operation::SigningGroupsGetSigningGroup => {
+            Case::new(Method::GET, "/signing_groups/{signingGroupId}", AccountRead)
+        }
+        Operation::SigningGroupsPutSigningGroup => {
+            Case::new(Method::PUT, "/signing_groups/{signingGroupId}", AdminOnly)
+                .body(|_| json!({"groupName":"Team"}))
+        }
+        Operation::SigningGroupsGetSigningGroupUsers => Case::new(
+            Method::GET,
+            "/signing_groups/{signingGroupId}/users",
+            AccountRead,
+        ),
+        Operation::SigningGroupsPutSigningGroupUsers => Case::new(
+            Method::PUT,
+            "/signing_groups/{signingGroupId}/users",
+            AdminOnly,
+        )
+        .body(|_| json!({"users":[{"email":"guest@example.org","userName":"Guest"}]})),
+        Operation::SigningGroupsDeleteSigningGroupUsers => Case::new(
+            Method::DELETE,
+            "/signing_groups/{signingGroupId}/users",
+            AdminOnly,
+        )
+        .body(|_| json!({"users":[{"email":"guest@example.org"}]})),
         Operation::GroupsGetGroups => Case::new(Method::GET, "/groups", AccountRead),
         Operation::GroupsPostGroups => Case::new(Method::POST, "/groups", AdminOnly)
             .body(|_| json!({"groups":[{"groupName":"Created"}]})),
@@ -2344,6 +2383,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{brandId}", envelope)
         .replace("{logoType}", "email")
         .replace("{resourceContentType}", "email")
+        .replace("{signingGroupId}", &c.group_id)
         .replace("{groupId}", &c.group_id)
         .replace("{permissionProfileId}", &c.profile_id.to_string())
         .replace("{templateId}", envelope)
@@ -2395,7 +2435,7 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
             "application/json",
             serde_json::to_vec(&make(match c.template {
                 "/users" | "/groups/{groupId}/users" => &c.user_id,
-                "/groups" => &c.group_id,
+                "/groups" | "/signing_groups" => &c.group_id,
                 _ => envelope,
             }))
             .unwrap(),
@@ -2935,6 +2975,32 @@ async fn every_api_operation_isolated() {
                 .await
                 .id
                 .to_string();
+        }
+        if template.starts_with("/signing_groups") {
+            let mut tx = x.e._app.store.begin().await.unwrap();
+            let lock = tx.change_rights(x.e.a).await.unwrap();
+            let group = signxline_store::SigningGroup {
+                id: signxline_store::SigningGroupId(0),
+                name: name.into(),
+                email: String::new(),
+                created_at: t0(),
+                created_by: "Admin".into(),
+                modified_at: t0(),
+                modified_by: x.admin_a.id,
+                members: vec![signxline_store::Member {
+                    id: signxline_store::MemberId(uuid::Uuid::new_v4()),
+                    name: "Guest".into(),
+                    email: "guest@example.org".into(),
+                }],
+            };
+            c.group_id = tx
+                .save_signing_group(&lock, &group)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .to_string();
+            tx.commit().await.unwrap();
         }
         if template.starts_with("/groups") {
             let mut tx = x.e._app.store.begin().await.unwrap();

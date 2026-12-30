@@ -207,6 +207,15 @@ pub enum Operation {
     BrandsGetGroupBrands,
     BrandsPutGroupBrands,
     BrandsDeleteGroupBrands,
+    SigningGroupsGetSigningGroups,
+    SigningGroupsPutSigningGroups,
+    SigningGroupsPostSigningGroups,
+    SigningGroupsDeleteSigningGroups,
+    SigningGroupsGetSigningGroup,
+    SigningGroupsPutSigningGroup,
+    SigningGroupsGetSigningGroupUsers,
+    SigningGroupsPutSigningGroupUsers,
+    SigningGroupsDeleteSigningGroupUsers,
     GroupsGetGroups,
     GroupsPostGroups,
     GroupsPutGroups,
@@ -479,6 +488,17 @@ impl Operation {
             Operation::BrandsGetGroupBrands => "Brands_GetGroupBrands",
             Operation::BrandsPutGroupBrands => "Brands_PutGroupBrands",
             Operation::BrandsDeleteGroupBrands => "Brands_DeleteGroupBrands",
+            Operation::SigningGroupsGetSigningGroups => "SigningGroups_GetSigningGroups",
+            Operation::SigningGroupsPutSigningGroups => "SigningGroups_PutSigningGroups",
+            Operation::SigningGroupsPostSigningGroups => "SigningGroups_PostSigningGroups",
+            Operation::SigningGroupsDeleteSigningGroups => "SigningGroups_DeleteSigningGroups",
+            Operation::SigningGroupsGetSigningGroup => "SigningGroups_GetSigningGroup",
+            Operation::SigningGroupsPutSigningGroup => "SigningGroups_PutSigningGroup",
+            Operation::SigningGroupsGetSigningGroupUsers => "SigningGroups_GetSigningGroupUsers",
+            Operation::SigningGroupsPutSigningGroupUsers => "SigningGroups_PutSigningGroupUsers",
+            Operation::SigningGroupsDeleteSigningGroupUsers => {
+                "SigningGroups_DeleteSigningGroupUsers"
+            }
             Operation::GroupsGetGroups => "Groups_GetGroups",
             Operation::GroupsPostGroups => "Groups_PostGroups",
             Operation::GroupsPutGroups => "Groups_PutGroups",
@@ -1180,6 +1200,51 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/groups/{groupId}/brands",
         Operation::BrandsDeleteGroupBrands,
     ),
+    (
+        Method::GET,
+        "/signing_groups",
+        Operation::SigningGroupsGetSigningGroups,
+    ),
+    (
+        Method::PUT,
+        "/signing_groups",
+        Operation::SigningGroupsPutSigningGroups,
+    ),
+    (
+        Method::POST,
+        "/signing_groups",
+        Operation::SigningGroupsPostSigningGroups,
+    ),
+    (
+        Method::DELETE,
+        "/signing_groups",
+        Operation::SigningGroupsDeleteSigningGroups,
+    ),
+    (
+        Method::GET,
+        "/signing_groups/{signingGroupId}",
+        Operation::SigningGroupsGetSigningGroup,
+    ),
+    (
+        Method::PUT,
+        "/signing_groups/{signingGroupId}",
+        Operation::SigningGroupsPutSigningGroup,
+    ),
+    (
+        Method::GET,
+        "/signing_groups/{signingGroupId}/users",
+        Operation::SigningGroupsGetSigningGroupUsers,
+    ),
+    (
+        Method::PUT,
+        "/signing_groups/{signingGroupId}/users",
+        Operation::SigningGroupsPutSigningGroupUsers,
+    ),
+    (
+        Method::DELETE,
+        "/signing_groups/{signingGroupId}/users",
+        Operation::SigningGroupsDeleteSigningGroupUsers,
+    ),
     (Method::GET, "/groups", Operation::GroupsGetGroups),
     (Method::POST, "/groups", Operation::GroupsPostGroups),
     (Method::PUT, "/groups", Operation::GroupsPutGroups),
@@ -1576,6 +1641,25 @@ fn handler_for(
         Operation::BrandsGetGroupBrands => get(unsupported).layer(small),
         Operation::BrandsPutGroupBrands => put(unsupported).layer(small),
         Operation::BrandsDeleteGroupBrands => delete(unsupported).layer(small),
+        Operation::SigningGroupsGetSigningGroups => get(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsPutSigningGroups => put(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsPostSigningGroups => {
+            post(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsDeleteSigningGroups => {
+            delete(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsGetSigningGroup => get(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsPutSigningGroup => put(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsGetSigningGroupUsers => {
+            get(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsPutSigningGroupUsers => {
+            put(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsDeleteSigningGroupUsers => {
+            delete(crate::signing_groups::handle).layer(small)
+        }
         Operation::GroupsGetGroups => get(crate::users::handle).layer(small),
         Operation::GroupsPostGroups => post(crate::users::handle).layer(small),
         Operation::GroupsPutGroups => put(crate::users::handle).layer(small),

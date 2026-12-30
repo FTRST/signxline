@@ -74,6 +74,9 @@ pub(crate) fn least(op: Operation) -> Need {
         | BrandsPutGroupBrands
         | BrandsDeleteGroupBrands
         | BrandsGetGroupBrands
+        | SigningGroupsGetSigningGroups
+        | SigningGroupsGetSigningGroup
+        | SigningGroupsGetSigningGroupUsers
         | GroupsGetGroups
         | GroupsGetGroupUsers
         | PermissionProfilesGetPermissionProfiles
@@ -161,6 +164,12 @@ pub(crate) fn least(op: Operation) -> Need {
         | BrandDeleteBrand
         | BrandLogoPutBrandLogo
         | BrandLogoDeleteBrandLogo
+        | SigningGroupsPutSigningGroups
+        | SigningGroupsPostSigningGroups
+        | SigningGroupsDeleteSigningGroups
+        | SigningGroupsPutSigningGroup
+        | SigningGroupsPutSigningGroupUsers
+        | SigningGroupsDeleteSigningGroupUsers
         | GroupsPostGroups
         | GroupsPutGroups
         | GroupsDeleteGroups
@@ -262,6 +271,9 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | BrandsPutGroupBrands
         | BrandsDeleteGroupBrands
         | BrandsGetGroupBrands
+        | SigningGroupsGetSigningGroups
+        | SigningGroupsGetSigningGroup
+        | SigningGroupsGetSigningGroupUsers
         | GroupsGetGroups
         | GroupsGetGroupUsers
         | PermissionProfilesGetPermissionProfiles
@@ -300,6 +312,12 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | BrandDeleteBrand
         | BrandLogoPutBrandLogo
         | BrandLogoDeleteBrandLogo
+        | SigningGroupsPutSigningGroups
+        | SigningGroupsPostSigningGroups
+        | SigningGroupsDeleteSigningGroups
+        | SigningGroupsPutSigningGroup
+        | SigningGroupsPutSigningGroupUsers
+        | SigningGroupsDeleteSigningGroupUsers
         | GroupsPostGroups
         | GroupsPutGroups
         | GroupsDeleteGroups

@@ -36,7 +36,7 @@ const MAX_ADDRESS: usize = 2048;
 const MAX_LANGUAGES: usize = 100;
 /// Text without control characters: it goes into mail headers, and PostgreSQL
 /// takes no NUL.
-fn string(v: &Value) -> Result<&str, ApiError> {
+pub(crate) fn string(v: &Value) -> Result<&str, ApiError> {
     v.as_str()
         .filter(|s| !s.contains(char::is_control))
         .ok_or(Invalid)
@@ -49,7 +49,7 @@ fn optional(v: &Value) -> Result<String, ApiError> {
     }
 }
 /// An optional name or label, with at most 100 characters as a brand's name.
-fn label(v: &Value) -> Result<String, ApiError> {
+pub(crate) fn label(v: &Value) -> Result<String, ApiError> {
     optional(v).and_then(|s| (s.chars().count() <= 100).then_some(s).ok_or(Invalid))
 }
 fn array(v: &Value) -> Result<&[Value], ApiError> {

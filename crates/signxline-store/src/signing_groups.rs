@@ -1,0 +1,274 @@
+//! A signing group belongs to one account. Its members need no account.
+use crate::{RightsLock, StoreError};
+use serde::{Deserialize, Serialize};
+use signxline_core::{AccountId, UserId};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct SigningGroupId(pub i64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MemberId(pub Uuid);
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    pub id: MemberId,
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SigningGroup {
+    #[serde(skip)]
+    pub id: SigningGroupId,
+    pub name: String,
+    pub email: String,
+    pub created_at: OffsetDateTime,
+    pub created_by: String,
+    pub modified_at: OffsetDateTime,
+    pub modified_by: UserId,
+    #[serde(skip)]
+    pub members: Vec<Member>,
+}
+
+#[async_trait::async_trait]
+pub trait SigningGroupTx: Send {
+    async fn signing_groups(
+        &mut self,
+        account: AccountId,
+        with_members: bool,
+    ) -> Result<Vec<SigningGroup>, StoreError>;
+    async fn signing_group(
+        &mut self,
+        account: AccountId,
+        id: SigningGroupId,
+    ) -> Result<Option<SigningGroup>, StoreError>;
+    /// Zero asks for a new ID. None means an open envelope needs the last member.
+    async fn save_signing_group(
+        &mut self,
+        lock: &RightsLock,
+        g: &SigningGroup,
+    ) -> Result<Option<SigningGroupId>, StoreError>;
+    async fn delete_signing_group(
+        &mut self,
+        lock: &RightsLock,
+        id: SigningGroupId,
+    ) -> Result<bool, StoreError>;
+    async fn waiting_for(
+        &mut self,
+        account: AccountId,
+        id: SigningGroupId,
+    ) -> Result<bool, StoreError>;
+    async fn member(&mut self, id: MemberId) -> Result<Option<Member>, StoreError>;
+}
+
+macro_rules! signing_group_tx {
+    ($tx:ty, $share:literal, $update:literal) => {
+        impl $tx {
+            async fn locked_group_members(
+                &mut self,
+                account: AccountId,
+                id: crate::SigningGroupId,
+            ) -> Result<Option<Vec<crate::Member>>, StoreError> {
+                let owned: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM signing_group WHERE account_id=$1 AND id=$2)",
+                )
+                .bind(account.to_string())
+                .bind(id.0)
+                .fetch_one(&mut *self.tx)
+                .await?;
+                if !owned {
+                    return Ok(None);
+                }
+                self.group_members(id, true).await.map(Some)
+            }
+            async fn group_members(
+                &mut self,
+                id: crate::SigningGroupId,
+                lock: bool,
+            ) -> Result<Vec<crate::Member>, StoreError> {
+                let sql = if lock {
+                    concat!(
+                        "SELECT details FROM signing_group_member WHERE group_id=$1 ORDER BY id",
+                        $update
+                    )
+                } else {
+                    "SELECT details FROM signing_group_member WHERE group_id=$1 ORDER BY id"
+                };
+                let rows: Vec<sqlx::types::Json<crate::Member>> = sqlx::query_scalar(sql)
+                    .bind(id.0)
+                    .fetch_all(&mut *self.tx)
+                    .await?;
+                let mut members: Vec<_> = rows.into_iter().map(|m| m.0).collect();
+                members.sort_by_cached_key(|m| m.email.to_ascii_lowercase());
+                Ok(members)
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::SigningGroupTx for $tx {
+            async fn signing_groups(
+                &mut self,
+                account: AccountId,
+                with_members: bool,
+            ) -> Result<Vec<crate::SigningGroup>, StoreError> {
+                let rows = sqlx::query_as::<_, (i64, sqlx::types::Json<crate::SigningGroup>)>(
+                    "SELECT id, details FROM signing_group WHERE account_id=$1 ORDER BY name_key",
+                )
+                .bind(account.to_string())
+                .fetch_all(&mut *self.tx)
+                .await?;
+                let mut groups = Vec::new();
+                for (id, sqlx::types::Json(mut g)) in rows {
+                    g.id = crate::SigningGroupId(id);
+                    if with_members {
+                        g.members = self.group_members(g.id, false).await?;
+                    }
+                    groups.push(g);
+                }
+                Ok(groups)
+            }
+            async fn signing_group(
+                &mut self,
+                account: AccountId,
+                id: crate::SigningGroupId,
+            ) -> Result<Option<crate::SigningGroup>, StoreError> {
+                let row: Option<sqlx::types::Json<crate::SigningGroup>> =
+                    sqlx::query_scalar("SELECT details FROM signing_group WHERE account_id=$1 AND id=$2")
+                        .bind(account.to_string())
+                        .bind(id.0)
+                        .fetch_optional(&mut *self.tx)
+                        .await?;
+                let Some(sqlx::types::Json(mut g)) = row else {
+                    return Ok(None);
+                };
+                g.id = id;
+                g.members = self.group_members(id, false).await?;
+                Ok(Some(g))
+            }
+            async fn waiting_for(
+                &mut self,
+                account: AccountId,
+                id: crate::SigningGroupId,
+            ) -> Result<bool, StoreError> {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM recipient r JOIN envelope e ON e.id=r.envelope_id
+                     WHERE e.account_id=$1 AND r.signing_group_id=$2 AND e.status IN ('sent','delivered')
+                       AND r.status NOT IN ('completed','declined'))",
+                )
+                .bind(account.to_string())
+                .bind(id.0)
+                .fetch_one(&mut *self.tx)
+                .await
+                .map_err(Into::into)
+            }
+            async fn member(&mut self, id: crate::MemberId) -> Result<Option<crate::Member>, StoreError> {
+                let row: Option<sqlx::types::Json<crate::Member>> = sqlx::query_scalar(concat!(
+                    "SELECT details FROM signing_group_member WHERE id=$1",
+                    $share
+                ))
+                .bind(id.0.to_string())
+                .fetch_optional(&mut *self.tx)
+                .await?;
+                Ok(row.map(|m| m.0))
+            }
+            async fn delete_signing_group(
+                &mut self,
+                lock: &crate::RightsLock,
+                id: crate::SigningGroupId,
+            ) -> Result<bool, StoreError> {
+                self.locks.check_change(lock)?;
+                let account = lock.account();
+                if self.locked_group_members(account, id).await?.is_none() {
+                    return Ok(false);
+                }
+                if self.waiting_for(account, id).await? {
+                    return Ok(false);
+                }
+                sqlx::query("DELETE FROM signing_group WHERE account_id=$1 AND id=$2")
+                    .bind(account.to_string())
+                    .bind(id.0)
+                    .execute(&mut *self.tx)
+                    .await?;
+                Ok(true)
+            }
+            async fn save_signing_group(
+                &mut self,
+                lock: &crate::RightsLock,
+                g: &crate::SigningGroup,
+            ) -> Result<Option<crate::SigningGroupId>, StoreError> {
+                self.locks.check_change(lock)?;
+                let account = lock.account();
+                let name = g.name.to_lowercase();
+                let (id, old) = if g.id.0 == 0 {
+                    let id = sqlx::query_scalar(
+                        "INSERT INTO signing_group(account_id,name_key,details)
+                         VALUES($1,$2,$3) RETURNING id",
+                    )
+                    .bind(account.to_string())
+                    .bind(name)
+                    .bind(sqlx::types::Json(g))
+                    .fetch_one(&mut *self.tx)
+                    .await?;
+                    (crate::SigningGroupId(id), vec![])
+                } else {
+                    let old = self
+                        .locked_group_members(account, g.id)
+                        .await?
+                        .ok_or(StoreError::NotFound)?;
+                    if g.members.is_empty() && self.waiting_for(account, g.id).await? {
+                        return Ok(None);
+                    }
+                    sqlx::query(
+                        "UPDATE signing_group SET name_key=$1, details=$2 WHERE account_id=$3 AND id=$4",
+                    )
+                    .bind(name)
+                    .bind(sqlx::types::Json(g))
+                    .bind(account.to_string())
+                    .bind(g.id.0)
+                    .execute(&mut *self.tx)
+                    .await?;
+                    (g.id, old)
+                };
+                for m in &old {
+                    if !g.members.iter().any(|n| n.id == m.id) {
+                        sqlx::query("DELETE FROM signing_group_member WHERE id=$1 AND group_id=$2")
+                            .bind(m.id.0.to_string())
+                            .bind(id.0)
+                            .execute(&mut *self.tx)
+                            .await?;
+                    }
+                }
+                for m in &g.members {
+                    if old.contains(m) {
+                        continue;
+                    }
+                    if let Some(before) = old.iter().find(|n| n.id == m.id) {
+                        if !before.email.eq_ignore_ascii_case(&m.email) {
+                            return Err(StoreError::Conflict("member address changed".into()));
+                        }
+                        sqlx::query(
+                            "UPDATE signing_group_member SET details=$1 WHERE group_id=$2 AND id=$3",
+                        )
+                        .bind(sqlx::types::Json(m))
+                        .bind(id.0)
+                        .bind(m.id.0.to_string())
+                        .execute(&mut *self.tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            "INSERT INTO signing_group_member(id,group_id,email_key,details)
+                             VALUES($1,$2,$3,$4)",
+                        )
+                        .bind(m.id.0.to_string())
+                        .bind(id.0)
+                        .bind(m.email.to_ascii_lowercase())
+                        .bind(sqlx::types::Json(m))
+                        .execute(&mut *self.tx)
+                        .await?;
+                    }
+                }
+                Ok(Some(id))
+            }
+        }
+    };
+}
+pub(crate) use signing_group_tx;

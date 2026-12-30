@@ -200,6 +200,21 @@ impl RequestBody for BrandsRequest {
     const CONTRACT: ContractType = ContractType::BrandsRequest;
 }
 #[derive(serde::Deserialize)]
+pub(crate) struct SigningGroup(pub serde_json::Value);
+impl RequestBody for SigningGroup {
+    const CONTRACT: ContractType = ContractType::SigningGroup;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct SigningGroupUsers(pub serde_json::Value);
+impl RequestBody for SigningGroupUsers {
+    const CONTRACT: ContractType = ContractType::SigningGroupUsers;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct SigningGroupInformation(pub serde_json::Value);
+impl RequestBody for SigningGroupInformation {
+    const CONTRACT: ContractType = ContractType::SigningGroupInformation;
+}
+#[derive(serde::Deserialize)]
 pub(crate) struct GroupInformation(pub serde_json::Value);
 impl RequestBody for GroupInformation {
     const CONTRACT: ContractType = ContractType::GroupInformation;
@@ -979,6 +994,12 @@ mod tests {
             of::<super::BrandsRequest>("Brands_DeleteBrands", &mut unknown),
             of::<super::BrandsRequest>("Brands_DeleteGroupBrands", &mut unknown),
             of::<super::BrandsRequest>("Brands_PutGroupBrands", &mut unknown),
+            of::<super::SigningGroupInformation>("SigningGroups_PutSigningGroups", &mut unknown),
+            of::<super::SigningGroupInformation>("SigningGroups_PostSigningGroups", &mut unknown),
+            of::<super::SigningGroupInformation>("SigningGroups_DeleteSigningGroups", &mut unknown),
+            of::<super::SigningGroup>("SigningGroups_PutSigningGroup", &mut unknown),
+            of::<super::SigningGroupUsers>("SigningGroups_PutSigningGroupUsers", &mut unknown),
+            of::<super::SigningGroupUsers>("SigningGroups_DeleteSigningGroupUsers", &mut unknown),
             of::<super::GroupInformation>("Groups_PostGroups", &mut unknown),
             of::<super::GroupInformation>("Groups_PutGroups", &mut unknown),
             of::<super::GroupInformation>("Groups_DeleteGroups", &mut unknown),

@@ -434,6 +434,10 @@ async fn add_member(store: &dyn Store, user: UserId, account: AccountId, role: B
 }
 
 impl Env {
+    pub fn sqlite_path(&self) -> PathBuf {
+        self._dir.path().join("db.sqlite")
+    }
+
     /// A further user, active, with no membership yet.
     pub async fn add_user(&self, name: &str, email: &str) -> User {
         add_user(&*self.store, name, email).await
@@ -2345,4 +2349,13 @@ save_brand(lock:&RightsLock,b:&Brand)->Result<(),StoreError>;
 delete_brand(lock:&RightsLock,id:BrandId)->Result<(),StoreError>;
 brand_defaults(account:AccountId)->Result<BrandDefaults,StoreError>;
 set_brand_default(lock:&RightsLock,kind:BrandKind,id:Option<BrandId>)->Result<(),StoreError>;
+}
+use signxline_store::{Member, MemberId, SigningGroup, SigningGroupId};
+forward_tx! {SigningGroupTx,
+signing_groups(account:AccountId,with_members:bool)->Result<Vec<SigningGroup>,StoreError>;
+signing_group(account:AccountId,id:SigningGroupId)->Result<Option<SigningGroup>,StoreError>;
+save_signing_group(lock:&RightsLock,g:&SigningGroup)->Result<Option<SigningGroupId>,StoreError>;
+delete_signing_group(lock:&RightsLock,id:SigningGroupId)->Result<bool,StoreError>;
+waiting_for(account:AccountId,id:SigningGroupId)->Result<bool,StoreError>;
+member(id:MemberId)->Result<Option<Member>,StoreError>;
 }

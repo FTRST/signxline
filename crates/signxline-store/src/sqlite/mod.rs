@@ -5328,3 +5328,4 @@ crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);
 crate::brands::brand_tx!(SqliteTx);
 
 crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);
+crate::signing_groups::signing_group_tx!(SqliteTx, "", "");

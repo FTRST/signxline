@@ -16,3 +16,29 @@ ALTER TABLE envelope ADD COLUMN brand_id TEXT REFERENCES brand(id) ON DELETE SET
 ALTER TABLE envelope ADD COLUMN brand_lock BOOLEAN NOT NULL DEFAULT FALSE;
 -- Deleting a brand looks for its envelopes.
 CREATE INDEX envelope_brand ON envelope(brand_id) WHERE brand_id IS NOT NULL;
+
+CREATE TABLE signing_group (
+    id BIGSERIAL PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES account(id),
+    name_key TEXT NOT NULL,
+    details JSONB NOT NULL,
+    UNIQUE(account_id, name_key)
+);
+CREATE TABLE signing_group_member (
+    id TEXT PRIMARY KEY,
+    group_id BIGINT NOT NULL REFERENCES signing_group(id) ON DELETE CASCADE,
+    email_key TEXT NOT NULL,
+    details JSONB NOT NULL,
+    UNIQUE(group_id, email_key)
+);
+
+-- Copies survive deletion of the group or the member.
+ALTER TABLE recipient ADD COLUMN signing_group_id BIGINT;
+ALTER TABLE recipient ADD COLUMN signing_group_name TEXT;
+ALTER TABLE recipient ADD COLUMN hold BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE recipient ADD COLUMN holder_id TEXT;
+ALTER TABLE recipient ADD COLUMN holder_name TEXT;
+ALTER TABLE recipient ADD COLUMN holder_email TEXT;
+ALTER TABLE recipient ADD COLUMN signing_group_users JSONB;
+CREATE INDEX recipient_signing_group ON recipient(signing_group_id)
+    WHERE signing_group_id IS NOT NULL;

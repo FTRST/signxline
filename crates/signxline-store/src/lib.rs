@@ -4,7 +4,9 @@
 mod account_settings;
 mod blobs;
 mod brands;
+mod signing_groups;
 pub use brands::*;
+pub use signing_groups::*;
 mod bulk;
 mod completion;
 mod connect;
@@ -202,6 +204,7 @@ pub trait Tx:
     ProfileTx
     + DirectoryTx
     + BrandTx
+    + SigningGroupTx
     + IdentityTx
     + RightsTx
     + ConnectTx

@@ -30,6 +30,7 @@ mod console;
 mod groups;
 mod invitations;
 mod profiles;
+mod signing_groups;
 mod users;
 pub use console::console_router;
 pub use console::{TicketInput, VisitKind, issue_visit};

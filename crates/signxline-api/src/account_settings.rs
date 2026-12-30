@@ -253,6 +253,13 @@ const fn days(path: &'static str) -> Property {
 
 /// Every property that is shown.
 const ROWS: &[Property] = &[
+    switch("allowSigningGroups", "true"),
+    fixed("maximumSigningGroups", Kind::Number(50), Origin::Is("50")),
+    fixed(
+        "maximumUsersPerSigningGroup",
+        Kind::Number(50),
+        Origin::Is("50"),
+    ),
     switch("canSelfBrandSend", "true"),
     switch("canSelfBrandSign", "true"),
     // Spec §3.2. The signing page and the PDF read this one from its column.
@@ -938,6 +945,16 @@ pub async fn set_dates(
         .await?;
     }
     Ok(true)
+}
+
+pub(crate) async fn allow_signing_groups(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+) -> Result<bool, ApiError> {
+    Ok(Current::read(tx, state, account)
+        .await?
+        .flag("allowSigningGroups"))
 }
 
 pub(crate) async fn can_brand(

@@ -5459,3 +5459,4 @@ crate::directory::directory_tx!(PgTx, Postgres, |at| at, false);
 crate::brands::brand_tx!(PgTx);
 
 crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);
+crate::signing_groups::signing_group_tx!(PgTx, " FOR SHARE", " FOR UPDATE");

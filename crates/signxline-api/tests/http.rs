@@ -73,10 +73,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 163);
+    assert_eq!(ROUTES.len(), 172);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 163);
+    assert_eq!(ops.len(), 172);
 }
 
 #[tokio::test]
@@ -134,11 +134,22 @@ async fn every_route_is_served() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     let template = made["templateId"].as_str().unwrap();
+    let (_, _, made) = e
+        .call(
+            "SigningGroups_PostSigningGroups",
+            Method::POST,
+            &account_path(e.a.id, "/signing_groups"),
+            Some(&admin),
+            Some(&json!({"groups":[{"groupName":"Team"}]})),
+        )
+        .await;
+    let team = made["groups"][0]["signingGroupId"].as_str().unwrap();
     for (method, path, op) in ROUTES {
         let uri = account_path(
             e.a.id,
             &fill(
                 &path
+                    .replace("{signingGroupId}", team)
                     .replace("{brandId}", &brand.id.0.to_string())
                     .replace("{templateId}", template)
                     .replace("{bulkSendBatchId}", &batch.id.to_string())
