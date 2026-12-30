@@ -7,9 +7,9 @@
 //
 //   {"pins": <parsePins>, "sources": [{"language", "commit", "added": [file]}],
 //    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
-//    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty", "reason",
+//    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty|not_offered", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
-//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}],
+//        "result": "pass|fail|not_run|faulty|not_offered", "seconds", "tests": [name], "log": "logs/…txt"}]}],
 //    "own": [{"check", "language", "result", "reason", "runs"}]}
 //
 // `own` has our own checks with the SDKs, for what no example of DocuSign's does.
@@ -31,7 +31,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { LANGUAGES, parsePins } from "./pins.mjs";
+import { CLIENTS, LANGUAGES, parsePins } from "./pins.mjs";
 
 export const SCENARIOS = [
   "Embedded signing", "Signing via email", "Send binary documents", "List envelopes", "Envelope info",
@@ -42,17 +42,24 @@ export const SCENARIOS = [
   "Embedded sending", "Embedded console",
   "Create a permission profile", "Give a group a profile", "Change one profile setting",
   "Delete a permission profile", "Shared access (example 43, web app not run)",
+  "Create a template", "Use a template", "Add a document to a template",
+  "Set template tab values", "Responsive signing with formulas",
 ];
+// Rows in the last published matrix. New scenarios come after them.
+export const PUBLISHED = 33;
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
-export const OWN = { settings: "Account settings (signxline's own check)" };
-// The scenario whose envelope each of these uses.
-export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15 };
+export const OWN = {
+  settings: { title: "Account settings (signxline's own check)", languages: LANGUAGES },
+  smoke: { title: "SDK smoke test", languages: CLIENTS },
+};
+// The scenario whose envelope or template each of these uses.
+export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15, 30: 29, 31: 29, 32: 29 };
 // Examples with upstream tests, and those repeated for both seal levels.
 const SUITE = [1, 2, 10];
 const SIGNED = [1, 2, 10, 11];
 const NAMES = { node: "Node", python: "Python", java: "Java", csharp: "C#" };
-const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty example" };
+const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty example", not_offered: "not offered" };
 // Examples that can't work at the pinned commit, whatever the server does. Only
 // these cells may say so, and only if the run saw that very fault.
 export const FAULTY = {
@@ -63,6 +70,22 @@ export const FAULTY = {
   "28, csharp": "the lookup parses the optional rate limit reset before checking for null. Web app not run",
   "16, node": "the example gives the workflow under a name that its SDK ignores, so the request has no body",
 };
+
+export function notOffered(entries) {
+  const cells = {};
+  for (const [key, gap] of entries) {
+    if (!NUMBERS.some(n => LANGUAGES.some(lang => key === `${n}, ${lang}`)) ||
+        Object.hasOwn(cells, key) || Object.hasOwn(FAULTY, key)) {
+      throw new Error("unknown or repeated cell: " + key);
+    }
+    cells[key] = gap;
+  }
+  return cells;
+}
+
+export const NOT_OFFERED = notOffered(LANGUAGES.map(lang => [`33, ${lang}`, {
+  field: "formulaTabs", reason: "The server refuses formulaTabs. The form also needs merged cells.",
+}]));
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const MATRIX = here("../../../docs/compat/matrix.md");
@@ -84,7 +107,7 @@ export function kindOf({ languages, scenario, named, standIn, weekly }) {
   if (weekly || standIn) {
     return weekly ? "weekly" : "stand_in";
   }
-  const all = LANGUAGES.every((language) => languages.includes(language));
+  const all = [...LANGUAGES, ...CLIENTS].every((language) => languages.includes(language));
   return all && !scenario && !named ? "full" : "partial";
 }
 
@@ -125,12 +148,14 @@ export function validSeal(rows, level) {
     rows.some(row => row?.validator === name && row.verdict === "pass" && row.level === level));
 }
 
-// Whether this cell is settled: passed, or an example that can't work.
-export const isSettled = ({ result }) => result === "pass" || result === "faulty";
+// A known fault or refusal is settled but does not count as a pass.
+export const isSettled = ({ result }) => result === "pass" || result === "faulty" || result === "not_offered";
 
 // Why this run is no pass, or nothing.
 function fault(run, scenario, language, pins) {
-  if (run.result !== "pass" && !(run.result === "faulty" && FAULTY[`${scenario}, ${language}`])) {
+  const key = `${scenario}, ${language}`;
+  const allowed = NOT_OFFERED[key] ? ["not_offered"] : FAULTY[key] ? ["pass", "faulty"] : ["pass"];
+  if (!allowed.includes(run.result)) {
     return "didn't pass";
   }
   if (!isLog(run.log)) {
@@ -194,6 +219,11 @@ function judge(report, scenario, language, pins) {
   if (runs.length !== needed.length) {
     return answer("fail", "it has a run that the scenario doesn't have");
   }
+  if (runs.some(run => run.result === "not_offered")) {
+    return cell.result === "not_offered" && runs.every(run => run.result === cell.result)
+      ? answer(cell.result, NOT_OFFERED[`${scenario}, ${language}`].reason)
+      : answer("fail", "the report and its runs disagree on the refusal");
+  }
   if (cell.result === "faulty" || runs.some((run) => run.result === "faulty")) {
     return cell.result === "faulty" && runs.every((run) => run.result === "faulty")
       ? answer("faulty", FAULTY[`${scenario}, ${language}`])
@@ -231,13 +261,14 @@ function cellProblems(report, languages) {
 }
 
 // What is wrong with our own checks in these languages: each once, and passed.
-function ownProblems(report, languages) {
-  return Object.entries(OWN).flatMap(([check, name]) => languages.flatMap((language) => {
+export function ownProblems(report, languages) {
+  return Object.entries(OWN).flatMap(([check, { title, languages: supported }]) => languages.flatMap((language) => {
+    if (!supported.includes(language)) return [];
     const found = list(report.own).filter((own) => own?.check === check && own?.language === language);
     const [own] = found;
     const passed = found.length === 1 && own.result === "pass" && list(own.runs).length === 1 &&
       own.runs[0].result === "pass" && isLog(own.runs[0].log);
-    return passed ? [] : [`${name}, ${language}: ${own ? "didn't pass" : "not in the report"}`];
+    return passed ? [] : [`${title}, ${language}: ${own ? "didn't pass" : "not in the report"}`];
   }));
 }
 
@@ -281,7 +312,7 @@ function heading(report, pins) {
 // What the marked block of the matrix gets. Only a full run of the pins gives
 // it, and the same report always the same.
 export function toMatrix(report, pins = ownPins()) {
-  const problems = notFull(report, pins);
+  const problems = [...notFull(report, pins), ...ownProblems(report, [...LANGUAGES, ...CLIENTS])];
   if (problems.length > 0) {
     throw new Error(`not a full run of the pins:\n  ${problems.join("\n  ")}`);
   }
@@ -336,17 +367,16 @@ function table(text) {
       });
     }
   }
-  // The last published run predates the console and permission examples.
-  if (said.size === 21 * LANGUAGES.length &&
-      NUMBERS.slice(0, 21).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
+  if (said.size === PUBLISHED * LANGUAGES.length &&
+      NUMBERS.slice(0, PUBLISHED).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
   if (said.size !== NUMBERS.length * LANGUAGES.length) {
     throw new Error("the table of the conformance results in matrix.md can't be read");
   }
   return said;
 }
 
-// Holds a report against the matrix. `release` needs a full run in which all 112
-// passed or have a known faulty example, with its logs in `folder`, and the matrix of that image and those
+// Holds a report against the matrix. `release` needs a full run in which all cells
+// are settled, with its logs in `folder`, and the matrix of that image and those
 // commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
 // which is none before the first full run.
@@ -354,11 +384,12 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (!release && !languages?.length) {
     throw new Error("check needs release or languages");
   }
-  const unknown = list(languages).find((language) => !LANGUAGES.includes(language));
+  const unknown = list(languages).find((language) => ![...LANGUAGES, ...CLIENTS].includes(language));
   if (unknown) {
     throw new Error(`no such language: ${unknown}`);
   }
-  const wanted = release ? LANGUAGES : languages;
+  const selected = release ? [...LANGUAGES, ...CLIENTS] : languages;
+  const wanted = selected.filter(language => LANGUAGES.includes(language));
   const problems = release ? notFull(report, pins) : cellProblems(report, wanted);
   if (!release && !["full", "partial"].includes(report.kind)) {
     problems.push(`a ${report.kind} report isn't compared with the matrix`);
@@ -366,7 +397,13 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (!release && report.mode !== "dev") {
     problems.push(`a report of the mode ${report.mode} isn't compared with the matrix`);
   }
-  problems.push(...ownProblems(report, wanted));
+  problems.push(...ownProblems(report, selected));
+  for (const language of selected.filter(language => CLIENTS.includes(language))) {
+    const sdk = pins.clients[language].sdk;
+    if (report.pins?.clients?.[language]?.sdk !== sdk || !matrix.includes("`" + sdk + "`")) {
+      problems.push(language + ": report and matrix must name " + sdk);
+    }
+  }
   const said = table(matrix);
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");

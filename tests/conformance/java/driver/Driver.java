@@ -1,4 +1,9 @@
 import com.docusign.DSConfiguration;
+import com.docusign.controller.eSignature.services.CreateTemplateService;
+import com.docusign.controller.eSignature.services.UseTemplateService;
+import com.docusign.controller.eSignature.services.AddDocToTemplateService;
+import com.docusign.controller.eSignature.services.SetTemplateTabValuesService;
+import com.docusign.controller.eSignature.services.ResponsiveSigningService;
 import com.docusign.controller.eSignature.services.SetDocumentVisibilityService;
 import com.docusign.controller.eSignature.services.InPersonSigningService;
 import com.docusign.controller.eSignature.services.DelayedRoutingService;
@@ -162,6 +167,55 @@ public final class Driver {
         String secondEmail = given.at("/second/email").textValue();
         String pdf = "World_Wide_Corp_lorem.pdf";
         switch (scenario) {
+            case "29": {
+                String title = "Example Signer and CC template";
+                var found = CreateTemplateService.searchTemplatesByName(client, account, title);
+                ObjectNode data = json.createObjectNode();
+                if (Integer.parseInt(found.getResultSetSize()) > 0) {
+                    var template = found.getEnvelopeTemplates().get(0);
+                    data.put("createdNewTemplate", false).put("templateId", template.getTemplateId())
+                            .put("templateName", template.getName());
+                } else {
+                    var template = CreateTemplateService.createTemplate(client, account, CreateTemplateService.makeTemplate(title));
+                    data.put("createdNewTemplate", true).put("templateId", template.getTemplateId())
+                            .put("templateName", template.getName());
+                }
+                read(data);
+                break;
+            }
+            case "30":
+                made(UseTemplateService.createEnvelopeTemplate(envelopes, account, UseTemplateService.makeEnvelope(
+                        name, email, form.getCcEmail(), form.getCcName(), text("templateId"))).getEnvelopeId());
+                break;
+            case "31":
+                form.setItem("Avocados");
+                form.setQuantity("20");
+                form.setStatus(EnvelopeHelpers.ENVELOPE_STATUS_SENT);
+                view(AddDocToTemplateService.addDocumentToTemplate(envelopes, email, name, "1000", form.getCcEmail(),
+                        form.getCcName(), text("templateId"), account, text("returnUrl"), pingUrl(), form).getUrl());
+                break;
+            case "32": {
+                var definition = SetTemplateTabValuesService.makeEnvelope(email, name, form.getCcEmail(),
+                        form.getCcName(), text("templateId"), "1000");
+                var id = envelopes.createEnvelopeWithHttpInfo(account, definition,
+                        envelopes.new CreateEnvelopeOptions()).getData().getEnvelopeId();
+                made(id);
+                view(SetTemplateTabValuesService.setTemplateTabValues(envelopes, account, id,
+                        SetTemplateTabValuesService.makeRecipientViewRequest(email, name, text("returnUrl"),
+                                "1000", pingUrl())).getUrl());
+                break;
+            }
+            case "33": {
+                var definition = ResponsiveSigningService.makeEnvelope(email, name, "1000", form.getCcEmail(),
+                        form.getCcName(), form);
+                try {
+                    made(envelopes.createEnvelopeWithHttpInfo(account, definition,
+                            envelopes.new CreateEnvelopeOptions()).getData().getEnvelopeId());
+                } catch (ApiException error) {
+                    read(json.readTree(error.getResponseBody()));
+                }
+                break;
+            }
             case "14": {
                 BulkEnvelopesApi bulk = new BulkEnvelopesApi(client);
                 String batch = BulkSendEnvelopesService.bulkSendEnvelopes(bulk, client, name, email,

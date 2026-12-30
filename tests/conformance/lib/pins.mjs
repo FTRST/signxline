@@ -1,5 +1,6 @@
 // Reads pins.toml.
 
+export const CLIENTS = ["php", "ruby"];
 export const LANGUAGES = ["node", "python", "java", "csharp"];
 
 // Only the forms of TOML that the file uses. The values are JSON as well.
@@ -47,7 +48,7 @@ function pinnedTests(entries, need) {
   return tests;
 }
 
-// `{sources: {node: {repository, commit, sdk, added, tests}, …}, images: {gotenberg, node}}`
+// The clients have an SDK pin but no example source.
 export function parsePins(text) {
   const { images = {}, ...languages } = tables(text);
   const need = (ok, table, name) => {
@@ -73,5 +74,12 @@ export function parsePins(text) {
   for (const name of ["gotenberg", "node", "zeroauthy"]) {
     need(matches(images[name], /@sha256:[0-9a-f]{64}$/), "images", name);
   }
-  return { sources, images };
+  const clients = {};
+  for (const language of CLIENTS) {
+    const sdk = languages[language]?.sdk;
+    const name = language === "php" ? "docusign/esign-client" : "docusign_esign";
+    need(matches(sdk, /^\S+ \d+\.\d+\.\d+$/) && sdk.startsWith(name + " "), language, "sdk");
+    clients[language] = { sdk };
+  }
+  return { sources, images, clients };
 }

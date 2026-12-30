@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LANGUAGES } from "./pins.mjs";
-import { required } from "./results.mjs";
+import { required, SCENARIOS } from "./results.mjs";
 import { suiteTests, validate, orderOf, ownOf, runOwn, runParts } from "./sealed.mjs";
 
 test("suite counts only successful tests and rejects empty or skipped output", () => {
@@ -75,7 +75,8 @@ test("the combined pages must contain this envelope's documents and certificate"
 
 test("unpause runs after pause even when requested alone", () => {
   assert.deepEqual(orderOf("16"), [15, 16]);
-  assert.deepEqual(orderOf().slice(-15), [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
+  assert.deepEqual(orderOf().slice(13), SCENARIOS.slice(13).map((_, i) => i + 14));
+  for (const n of [30, 31, 32]) assert.deepEqual(orderOf(String(n)), [29, n]);
 });
 
 test("a faulty example is kept as such, and nothing else is", async () => {

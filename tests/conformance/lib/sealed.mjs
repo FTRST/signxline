@@ -2,13 +2,13 @@ import { mkdir, writeFile, copyFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { docker, run } from "./command.mjs";
-import { OWN, required, USES, validSeal } from "./results.mjs";
+import { OWN, SCENARIOS, required, USES, validSeal } from "./results.mjs";
 
 export function orderOf(scenario, prod) {
   if (Object.hasOwn(OWN, scenario ?? "")) return [];
   if (scenario) return [USES[scenario], Number(scenario)].filter(Boolean);
   const first = [1, 2, 3, 4, 5, 6, 7, 8];
-  return prod ? first : [...first, 10, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+  return prod ? first : [...first, 10, 9, ...SCENARIOS.map((_, i) => i + 1).slice(10)];
 }
 
 // Each server has its own envelopes. A dependent needs every part of its
@@ -32,7 +32,7 @@ export async function runParts(cells, level, perform, progress) {
       logs.push(done);
       cell.runs.push(done.entry);
       if (done.entry.result !== "pass") {
-        cell.result = done.entry.result === "faulty" ? "faulty" : "fail";
+        cell.result = ["faulty", "not_offered"].includes(done.entry.result) ? done.entry.result : "fail";
         cell.reason ||= done.reason;
       }
       progress(name + ": " + done.entry.result);
@@ -42,9 +42,9 @@ export async function runParts(cells, level, perform, progress) {
 }
 
 // The checks of our own that a run has.
-export function ownOf(scenario, prod) {
-  if (scenario) return Object.hasOwn(OWN, scenario) ? [scenario] : [];
-  return prod ? [] : Object.keys(OWN);
+export function ownOf(scenario, prod, language = "node") {
+  return prod ? [] : Object.keys(OWN).filter(check =>
+    (!scenario || scenario === check) && OWN[check].languages.includes(language));
 }
 
 // They come after the examples, as they change the account.

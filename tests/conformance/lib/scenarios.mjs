@@ -5,8 +5,9 @@
 // request (`api.mjs`).
 
 import { isDeepStrictEqual } from "node:util";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { NOT_OFFERED } from "./results.mjs";
 import { keep, keepLink } from "./secrets.mjs";
 
 // What the examples' pages would get from the person.
@@ -58,7 +59,8 @@ const both = async (data, read, check) => {
   check("the example", data);
   check("a plain request", await read());
 };
-const lastDay = () => `/envelopes?from_date=${new Date(Date.now() - 86_400_000).toISOString()}`;
+const yesterday = () => new Date(Date.now() - 86_400_000).toISOString();
+const lastDay = () => `/envelopes?from_date=${yesterday()}`;
 
 // Each gets `call`, which runs the example with what its page would give it,
 // `api`, and the envelope: its ID and what it was made from.
@@ -227,9 +229,11 @@ async function settings(call, api) {
 }
 
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if ([29, 30, 31, 32, 33].includes(number)) return templates(number, call, api, made, browser, language, returnUrl);
   if (number === 28) return sharedAccess(call, api, browser, language);
   if (number >= 24 && number <= 27) return profiles(number, call, api, language);
   if (number === 22 || number === 23) return consoleExamples(number, call, api, language);
+  if (number === "smoke") return smoke(call, api, browser, returnUrl);
   if (number === "settings") return settings(call, api);
   if (number >= 14 && number <= 21) return workflow(number, call, api, made, browser, returnUrl, language);
   if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser, returnUrl);
@@ -283,7 +287,7 @@ export function answerOf(stdout, status, scenario) {
   if (typeof answer?.error === "string") {
     throw new Error(`the example failed: ${answer.error}`);
   }
-  if (!answer || typeof answer !== "object" || !(answer.data || answer.envelopeId || (scenario === 20 && answer.url))) {
+  if (!answer || typeof answer !== "object" || !(answer.data || answer.envelopeId || ([20, 31].includes(scenario) && answer.url))) {
     throw new Error(`the driver gave no answer: ${JSON.stringify(line)}`);
   }
   if (status !== 0) {
@@ -766,4 +770,285 @@ async function sharedAccess(call, api, browser, language) {
   }
   const { data } = await call({ step: "list", userId }, signedIn.token);
   same("principal's envelopes", ids(data.envelopes).sort(), expected);
+}
+
+export class NotOffered extends Error {}
+
+const templateDocument = { documentId: "1", name: "Lorem Ipsum" };
+const documentNames = docs => docs.map(pick(["documentId", "name"]));
+
+function templateRoles({ signers, carbonCopies }, people) {
+  for (const [roleName, rows, recipientId] of [["signer", signers, "1"], ["cc", carbonCopies, "2"]]) {
+    const expected = { roleName, recipientId, routingOrder: recipientId, ...people?.[roleName] };
+    same(roleName, rows?.map(pick(Object.keys(expected))), [expected]);
+  }
+  return signers[0].tabs;
+}
+
+// Ignore IDs assigned afresh to each copy. A radio takes its document from the group.
+function placements(tabs) {
+  return Object.entries(tabs).flatMap(([kind, entries]) => entries.flatMap(tab => {
+    const place = (label, at) => [kind, label, tab.documentId, at.pageNumber, at.xPosition, at.yPosition];
+    return kind === "radioGroupTabs" ? tab.radios.map(r => place([tab.groupName, r.value], r))
+      : [place(tab.tabLabel, tab)];
+  })).sort();
+}
+
+function expectedPlaces(language) {
+  const at = (kind, label, x, y) => [kind + "Tabs", label, "1", "1", String(x), String(y)];
+  return [
+    at("signHere", "signHere", 191, 148),
+    at("checkbox", "ckAuthorization", 75, 417), at("checkbox", "ckAuthentication", 75, 447),
+    at("checkbox", "ckAgreement", 75, 478), at("checkbox", "ckAcknowledgement", 75, 508),
+    at("text", "text", 153, 230), at("list", "list", 142, 291),
+    at("numerical", "numericalCurrency", ["java", "csharp"].includes(language) ? 153 : 163, 260),
+    at("radioGroup", ["radio1", "white"], 142, 384), at("radioGroup", ["radio1", "red"], 74, 384),
+    at("radioGroup", ["radio1", "blue"], 220, 384),
+  ].sort();
+}
+
+async function createTemplate(call, api, language) {
+  const name = "Example Signer and CC template" + (language === "java" ? "" : " v2");
+  const matches = async () => (await api.get("/templates?search_text=" + encodeURIComponent(name)))
+    .envelopeTemplates.filter(t => t.name === name).map(t => t.templateId);
+  same("prior templates", await matches(), []);
+  const { data } = await call({});
+  const templateId = data?.templateId;
+  if (!templateId) throw new Error("missing template ID");
+  const expected = { templateId, templateName: name, createdNewTemplate: true };
+  same("created", data, expected);
+  const stored = await api.get(`/templates/${templateId}?include=documents,tabs`);
+  same("template", pick(["templateId", "name"])(stored), { templateId, name });
+  same("template document", documentNames(stored.documents), [templateDocument]);
+  const tabs = templateRoles(stored.recipients);
+  same("template tabs", placements(tabs), expectedPlaces(language));
+  same("found again", (await call({})).data, { ...expected, createdNewTemplate: false });
+  same("matching templates", await matches(), [templateId]);
+  return { templateId, name, tabs };
+}
+
+function storedValues(tabs) {
+  const selected = rows => rows.filter(row => row.selected === "true").map(row => row.value);
+  const list = tabs.listTabs[0];
+  same("selected option", selected(list.listItems), [list.value]);
+  const group = tabs.radioGroupTabs[0];
+  const radios = selected(group.radios);
+  same("one radio", radios.length, 1);
+  return Object.fromEntries([
+    [list.tabLabel, list.value], [group.groupName, radios[0]],
+    ...tabs.checkboxTabs.filter(t => t.selected === "true").map(t => [t.tabLabel, t.selected]),
+    ...tabs.textTabs.map(t => [t.tabLabel, t.value]),
+  ]);
+}
+
+async function templates(number, call, api, made, browser, language, returnUrl) {
+  if (number === 29) return createTemplate(call, api, language);
+  const envelopes = async () => ids((await api.get(lastDay())).envelopes).sort();
+  if (number === 33) {
+    const gap = NOT_OFFERED[`${number}, ${language}`];
+    const before = await envelopes();
+    const { data, envelopeId, url } = await call({});
+    same("refusal returned no envelope or view", [envelopeId, url], [undefined, undefined]);
+    same("refusal", data?.errorCode, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    same("field refused", data.message, "This release does not implement: " + gap.field);
+    same("no envelope created", await envelopes(), before);
+    throw new NotOffered(gap.reason);
+  }
+
+  const embedded = number !== 30;
+  const since = embedded ? null : await browser("snapshot");
+  const prior = number === 31 ? await envelopes() : [];
+  const signer = { ...PEOPLE.signer, email: `template${number}@example.test` };
+  const cc = { ...PEOPLE.copy, email: `copy${number}@example.test` };
+  const answer = await call({ signer, copy: cc, templateId: made.templateId });
+  let { envelopeId } = answer;
+  if (number === 31) {
+    // Java and C# return just a view.
+    const added = (await envelopes()).filter(id => !prior.includes(id));
+    same("new envelope", added, [envelopeId ?? added[0]]);
+    envelopeId = added[0];
+  }
+  if (!envelopeId) throw new Error("missing envelope ID");
+  const path = "/envelopes/" + envelopeId;
+  const recipients = await api.get(path + "/recipients?include_tabs=true");
+  const tabs = number === 31 ? recipients.signers[0].tabs : templateRoles(recipients, { signer, cc });
+  const expected = placements(made.tabs);
+  if (number === 31) {
+    same("composite signer", recipients.signers.map(pick(["name", "email"])), [signer]);
+    const docs = (await api.get(path + "/documents")).envelopeDocuments;
+    same("documents", documentNames(docs.filter(d => d.documentId !== "certificate")),
+      [templateDocument, { documentId: "2", name: "Appendix 1--Sales order" }]);
+    same("appendix signature", tabs.signHereTabs.filter(t => t.documentId === "2").length, 1);
+    same("copied tabs", placements(tabs).filter(t => t[2] === "1"), expected);
+  } else {
+    if (number === 32 && language !== "node") expected.push(["textTabs", "added text field", "1", "1", "280", "172"]);
+    same("copied tabs", placements(tabs), expected.sort());
+  }
+  let values;
+  if (number === 32) {
+    values = { list: language === "csharp" ? "Green" : "green", ckAuthorization: "true", ckAgreement: "true",
+      radio1: "white", text: language === "node" ? "Jabberwocky!" : "Jabberywocky!" };
+    if (language !== "node") values["added text field"] = signer.name;
+    same("stored values", storedValues(tabs), values);
+    const fields = await api.get(path + "/custom_fields");
+    same("custom field", fields.textCustomFields.map(pick(["name", "value"])),
+      [{ name: "app metadata item", value: "1234567" }]);
+  }
+  const url = embedded ? answer.url : await browser("invitation", { since, to: signer.email });
+  checkLink(url, embedded);
+  const expect = { name: signer.name, template: true, values, returnUrl: embedded ? returnUrl : undefined };
+  const { finished, seen } = await browser("sign", { url, expect });
+  same("finished", finished, true);
+  await completed(api, path);
+  if (values) {
+    same("shown to signer", seen.values, { ...values, list: "Green" });
+    const form = formValues(await api.get(path + "/form_data"));
+    // No example gives the number, so the signer types it.
+    for (const [name, value] of Object.entries({ ...values, numericalCurrency: "$10.00" })) {
+      same("signed " + name, form.filter(f => f.name === name).map(f => f.value), [value]);
+    }
+  }
+  if (!embedded) {
+    const end = Date.now() + 300_000;
+    while (!await browser("count", { since, to: cc.email })) {
+      if (Date.now() >= end) throw new Error("no mail for the copy");
+      await sleep(250);
+    }
+  }
+}
+
+// Both clients load the same fields into their SDK's models.
+function smokeInput(returnUrl) {
+  const documents = [pdf("1", "Sign here")];
+  const tabs = {
+    signHereTabs: [{ anchorString: "Sign here", documentId: "1", anchorYOffset: "25" }],
+    textTabs: [{ documentId: "1", pageNumber: "1", xPosition: "90", yPosition: "200",
+      tabLabel: "city", value: "London" }],
+  };
+  const draft = {
+    emailSubject: "Smoke", documents, status: "created",
+    recipients: {
+      signers: [{ ...signer, tabs }],
+      carbonCopies: [{ ...PEOPLE.copy, recipientId: "2", routingOrder: "2" }],
+    },
+    customFields: { textCustomFields: [{ name: "order", value: "123" }] },
+  };
+  const template = {
+    name: "Smoke", emailSubject: "By role", documents,
+    recipients: { signers: [{ recipientId: "1", roleName: "Buyer", tabs }] },
+  };
+  const source = '<p>City <input data-ds-type="text" name="city"></p><p><ds-signature></ds-signature></p>';
+  const clientUserId = "123";
+  const html = {
+    emailSubject: "Embedded", status: "sent",
+    documents: [{ documentId: "1", name: "Terms", htmlDefinition: { source } }],
+    recipients: { signers: [{ ...signer, clientUserId }] },
+  };
+  const view = { userName: signer.name, email: signer.email, clientUserId, returnUrl, authenticationMethod: "none" };
+  return {
+    draft, template, html, view, missing: randomUUID(), from: yesterday(),
+    role: { ...PEOPLE.signer, roleName: "Buyer" },
+  };
+}
+
+function smokeTabs(person) {
+  same("signature", person.tabs.signHereTabs.length, 1);
+  same("text", person.tabs.textTabs.map(t => t.tabLabel), ["city"]);
+}
+
+async function smoke(call, api, browser, returnUrl) {
+  const input = smokeInput(returnUrl);
+  const answers = await call(input);
+  let step;
+  async function next(wanted) {
+    step = wanted;
+    const { value } = await answers.next();
+    if (value?.step !== wanted) throw new Error("missing " + wanted);
+    return value;
+  }
+  async function envelope(id, status) {
+    if (!id) throw new Error("missing envelope ID");
+    const path = "/envelopes/" + id;
+    const stored = await api.get(path);
+    same("envelope ID", stored.envelopeId, id);
+    same("status", stored.status, status);
+    return path;
+  }
+  try {
+    const { account } = await next("account");
+    const info = await api.userInfo();
+    same("user", info.sub, api.user);
+    same("account", info.accounts.map(a => a.account_id), [account]);
+    const { envelopeId: id } = await next("draft");
+    const path = await envelope(id, "created");
+    await next("sent");
+    await envelope(id, "sent");
+    await next("read");
+    const people = await api.get(path + "/recipients?include_tabs=true");
+    same("signer", people.signers.map(s => s.email), [signer.email]);
+    same("copy", people.carbonCopies.map(c => c.email), [PEOPLE.copy.email]);
+    smokeTabs(people.signers[0]);
+    const [signature] = people.signers[0].tabs.signHereTabs;
+    same("placed anchor", [signature.anchorString, signature.pageNumber], ["Sign here", "1"]);
+    const docs = await api.get(path + "/documents");
+    same("document", docs.envelopeDocuments.map(d => d.documentId), ["1"]);
+    const fields = await api.get(path + "/custom_fields");
+    same("order", fields.textCustomFields.map(pick(["name", "value"])), [{ name: "order", value: "123" }]);
+    const form = await api.get(path + "/form_data");
+    same("city", formValues(form).filter(f => f.name === "city").map(f => f.value), ["London"]);
+    same("listed", ids((await api.get(lastDay())).envelopes).includes(id), true);
+    const { pdf } = await next("pdf");
+    const plain = await api.file(path + "/documents/combined");
+    if (pdf !== plain || Buffer.from(plain, "base64").toString("latin1", 0, 5) !== "%PDF-") {
+      throw new Error("combined PDF differs or is missing");
+    }
+    const { templateId, envelopeId: fromRole } = await next("template");
+    if (!templateId || fromRole === id) throw new Error("missing template or new envelope");
+    const template = await api.get(`/templates/${templateId}?include=documents,tabs`);
+    same("template", template.templateId, templateId);
+    const [role] = template.recipients.signers;
+    same("role", role.roleName, "Buyer");
+    smokeTabs(role);
+    const rolePath = await envelope(fromRole, "sent");
+    const [buyer] = (await api.get(rolePath + "/recipients?include_tabs=true")).signers;
+    same("buyer", [buyer.roleName, buyer.email], ["Buyer", signer.email]);
+    smokeTabs(buyer);
+    const { envelopeId: embedded, url } = await next("html");
+    if (!url || [id, fromRole].includes(embedded)) throw new Error("missing embedded envelope or view");
+    checkLink(url, true);
+    const htmlPath = await envelope(embedded, "sent");
+    const [recipient] = (await api.get(htmlPath + "/recipients?include_tabs=true")).signers;
+    smokeTabs(recipient);
+    const expect = { name: signer.name, returnUrl, reflow: "Lisbon" };
+    const signed = await browser("sign", { url, expect });
+    same("signed", signed.finished, true);
+    await completed(api, htmlPath);
+    const values = formValues(await api.get(htmlPath + "/form_data"));
+    same("signed city", values.filter(f => f.name === "city").map(f => f.value), ["Lisbon"]);
+    await next("missing");
+    let failure;
+    try {
+      await api.get("/envelopes/" + input.missing);
+    } catch (error) {
+      failure = error;
+    }
+    same("unknown envelope", failure?.status, 400);
+    same("error code", JSON.parse(failure.body).errorCode, "ENVELOPE_DOES_NOT_EXIST");
+    for (const bin of [true, false]) {
+      await next(bin ? "deleted" : "restored");
+      await envelope(id, "voided");
+      for (const folder of ["recyclebin", "sentitems"]) {
+        const [{ folderItems }] = (await api.get("/folders/" + folder)).folders;
+        same(folder, ids(folderItems).includes(id), folder === "recyclebin" ? bin : !bin);
+      }
+    }
+    step = "done";
+    const last = await answers.next();
+    if (last.done || last.value?.done !== true || Object.keys(last.value).length !== 1) throw new Error("missing done");
+    same("last line", (await answers.next()).done, true);
+  } catch (error) {
+    throw new Error("smoke " + step + ": " + error.message);
+  } finally {
+    await answers.return();
+  }
 }

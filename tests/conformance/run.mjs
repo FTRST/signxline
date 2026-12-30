@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 28, or settings>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <number, settings or smoke>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -15,7 +15,7 @@
 // what `prepare` fetches (.cache here).
 //
 // A run leaves its report, with a log for each cell that ran, in `report` in the
-// cache. `settings` is a check of our own with the SDKs, which the report keeps
+// cache. The report keeps our own checks, `settings` and `smoke`,
 // apart from the examples. Only a full run of the pins can populate the release matrix.
 // Exit status: 0 for success, 1 for failure, 2 if unable to start, 3 if incomplete.
 
@@ -34,10 +34,10 @@ import { listsOf, readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
 import { driverOf, HOST } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
-import { LANGUAGES, parsePins } from "./lib/pins.mjs";
+import { CLIENTS, LANGUAGES, parsePins } from "./lib/pins.mjs";
 import { isSettled, kindOf, OWN, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
 import { checkSeal, orderOf, ownOf, prepareValidators, runOwn, runParts, suiteTests } from "./lib/sealed.mjs";
-import { FaultyExample, RETURN, runScenario } from "./lib/scenarios.mjs";
+import { FaultyExample, NotOffered, RETURN, runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
@@ -47,6 +47,7 @@ const cache = process.env.CONFORMANCE_CACHE || join(here, ".cache");
 const preparedFile = join(cache, "prepared.json");
 const report = join(cache, "report");
 const sourceOf = (language) => join(cache, "sources", language);
+const allLanguages = [...LANGUAGES, ...CLIENTS];
 const dockerfileOf = (language) => join(here, language, "Dockerfile");
 // A language takes part once it has an image to run its examples in.
 const hasRunner = (language) => existsSync(dockerfileOf(language));
@@ -142,6 +143,7 @@ async function prepare(languages) {
   const pins = await readPins();
   await needDocker();
   for (const language of languages) {
+    if (CLIENTS.includes(language)) continue;
     const { repository, commit } = pins.sources[language];
     console.log(`${language}: ${repository} ${commit}: ${await fetchSource(sourceOf(language), repository, commit)}`);
   }
@@ -164,16 +166,20 @@ async function prepare(languages) {
       await run("docker", ["pull", image], { timeout: 1_800_000 });
     }
   }
-  await prepareValidators();
+  if (languages.some(language => LANGUAGES.includes(language))) await prepareValidators();
   const filesSigner = ["Dockerfile", "package.json", "package-lock.json"].map(name => join(signerFolder, name));
   prepared.signer = { image: await build("signxline-conformance-signer", { files: filesSigner }), from: fromSigner };
   for (const language of languages.filter(hasRunner)) {
     console.log(`${language}: building the image with its dependencies`);
-    const from = await recipeOf(dockerfileOf(language), pins.sources[language].commit);
-    const args = ["--build-context", `source=${sourceOf(language)}`, "-f", dockerfileOf(language)];
+    const from = await recipeOf(dockerfileOf(language), pins.sources[language]?.commit ?? pins.clients[language].sdk);
+    const args = CLIENTS.includes(language)
+      ? ["--build-arg", "SDK_VERSION=" + pins.clients[language].sdk.split(" ")[1]]
+      : ["--build-context", `source=${sourceOf(language)}`];
+    args.push("-f", dockerfileOf(language));
     const files = listsOf(dockerfileOf(language));
     prepared.runners[language] = { image: await build(`signxline-conformance-${language}`, { files, args }), from };
   }
+  await mkdir(cache, { recursive: true });
   await writeFile(`${preparedFile}.${process.pid}`, JSON.stringify(prepared, null, 2));
   await rename(`${preparedFile}.${process.pid}`, preparedFile);
   console.log("Prepared.");
@@ -203,13 +209,13 @@ async function findImages(languages, pins) {
     runners: {},
   };
   for (const language of languages) {
-    if (!existsSync(sourceOf(language))) {
+    if (!CLIENTS.includes(language) && !existsSync(sourceOf(language))) {
       missing.push(`the source for ${language}`);
     }
     if (hasRunner(language)) {
       // One of another Dockerfile or commit is as good as none.
       const { image, from } = prepared.runners[language] ?? {};
-      const current = from === (await recipeOf(dockerfileOf(language), pins.sources[language].commit));
+      const current = from === (await recipeOf(dockerfileOf(language), pins.sources[language]?.commit ?? pins.clients[language].sdk));
       images.runners[language] = await find(`for ${language}`, current && image);
     }
   }
@@ -495,9 +501,9 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
       throw error;
     }
     if (error.verapdf) entry.verapdf = error.verapdf;
-    result = error instanceof FaultyExample ? "faulty" : "fail";
+    result = error instanceof FaultyExample ? "faulty" : error instanceof NotOffered ? "not_offered" : "fail";
     reason = error.message;
-    log(`${result === "fail" ? "FAILED" : "FAULTY EXAMPLE"}  ${reason}`);
+    log(`${result === "fail" ? "FAILED" : result === "faulty" ? "FAULTY EXAMPLE" : "NOT OFFERED"}  ${reason}`);
   }
   Object.assign(entry, { result, seconds: (Date.now() - start) / 1000 });
   return { entry, reason, text: lines.join("\n") + "\n" };
@@ -520,14 +526,14 @@ async function keepReport(found, cells) {
 
 // Tells each result, and gives the exit status.
 function tell(found, languages, program) {
-  const shown = { pass: "pass", fail: "FAILED", not_run: "not run", faulty: "faulty example" };
+  const shown = { pass: "pass", fail: "FAILED", not_run: "not run", faulty: "faulty example", not_offered: "not offered" };
   const all = verdicts(found, found.pins);
   for (const [i, { scenario, language, result, reason }] of all.entries()) {
     const more = result === "pass" ? "" : `: ${found.cells[i].reason || reason}`;
     console.log(hide(`${language} ${scenario} (${SCENARIOS[scenario - 1]}): ${shown[result]}${more}`));
   }
   for (const { check, language, result, reason } of found.own) {
-    console.log(hide(`${language}, ${OWN[check]}: ${shown[result]}${result === "pass" ? "" : `: ${reason}`}`));
+    console.log(hide(`${language}, ${OWN[check].title}: ${shown[result]}${result === "pass" ? "" : `: ${reason}`}`));
   }
   console.log(`report: ${join(report, "report.json")}`);
   if ([...all, ...found.own].some(({ result }) => result === "fail")) {
@@ -552,10 +558,10 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
   const pins = await readPins();
   const images = await findImages(languages, pins);
   const order = orderOf(scenario, prod);
-  const cells = languages.flatMap(language => order.map(number => ({
+  const cells = languages.filter(language => LANGUAGES.includes(language)).flatMap(language => order.map(number => ({
     cell: { language, scenario: number, result: "pass", reason: "", runs: [] }, logs: [],
   })));
-  const ownChecks = languages.flatMap(language => ownOf(scenario, prod).map(check => ({
+  const ownChecks = languages.flatMap(language => ownOf(scenario, prod, language).map(check => ({
     cell: { check, language, result: "pass", reason: "", runs: [] }, logs: [],
   })));
   const sources = [];
@@ -575,7 +581,8 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
       if (signed.length) await serverRun(language, images, pins, signed, [], prod, "B-B", progress);
       if (signalled || crashed) throw new Error("stopped");
       const checks = ownChecks.filter(item => item.cell.language === language);
-      sources.push(await serverRun(language, images, pins, own, checks, prod, signed.length ? "B-T" : null, progress));
+      const source = await serverRun(language, images, pins, own, checks, prod, signed.length ? "B-T" : null, progress);
+      if (source) sources.push(source);
     }
   }
   const ended = await Promise.allSettled(Array.from({ length: Math.min(jobs, languages.length) }, worker));
@@ -606,9 +613,9 @@ async function serverRun(language, images, pins, cells, checks, prod, level, pro
   let service;
   try {
     console.log(`run ${project}, signxline ${images.server}, ${images.program}`);
-    const source = await checkedCopy(language, pin, dir);
+    const source = pin && await checkedCopy(language, pin, dir);
     await makeSecrets(project, images.server, dir, timestamp, prod, identity);
-    await addOwn(source, pin, dir);
+    if (source) await addOwn(source, pin, dir);
     const runners = images.runners[language] ? [language] : [];
     const podman = await isPodman();
     const env = {
@@ -765,15 +772,17 @@ function parse(args) {
   if (!["prepare", "run"].includes(command) || rest.length > 0 || (command === "prepare" && (values.scenario || values.prod || values.jobs))) {
     throw new Error("usage: node run.mjs identity OR prepare|run [--lang <language>] [--scenario <number>] [--jobs 1..4] [--prod]");
   }
-  if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
-    throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
+  if (values.lang !== undefined && !allLanguages.includes(values.lang)) {
+    throw new Error(`no such language: ${values.lang}. There are ${allLanguages.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[0-8])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 28, and there is ${Object.keys(OWN).join(", ")}`);
+  if (values.scenario !== undefined && !SCENARIOS.some((_, i) => String(i + 1) === values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to ${SCENARIOS.length}, and there is ${Object.keys(OWN).join(", ")}`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");
-  const languages = values.prod ? ["node"] : values.lang ? [values.lang] : LANGUAGES;
+  const eligible = values.scenario ? OWN[values.scenario]?.languages ?? LANGUAGES : allLanguages;
+  if (values.lang && !eligible.includes(values.lang)) throw new Error(values.lang + " has no " + values.scenario);
+  const languages = values.prod ? ["node"] : values.lang ? [values.lang] : eligible;
   // Reserve space for four browsers, converters, JVMs and the host.
   const available = process.availableMemory?.() ?? freemem();
   const jobs = Number(values.jobs ?? (available >= 16 * 1024 ** 3 ? 4 : 1));

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
+import { SCENARIOS, isSettled } from "./results.mjs";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -14,13 +15,30 @@ test("self-test rejects a missing failure, a wrong reason and a broken run", asy
 
 test("weekly issue accepts only known cells", () => {
   const script = read("../../../.github/workflows/conformance-weekly.yml");
-  const body = script.match(/function validate\(cells\) \{[\s\S]*?\n          \}/)[0];
+  const body = script.match(/const COUNT = [\s\S]*?\n          \}/)[0];
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
-  validate([cell, { ...cell, scenario: 28 }]);
-  for (const change of [{ scenario: 29 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
-    assert.throws(() => validate([{ ...cell, ...change }]));
+  validate([cell, { ...cell, scenario: SCENARIOS.length, result: "not_offered" }], "node");
+  validate([{ ...cell, scenario: "settings" }], "node");
+  validate([{ language: "php", scenario: "smoke", result: "pass" }], "php");
+  for (const change of [{ scenario: SCENARIOS.length + 1 }, { scenario: "1" }, { scenario: "smoke" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
+    assert.throws(() => validate([{ ...cell, ...change }], "node"));
   }
+  assert.throws(() => validate([{ language: "php", scenario: 1, result: "pass" }], "php"));
+});
+
+test("the weekly report keeps a checked refusal separate from passes", async () => {
+  const { weeklyCells } = await import("./weekly.mjs");
+  const { parsePins } = await import("./pins.mjs");
+  const pins = parsePins(read("../pins.toml"));
+  const { commit, added } = pins.sources.node;
+  const cell = { scenario: 33, language: "node", result: "not_offered" };
+  const run = { part: "driver", level: null, result: cell.result, log: "logs/example.txt", seconds: 1 };
+  const report = { pins, sources: [{ language: "node", commit, added }], cells: [{ ...cell, runs: [run] }] };
+  assert.deepEqual(weeklyCells(report), [cell]);
+  assert.ok(weeklyCells(report).every(isSettled));
+  run.result = "pass";
+  assert.equal(weeklyCells(report)[0].result, "fail");
 });
 
 test("CI joins reports from only one image", async () => {
@@ -34,7 +52,7 @@ test("CI joins reports from only one image", async () => {
 
 test("weekly recipes use the selected SDK and commit for every language", async t => {
   const { update } = await import("./weekly.mjs");
-  const { parsePins, LANGUAGES } = await import("./pins.mjs");
+  const { parsePins, CLIENTS, LANGUAGES } = await import("./pins.mjs");
   const { cpSync, mkdtempSync, rmSync } = await import("node:fs");
   const cwd = process.cwd();
   const dir = mkdtempSync("weekly-test-");
@@ -42,10 +60,18 @@ test("weekly recipes use the selected SDK and commit for every language", async 
     process.chdir(cwd);
     rmSync(dir, { recursive: true, force: true });
   });
-  for (const path of ["pins.toml", ...LANGUAGES]) {
+  for (const path of ["pins.toml", ...LANGUAGES, ...CLIENTS]) {
     cpSync(new URL("../" + path, import.meta.url), dir + "/" + path, { recursive: true });
   }
   process.chdir(dir);
+  for (const language of CLIENTS) {
+    update(language, null, "99.1.2");
+    const pin = parsePins(readFileSync("pins.toml", "utf8")).clients[language];
+    assert.ok(pin.sdk.endsWith(" 99.1.2"));
+    const file = language === "php" ? "php/composer.json" : "ruby/Gemfile";
+    assert.match(readFileSync(file, "utf8"), /"99\.1\.2"/);
+    assert.match(readFileSync(language + "/Dockerfile", "utf8"), /update docusign/);
+  }
   for (const [index, language] of LANGUAGES.entries()) {
     const commit = String(index).repeat(40);
     update(language, commit, "99.1.2", "98.7.6");
@@ -80,7 +106,7 @@ test("all nine faults still apply to the current harness", async t => {
 
 test("one invalid weekly report leaves the other failures visible", () => {
   const script = read("../../../.github/workflows/conformance-weekly.yml");
-  const body = script.slice(script.indexOf("function validate"), script.indexOf("const gh ="));
+  const body = script.slice(script.indexOf("const COUNT"), script.indexOf("const gh ="));
   const lines = Function("existsSync", "readFileSync", body + "\nreturn lines")(() => true, file =>
     file.includes("node") ? "{" : file.includes("java") ? "[{}]" :
       JSON.stringify([{ language: "python", scenario: 1, result: "fail" }]));

@@ -582,3 +582,18 @@ fn single_template_drops_the_assignment_of_a_left_out_role() {
     // Nobody is left who could get them.
     assert_eq!(assigned(make("2", true, json!([])).unwrap()), Value::Null);
 }
+
+#[test]
+fn signers_are_numbered_before_copies() {
+    let people = json!({
+        "carbonCopies": [{"name": "Cora", "email": "cora@example.org", "recipientId": "2"}],
+        "signers": [{"name": "Sam", "email": "sam@example.org", "recipientId": "1"}],
+    });
+    let r = ok(json!({"compositeTemplates": [{
+        "inlineTemplates": [{"sequence": "1", "recipients": people}],
+        "document": {"documentId": "1", "name": "a.pdf"},
+    }]}));
+    let recipients = &r.definition["recipients"];
+    assert_eq!(recipients["signers"][0]["recipientId"], "1");
+    assert_eq!(recipients["carbonCopies"][0]["recipientId"], "2");
+}
