@@ -74,6 +74,9 @@ pub(crate) enum SaveError {
     /// The person chose the original, or a file that is being opened.
     #[error("IsOriginal")]
     IsOriginal,
+    /// The person chose a file in which the app keeps the seal key.
+    #[error("IsKeyFile")]
+    IsKeyFile,
     /// The system doesn't let the app write there.
     #[error("Unwritable")]
     Unwritable,
@@ -231,12 +234,17 @@ fn written(value: &str, multiline: bool) -> Option<ItemKind> {
 /// Builds a copy, asks the person where to put it with `pick`, which gets the
 /// name to begin with, and writes it there. `document` is the ID that the page
 /// has. With `unlock`, the copy is sealed with the key that it gives.
-pub(crate) async fn save_copy(
+///
+/// `is_key_file` tells whether a target is a file of the seal key, of which there may be
+/// no other copy. It gets the file at the target, if there is one, and is asked right
+/// before that is written.
+pub(crate) async fn save_copy_unless(
     documents: &Documents,
     workers: &Workers,
     document: u32,
     unlock: Option<Unlock>,
     pick: impl FnOnce(String) -> Option<PathBuf> + Send + 'static,
+    is_key_file: impl FnOnce(&Path, Option<&Handle>) -> bool + Send + 'static,
 ) -> Result<SaveOutcome, SaveError> {
     let mut copying = documents.begin_copy(document)?;
     let bytes = if let Some(unlock) = unlock {
@@ -258,11 +266,19 @@ pub(crate) async fn save_copy(
     };
 
     let path = target.clone();
-    let found = spawn_blocking(move || look_at(&path)).await;
-    let found = found.unwrap_or(Err(SaveError::Unwritable))?;
+    let look = move || {
+        let found = look_at(&path)?;
+        let is_key_file = is_key_file(&path, found.as_ref());
+        Ok::<_, SaveError>((found, is_key_file))
+    };
+    let looked = spawn_blocking(look).await;
+    let (found, is_key_file) = looked.unwrap_or(Err(SaveError::Unwritable))?;
     // This also closes the file, which Windows may not replace while it is open.
     if found.is_some_and(|found| copying.is_original(&found)) {
         return Err(SaveError::IsOriginal);
+    }
+    if is_key_file {
+        return Err(SaveError::IsKeyFile);
     }
     let write = move || write_atomically(&target, &bytes, Mode::Normal);
     let result = spawn_blocking(write).await;
@@ -618,6 +634,17 @@ mod tests {
     /// Of the seal key.
     const PASSPHRASE: &str = "a phrase for tests";
 
+    /// While the app keeps no key.
+    async fn save_copy(
+        documents: &Documents,
+        workers: &Workers,
+        document: u32,
+        unlock: Option<Unlock>,
+        pick: impl FnOnce(String) -> Option<PathBuf> + Send + 'static,
+    ) -> Result<SaveOutcome, SaveError> {
+        save_copy_unless(documents, workers, document, unlock, pick, |_, _| false).await
+    }
+
     // ------------------------------------------------------------ the files
 
     /// `[x0 y0 x1 y1]` in the page's own space.
@@ -819,6 +846,47 @@ mod tests {
             assert_eq!(opened.files(), files);
             opened.assert_not_saved();
         }
+    }
+
+    /// There may be no other copy of the key.
+    #[tokio::test]
+    async fn target_that_is_a_file_of_the_key_is_refused() {
+        let opened = filled().await;
+        let data = opened.path("data");
+        fs::create_dir(&data).unwrap();
+        let (p12, pem) = (data.join("seal-key.p12"), data.join("seal-key.pem"));
+        fs::write(&p12, "the key").unwrap();
+        let link = opened.path("link.pdf");
+        fs::hard_link(&p12, &link).unwrap();
+        let files = opened.files();
+        let save_to = async |target: &Path| {
+            let (keys, picked) = (SealKeys::new(Some(data.clone())), target.to_owned());
+            let is_key_file =
+                move |target: &Path, found: Option<&Handle>| keys.is_own_file(target, found);
+            let documents = &opened.documents;
+            let pick = move |_| Some(picked);
+            save_copy_unless(
+                documents,
+                &workers(),
+                id(documents),
+                None,
+                pick,
+                is_key_file,
+            )
+            .await
+        };
+        for target in [&p12, &link, &pem] {
+            let result = save_to(target).await;
+            assert_eq!(result, Err(SaveError::IsKeyFile), "{}", target.display());
+            assert_eq!(fs::read(&p12).unwrap(), b"the key");
+            assert!(!pem.exists());
+            assert_eq!(opened.files(), files);
+            opened.assert_not_saved();
+        }
+        assert_eq!(
+            save_to(&opened.path("copy.pdf")).await,
+            Ok(SaveOutcome::Saved)
+        );
     }
 
     #[tokio::test]
@@ -1256,14 +1324,15 @@ mod tests {
 
     // ------------------------------------------------------------- the seal
 
-    /// The PKCS#12 file of one key, made once, because that takes time.
-    static KEY: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    /// The two files of one key, made once, because that takes time.
+    static KEY_FILES: LazyLock<[(&str, Vec<u8>); 2]> = LazyLock::new(|| {
         let dir = tempfile::tempdir().unwrap();
         let keys = SealKeys::new(Some(dir.path().to_owned()));
         let now = OffsetDateTime::now_utc();
         let made = keys.make("Seal Test", None, &phrase(PASSPHRASE), now);
         made.unwrap();
-        fs::read(dir.path().join("seal-key.p12")).unwrap()
+        ["seal-key.p12", "seal-key.pem"]
+            .map(|name| (name, fs::read(dir.path().join(name)).unwrap()))
     });
 
     fn phrase(text: &str) -> Passphrase {
@@ -1273,8 +1342,9 @@ mod tests {
     /// Unlocks that key with this passphrase, as if this were the time.
     fn unlock_at(passphrase: &str, now: OffsetDateTime) -> Unlock {
         let dir = tempfile::tempdir().unwrap();
-        // The file with the certificates is written again from this one.
-        fs::write(dir.path().join("seal-key.p12"), &*KEY).unwrap();
+        for (name, bytes) in KEY_FILES.iter() {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
         let passphrase = phrase(passphrase);
         Box::new(move || {
             let keys = SealKeys::new(Some(dir.path().to_owned()));
@@ -1882,6 +1952,11 @@ mod tests {
                 SaveError::IsOriginal,
                 "IsOriginal",
                 json!({ "kind": "isOriginal" }),
+            ),
+            (
+                SaveError::IsKeyFile,
+                "IsKeyFile",
+                json!({ "kind": "isKeyFile" }),
             ),
             (
                 SaveError::Unwritable,

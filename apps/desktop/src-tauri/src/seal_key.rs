@@ -196,6 +196,11 @@ pub(crate) enum KeyError {
     /// There is no key with its certificate in the file that can seal.
     #[error("Unusable")]
     Unusable,
+    /// The file with the certificates was missing, or they weren't those of the key, or
+    /// the key is another one than `info` answered last. So the person hasn't seen whose
+    /// key it is. The file is right now.
+    #[error("OtherCertificate")]
+    OtherCertificate,
     /// The person chose the file in which the app itself keeps the key.
     #[error("IsOwnFile")]
     IsOwnFile,
@@ -234,18 +239,29 @@ pub(crate) struct SealKeys {
     dir: Option<PathBuf>,
     /// Held for as long as one call works with the two files, so that they stay a
     /// pair.
-    lock: Mutex<()>,
+    lock: Mutex<Shown>,
+}
+
+/// What `info` answered last, which is what the page shows. Another instance of the app
+/// can have replaced the key since.
+enum Shown {
+    /// Nobody has asked yet. The page does at its start.
+    NotAsked,
+    /// No certificate: there was no key, or its certificate couldn't be read.
+    Nothing,
+    /// The certificates as they were in the file.
+    Certificates(Vec<u8>),
 }
 
 impl SealKeys {
     pub(crate) fn new(dir: Option<PathBuf>) -> Self {
         Self {
             dir,
-            lock: Mutex::new(()),
+            lock: Mutex::new(Shown::NotAsked),
         }
     }
 
-    fn locked(&self) -> Result<(&Path, MutexGuard<'_, ()>), KeyError> {
+    fn locked(&self) -> Result<(&Path, MutexGuard<'_, Shown>), KeyError> {
         let dir = self.dir.as_deref().ok_or(KeyError::Io)?;
         let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         Ok((dir, guard))
@@ -254,15 +270,17 @@ impl SealKeys {
     /// `None` if there is no key. If there is one but not its certificate, that is
     /// an error, so that the page can still offer to replace or delete it.
     pub(crate) fn info(&self) -> Result<Option<SealKeyInfo>, KeyError> {
-        let Ok((dir, _guard)) = self.locked() else {
+        let Ok((dir, mut shown)) = self.locked() else {
             return Ok(None);
         };
+        *shown = Shown::Nothing;
         if !dir.join(P12).is_file() {
             return Ok(None);
         }
         let pem = read_small(&dir.join(PEM)).map_err(|_| KeyError::Unusable)?;
         let own = CertificateDer::from_pem_slice(&pem).map_err(|_| KeyError::Unusable)?;
         let info = SealKeyInfo::of(&own).map_err(|_| KeyError::Unusable)?;
+        *shown = Shown::Certificates(pem.to_vec());
         Ok(Some(info))
     }
 
@@ -366,22 +384,51 @@ impl SealKeys {
         })
     }
 
-    /// The key, ready to seal. It must be valid now.
+    /// Whether a target is one of the key's own two files, or the place of one that isn't
+    /// there. `found` is the file at the target.
+    pub(crate) fn is_own_file(&self, target: &Path, found: Option<&Handle>) -> bool {
+        let Ok((dir, _guard)) = self.locked() else {
+            return false;
+        };
+        // An own file that can't be opened stops no copy: it can only be reached by its
+        // own path then, because the target could be opened.
+        let is_same = |found: &Handle| {
+            [P12, PEM].iter().any(|own| {
+                let own = look_at(&dir.join(own));
+                own.is_ok_and(|own| own.is_some_and(|own| own == *found))
+            })
+        };
+        is_own_place(dir, target) || found.is_some_and(is_same)
+    }
+
+    /// The key, ready to seal. It must be valid now, and the certificates in the file
+    /// and those that `info` answered last must be its own.
     pub(crate) fn unlock(
         &self,
         passphrase: &Passphrase,
         now: OffsetDateTime,
     ) -> Result<SealIdentity, KeyError> {
-        let (dir, _guard) = self.locked()?;
+        let (dir, shown) = self.locked()?;
         let identity = SealIdentity::from_pkcs12(&read_key(dir)?, passphrase.text())?;
-        // Anyone could change the certificates, which have no passphrase. The
-        // settings must show the key that really seals, also if it has expired.
+        // Anyone could change the certificates, which have no passphrase, and two
+        // instances of the app can replace the key at once. The settings must show the
+        // key that really seals, also if it has expired.
         let pem = to_pem(identity.chain())?;
         let path = dir.join(PEM);
-        if !read_small(&path).is_ok_and(|found| found.as_slice() == pem.as_bytes()) {
+        let is_right = read_small(&path).is_ok_and(|found| found.as_slice() == pem.as_bytes());
+        if !is_right {
             write(&path, pem.as_bytes())?;
         }
         identity.check_validity(now)?;
+        // The person agreed to a seal with what was shown, so they are asked again.
+        let was_shown = match &*shown {
+            Shown::NotAsked => true,
+            Shown::Nothing => false,
+            Shown::Certificates(found) => found.as_slice() == pem.as_bytes(),
+        };
+        if !(is_right && was_shown) {
+            return Err(KeyError::OtherCertificate);
+        }
         Ok(identity)
     }
 }
@@ -593,7 +640,7 @@ fn store(
     })
 }
 
-/// Whether this path, at which there is no file, is that of one of the two files.
+/// Whether this path is that of one of the two files, which needn't be there.
 /// Some file systems take capitals for the same name.
 fn is_own_place(dir: &Path, target: &Path) -> bool {
     let is_own_name = |name: &OsStr| [P12, PEM].iter().any(|own| name.eq_ignore_ascii_case(own));
@@ -1107,8 +1154,10 @@ mod tests {
         };
         assert_eq!(make(&folder), Err(KeyError::Io));
         fs::remove_dir(folder.pem()).unwrap();
-        folder.unlock(PASSPHRASE).unwrap();
+        let error = folder.unlock(PASSPHRASE).err();
+        assert_eq!(error, Some(KeyError::OtherCertificate));
         assert!(folder.files() == *OWN);
+        folder.unlock(PASSPHRASE).unwrap();
 
         // The certificates are written first, and go back if the key can't be.
         fs::remove_file(folder.p12()).unwrap();
@@ -1441,6 +1490,10 @@ mod tests {
         let folder = Folder::with_key();
         let (other, _) = issued(&PKCS_ECDSA_P256_SHA256, |_| {});
         fs::write(folder.pem(), other.pem()).unwrap();
+        // The person was shown the other one.
+        let error = folder.unlock(PASSPHRASE).err();
+        assert_eq!(error, Some(KeyError::OtherCertificate));
+        assert!(folder.files() == *OWN);
         folder.unlock(PASSPHRASE).unwrap();
         assert!(folder.files() == *OWN);
 
@@ -1460,6 +1513,41 @@ mod tests {
         fs::remove_file(folder.pem()).unwrap();
         fs::create_dir(folder.pem()).unwrap();
         assert_eq!(folder.unlock(PASSPHRASE).err(), Some(KeyError::Io));
+    }
+
+    /// Another instance of the app can replace both files, which fit each other then.
+    #[test]
+    fn only_a_key_that_was_shown_seals() {
+        let folder = Folder::with_key();
+        let subject = || folder.keys.info().unwrap().unwrap().subject;
+        let refused = || {
+            let files = folder.files();
+            assert_eq!(
+                folder.unlock(PASSPHRASE).err(),
+                Some(KeyError::OtherCertificate)
+            );
+            assert!(folder.files() == files);
+        };
+        let before = subject();
+        folder.unlock(PASSPHRASE).unwrap();
+
+        let other = SealKeys::new(Some(folder.data.clone()));
+        let made = other.make("Somebody else", None, &phrase(PASSPHRASE), now());
+        assert_eq!(made, Ok(()));
+        refused();
+        // Trying again isn't enough. It has to be shown.
+        refused();
+        assert_ne!(subject(), before);
+        folder.unlock(PASSPHRASE).unwrap();
+
+        // The certificate couldn't be read, and the other instance has written it again.
+        let pem = fs::read(folder.pem()).unwrap();
+        fs::write(folder.pem(), "changed").unwrap();
+        assert_eq!(folder.keys.info().err(), Some(KeyError::Unusable));
+        fs::write(folder.pem(), pem).unwrap();
+        refused();
+        assert_eq!(subject(), "Somebody else");
+        folder.unlock(PASSPHRASE).unwrap();
     }
 
     #[test]
@@ -1510,6 +1598,37 @@ mod tests {
         assert!(folder.files() == [OWN[0].clone(), None]);
         // Elsewhere, the name is free.
         assert_eq!(folder.keys.export(&folder.path("seal-key.pem")), Ok(()));
+    }
+
+    #[test]
+    fn own_files_are_known() {
+        let folder = Folder::with_key();
+        let is_own = |target: &Path| {
+            let found = look_at(target).unwrap();
+            folder.keys.is_own_file(target, found.as_ref())
+        };
+        let elsewhere = folder.path("seal-key.p12");
+        assert!(!is_own(&elsewhere));
+        fs::write(&elsewhere, "another file").unwrap();
+        assert!(!is_own(&elsewhere));
+        let beside = folder.data.join("copy.pdf");
+        assert!(!is_own(&beside));
+
+        let dotted = folder.data.join(".").join("seal-key.p12");
+        for own in [folder.p12(), folder.pem(), dotted] {
+            assert!(is_own(&own), "{}", own.display());
+        }
+        for (own, link) in [(folder.p12(), "key"), (folder.pem(), "certificate")] {
+            let link = folder.path(link);
+            fs::hard_link(own, &link).unwrap();
+            assert!(is_own(&link), "{}", link.display());
+        }
+        // Their places are the app's also without a file.
+        for own in [folder.p12(), folder.pem()] {
+            fs::remove_file(&own).unwrap();
+            assert!(is_own(&own), "{}", own.display());
+        }
+        assert!(!SealKeys::new(None).is_own_file(&folder.p12(), None));
     }
 
     /// The question comes under the key's lock and right before the file is written, so
@@ -1645,6 +1764,11 @@ mod tests {
                 "rsaNotSupported",
             ),
             (KeyError::Unusable, "Unusable", "unusable"),
+            (
+                KeyError::OtherCertificate,
+                "OtherCertificate",
+                "otherCertificate",
+            ),
             (KeyError::IsOwnFile, "IsOwnFile", "isOwnFile"),
             (KeyError::IsOriginal, "IsOriginal", "isOriginal"),
             (KeyError::Io, "Io", "io"),

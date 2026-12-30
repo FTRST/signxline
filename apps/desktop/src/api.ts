@@ -153,6 +153,8 @@ export type SaveError =
         | "crashed"
         // The user chose the original, or a file that is being opened. Neither is replaced.
         | "isOriginal"
+        // The user chose a file in which the app keeps the seal key.
+        | "isKeyFile"
         | "unwritable"
         // The copy couldn't be sealed, or a check found that more than the seal
         // changed.
@@ -198,6 +200,9 @@ export interface KeyError {
     | "notYetValid"
     | "rsaNotSupported"
     | "unusable"
+    // Only from save_copy: what seal_key said before wasn't about this key, or it couldn't
+    // read the certificate. It is right now, so the user has to agree again.
+    | "otherCertificate"
     // The user chose the file in which the app itself keeps the key.
     | "isOwnFile"
     // The user chose the file of the document that is open or being opened.

@@ -97,6 +97,11 @@ certificate beside it in `seal-key.pem`:
 | macOS | `~/Library/Application Support/io.github.occupysaas.signxline` |
 | Windows | `%APPDATA%\io.github.occupysaas.signxline` |
 
+If the two don't belong together, or the certificate is missing, the app writes it again when
+you seal a copy. It doesn't seal then: it shows whose key it is, and asks you again. It does
+the same if another window of the app has replaced the key since it was shown. It never saves
+a copy over one of these files.
+
 **Exporting the key is the backup.** The exported file has the same passphrase. Make one
 before you delete that folder, and before you remove the app on Windows: its
 uninstaller offers to delete the application data, and **the seal key goes with it**.

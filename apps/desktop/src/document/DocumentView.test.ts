@@ -82,6 +82,7 @@ async function settle() {
 interface Extra {
   images?: Images;
   sealKey?: KeyState;
+  untilKeyRead?: () => Promise<void>;
   asked?: boolean;
 }
 
@@ -656,6 +657,7 @@ describe("saving", () => {
     [{ kind: "tooComplex" }, strings.saveErrors.tooComplex],
     [{ kind: "crashed" }, strings.saveErrors.crashed],
     [{ kind: "isOriginal" }, strings.saveErrors.isOriginal],
+    [{ kind: "isKeyFile" }, strings.saveErrors.isKeyFile],
     [{ kind: "unwritable" }, strings.saveErrors.unwritable],
     // Neither comes without a seal.
     [{ kind: "badSeal" }, strings.saveErrors.other],
@@ -1001,8 +1003,37 @@ describe("a seal", () => {
     expect(dialog()).toBeNull();
   });
 
+  test("a certificate that wasn't that of the key is shown before anything is asked", async () => {
+    answers.save_copy = refuse({ kind: "sealKey", error: { kind: "otherCertificate" } });
+    const { alert, dialog, ended, input, press, state } = await choose();
+    const read = later<void>();
+    state.untilKeyRead = () => read.promise;
+    await settle();
+    await press(texts.save);
+    // The dialog still shows the one from before, so it goes on waiting.
+    expect(alert()).toBe("");
+    expect(dialog()?.textContent).toContain(texts.saving);
+    expect(ended).toEqual([]);
+
+    state.sealKey = { state: "known", info: { ...info, subject: "Eve", selfSigned: true } };
+    read.resolve();
+    await settle();
+    expect(dialog()?.textContent).toContain(texts.key("Eve"));
+    expect(alert()).toBe(strings.sealErrors.otherCertificate);
+    expect(input().value).toBe("");
+    expect(document.activeElement).toBe(input());
+    expect(ended).toEqual([[true, strings.sealErrors.otherCertificate]]);
+
+    answers.save_copy = () => "saved";
+    enter(input(), PASSPHRASE);
+    await press(texts.save);
+    expect(calls("save_copy")).toHaveLength(2);
+    expect(dialog()).toBeNull();
+  });
+
   test.each<[object, string]>([
     [{ kind: "badSeal" }, strings.sealErrors.badSeal],
+    [{ kind: "isKeyFile" }, strings.saveErrors.isKeyFile],
     [{ kind: "unwritable" }, strings.saveErrors.unwritable],
     [{ kind: "refused" }, strings.refused],
   ])("%j closes it, and is said on the page", async (error, text) => {

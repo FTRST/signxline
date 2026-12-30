@@ -552,7 +552,9 @@ async function copy(seal: boolean, passphrase: string | null): Promise<boolean> 
   }
   if (seal) emit("sealed");
   if (seal && error?.kind === "sealKey") {
-    // The dialog stays open and says why.
+    // The dialog stays open and says why. This error is about what it shows of the key, so
+    // that comes first.
+    if (error.error.kind === "otherCertificate") await props.untilKeyRead?.();
     sealError.value = error.error.kind;
     return false;
   }

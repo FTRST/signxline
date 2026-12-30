@@ -1943,6 +1943,31 @@ describe("the document", () => {
       expect(calls("save_copy")).toMatchObject([{ seal: false, passphrase: null }]);
     });
 
+    test("one with another certificate than was shown is asked about again", async () => {
+      answers.seal_key = () => ({ ...info, selfSigned: true });
+      const page = await start();
+      const type = () => {
+        const input = page.dialog()!.querySelector<HTMLInputElement>("input[type=password]")!;
+        enter(input, "a long passphrase");
+      };
+      await page.press(strings.toolbar.save);
+      expect(page.dialog()?.textContent).toContain(strings.saveDialog.key(info.subject));
+      answers.save_copy = () => {
+        answers.seal_key = () => ({ ...info, subject: "Somebody else", selfSigned: true });
+        throw { kind: "sealKey", error: { kind: "otherCertificate" } };
+      };
+      type();
+      await page.pressInDialog(strings.saveDialog.save);
+      const text = page.dialog()?.textContent;
+      expect(text).toContain(strings.saveDialog.key("Somebody else"));
+      expect(text).toContain(strings.sealErrors.otherCertificate);
+      answers.save_copy = () => "saved";
+      type();
+      await page.pressInDialog(strings.saveDialog.save);
+      expect(page.dialog()).toBeNull();
+      expect(calls("save_copy")).toHaveLength(2);
+    });
+
     test("while it is read again, no key can be made and no copy is saved", async () => {
       answers.import_seal_key = () => "done";
       answers.save_copy = () => "saved";

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use same_file::Handle;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::ipc::{Channel, Response};
@@ -477,7 +478,11 @@ async fn pick_and_save<R: Runtime>(
     let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
     let handle = app.clone();
     let pick = move |name: String| dialogs.save_target(&handle, &name);
-    save::save_copy(&documents, &workers, document, unlock, pick).await
+    let handle = app.clone();
+    let is_key_file = move |target: &Path, found: Option<&Handle>| {
+        handle.state::<SealKeys>().is_own_file(target, found)
+    };
+    save::save_copy_unless(&documents, &workers, document, unlock, pick, is_key_file).await
 }
 
 /// Does this with the seal key on a thread of its own, because it takes long or

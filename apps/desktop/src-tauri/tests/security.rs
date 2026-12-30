@@ -777,7 +777,13 @@ fn a_passphrase_without_seal_is_not_used() {
     assert!(!certificates.exists(), "the key was opened");
     assert!(key() == before, "the key file changed");
 
-    // The same passphrase does open the key, so the checks above can fail.
+    // The same passphrase does open the key, so the checks above can fail. At first
+    // nobody could be shown whose key it is, so the app asks again.
+    let error: Value = serde_json::from_str(&save(true).unwrap_err()).unwrap();
+    let expected = json!({ "kind": "sealKey", "error": { "kind": "otherCertificate" } });
+    assert_eq!(error, expected);
+    assert!(certificates.is_file());
+    assert!(!has_seal());
     assert_eq!(save(true), Ok(json!("saved")));
     assert!(has_seal());
     assert!(certificates.is_file());
@@ -842,6 +848,31 @@ fn seal_key_commands_answer() {
     for content in ["secret-1", "secret-phrase-1", "Seal Name 1", "seal-1@"] {
         assert!(!log.contains(content), "{content} is in the log");
     }
+}
+
+/// There may be no other copy of the key.
+#[test]
+fn a_copy_never_replaces_the_seal_key() {
+    let app = TestApp::start();
+    let args = json!({ "name": "A Test", "email": null, "passphrase": "0123456789" });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let args = json!({ "document": 1, "seal": false, "passphrase": null });
+    let save = || app.call("save_copy", args.clone());
+
+    // The dialog gives this name, which is the key's file here.
+    let target = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let folder = app.app.path().app_data_dir().unwrap();
+    for own in ["seal-key.p12", "seal-key.pem"] {
+        let own = folder.join(own);
+        let before = fs::read(&own).unwrap();
+        fs::hard_link(&own, &target).unwrap();
+        assert_eq!(save(), Err(r#"{"kind":"isKeyFile"}"#.to_owned()));
+        assert!(fs::read(&own).unwrap() == before);
+        assert!(fs::read(&target).unwrap() == before);
+        fs::remove_file(&target).unwrap();
+    }
+    assert_eq!(save(), Ok(json!("saved")));
 }
 
 /// Also under another name of the same file.

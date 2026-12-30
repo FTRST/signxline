@@ -154,6 +154,8 @@ export const strings = {
     crashed: "Nothing was saved, because the copy could not be made. Please try again.",
     isOriginal:
       "Nothing was saved. The original is never replaced, and neither is a file that is just being opened, so choose another name.",
+    isKeyFile:
+      "Nothing was saved. The app keeps the seal key in that file, so choose another name.",
     unwritable:
       "The copy could not be written there. Choose another folder, or make sure that there is enough space.",
     other: "Nothing was saved, because something went wrong. Please try again.",
@@ -277,7 +279,7 @@ export const strings = {
     sealNote: "The seal shows that the copy hasn't been changed since.",
     key: (subject: string) => `It is sealed with the key of: ${subject}`,
     keyUnusable:
-      "The app can't read the certificate beside the seal key, so it can't say whose key it is. The key itself may still work.",
+      "The app can't read the certificate beside the seal key, so it can't say whose key it is. If you type the passphrase, the app reads the certificate from the key and then asks you again.",
     passphrase: "Passphrase of the seal key",
     passphraseMissing: "Enter the passphrase of the seal key, or save the copy without a seal.",
     clock: "The time in the seal is that of this computer's clock.",
@@ -301,6 +303,8 @@ export const strings = {
       "Nothing was saved. By this computer's clock, the certificate of the seal key is not valid yet. Make sure that the clock is right.",
     rsaNotSupported: `Nothing was saved, because the app can't seal with this key. ${onlyEcdsa}`,
     unusable: "Nothing was saved, because the app can't seal with this key.",
+    otherCertificate:
+      "Nothing was saved yet. The app had no certificate of this key to show, or that of another one. Now it is the right one. Look whose key it is, then type the passphrase again.",
     badSeal:
       "Nothing was saved, because the sealed copy failed its check. Please try again, or save the copy without a seal.",
     other: "Nothing was saved, because the copy could not be sealed. Please try again.",
@@ -314,7 +318,7 @@ export const strings = {
     selfSigned: "Nobody else vouches for the name.",
     notAfter: (date: string) => `It can be used until: ${date}`,
     unusable:
-      "There is a seal key, but the app can't read the certificate beside it. The key itself may still work, and the next seal with it writes the certificate again.",
+      "There is a seal key, but the app can't read the certificate beside it. The key itself may still work. When you seal a copy with it, the app writes the certificate again, and asks you before it seals.",
     make: "Make a seal key…",
     import: "Import a seal key…",
     export: "Export…",
@@ -370,6 +374,7 @@ export const strings = {
         expired: makeFailed,
         notYetValid: makeFailed,
         rsaNotSupported: makeFailed,
+        otherCertificate: makeFailed,
         isOwnFile: makeFailed,
         isOriginal: makeFailed,
       },
@@ -387,6 +392,7 @@ export const strings = {
         noKey: importFailed,
         badName: importFailed,
         badEmail: importFailed,
+        otherCertificate: importFailed,
         isOwnFile: importFailed,
         isOriginal: importFailed,
       },
@@ -406,11 +412,13 @@ export const strings = {
         expired: exportFailed,
         notYetValid: exportFailed,
         rsaNotSupported: exportFailed,
+        otherCertificate: exportFailed,
       },
       delete: {
         noKey: "There is no seal key any more.",
         io: "Not all files of the seal key could be deleted. Please try again.",
         unusable: deleteFailed,
+        otherCertificate: deleteFailed,
         isOwnFile: deleteFailed,
         isOriginal: deleteFailed,
         wrongPassphrase: deleteFailed,
