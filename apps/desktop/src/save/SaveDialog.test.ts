@@ -246,3 +246,36 @@ test("if the key is gone, only a copy without a seal is left", async () => {
   save.click();
   expect(saved).toEqual([[false, null]]);
 });
+
+test("a key that goes while the dialog is open or opens is missed", async () => {
+  const { state, alert, save } = mount();
+  // The passphrase that is missing doesn't matter any more.
+  save.click();
+  await settle();
+  state.sealKey = { state: "none" };
+  await settle();
+  expect(alert.textContent).toBe(strings.sealErrors.noKey);
+  state.saving = true;
+  await settle();
+  expect(alert.textContent).toBe("");
+  state.saving = false;
+  state.sealKey = KNOWN;
+  await settle();
+  expect(alert.textContent).toBe("");
+  unmount();
+
+  const late = mount({ state: "none" });
+  // Not from the start, or it wouldn't be announced.
+  expect(late.alert.textContent).toBe("");
+  await settle();
+  expect(late.alert.textContent).toBe(strings.sealErrors.noKey);
+});
+
+test("whoever wants no seal doesn't miss the key", async () => {
+  const { state, alert, box } = mount();
+  box().click();
+  await settle();
+  state.sealKey = { state: "none" };
+  await settle();
+  expect(alert.textContent).toBe("");
+});

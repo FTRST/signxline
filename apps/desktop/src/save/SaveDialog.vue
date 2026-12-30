@@ -1,7 +1,16 @@
 <!-- Asks whether a copy is to be sealed, and for the passphrase. Only shown if there is a
      seal key. The parent closes it. -->
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, useTemplateRef, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  useId,
+  useTemplateRef,
+  watch,
+} from "vue";
 import type { KeyError } from "../api";
 import Modal from "../parts/Modal.vue";
 import type { KeyState } from "../settings/SealKey.vue";
@@ -10,7 +19,7 @@ import { strings } from "../strings";
 const ERRORS: Partial<Record<KeyError["kind"], string>> = strings.sealErrors;
 
 const props = defineProps<{
-  // It can become `none` while this is open.
+  // It can become `none` while this is open, or just before.
   sealKey: KeyState;
   saving: boolean;
   // Why the last copy couldn't be sealed.
@@ -38,9 +47,20 @@ const id = useId();
 const isMissing = ref(false);
 // The last error isn't the last message any more.
 const isOld = ref(false);
+// The person wanted a seal, and there is no key for it any more.
+const isKeyLost = ref(false);
+// In the next step, because a text that is there from the start isn't announced.
+async function noteLostKey() {
+  await nextTick();
+  isKeyLost.value = !hasKey.value && wantsSeal.value;
+  if (isKeyLost.value) isMissing.value = false;
+}
+onMounted(noteLostKey);
+
 // Empty while a copy is saved, so that the same error is announced again.
 const alert = computed(() => {
   if (props.saving) return "";
+  if (isKeyLost.value) return strings.sealErrors.noKey;
   if (isMissing.value) return strings.saveDialog.passphraseMissing;
   if (!props.error || isOld.value) return "";
   return ERRORS[props.error] ?? strings.sealErrors.other;
@@ -95,6 +115,7 @@ watch(
 watch(
   hasKey,
   () => {
+    void noteLostKey();
     if (!form.value?.contains(document.activeElement)) saveButton.value?.focus();
   },
   { flush: "post" },

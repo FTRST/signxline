@@ -1840,6 +1840,55 @@ describe("the document", () => {
       expect(calls("save_copy")).toEqual([]);
     });
 
+    // The wish comes some steps after the answer about the key, with which the copy goes on.
+    test("a copy that waited never begins beside a question, whose `no` is heard", async () => {
+      const ways = new Set<string>();
+      for (let steps = 0; steps < 40; steps++) {
+        invoke.mockClear();
+        const key = later<unknown>();
+        answers.seal_key = () => key.promise;
+        const page = await startWithWork();
+        const copy = later<string>();
+        answers.save_copy = () => copy.promise;
+        await page.press(strings.toolbar.save);
+        key.resolve(null);
+        for (let step = 0; step < steps; step++) await Promise.resolve();
+        await page.askToClose();
+        const isCopied = calls("save_copy").length > 0;
+        const isAsked = page.title() === strings.questions.end.title;
+        ways.add(isCopied ? "copied" : "asked");
+        expect([steps, isAsked]).toEqual([steps, !isCopied]);
+        copy.resolve("cancelled");
+        await pass();
+        expect(page.title()).toBe(strings.questions.end.title);
+        await page.answer("no");
+        expect([steps, forced()]).toEqual([steps, [false]]);
+        unmount();
+      }
+      unmount = () => {};
+      expect(ways).toEqual(new Set(["asked", "copied"]));
+    });
+
+    test("one that is deleted while the dialog for saving opens is missed there", async () => {
+      answers.seal_key = () => ({ ...info, selfSigned: true });
+      const deleted = later<string>();
+      answers.delete_seal_key = () => deleted.promise;
+      const page = await start();
+      await page.press(strings.sealKey.delete);
+      await page.pressInDialog(strings.sealKey.askDelete.yes);
+      await page.press(strings.toolbar.save);
+      expect(page.title()).toBe(strings.saveDialog.title);
+      const alert = () => page.dialog()?.querySelector("[role=alert]")?.textContent;
+      expect(alert()).toBe("");
+      answers.seal_key = () => null;
+      deleted.resolve("done");
+      await pass();
+      expect(alert()).toBe(strings.sealErrors.noKey);
+      expect(calls("save_copy")).toEqual([]);
+      await page.pressInDialog(strings.saveDialog.save);
+      expect(calls("save_copy")).toMatchObject([{ seal: false, passphrase: null }]);
+    });
+
     test("while it is read again, no key can be made and no copy is saved", async () => {
       answers.import_seal_key = () => "done";
       answers.save_copy = () => "saved";
