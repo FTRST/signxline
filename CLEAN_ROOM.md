@@ -169,7 +169,8 @@ The maintainer has approved these licences under the rule above:
   BSD-3-Clause, ISC, Zlib, 0BSD, NCSA, Unicode-3.0, CC0-1.0, CDLA-Permissive-2.0, W3C,
   APAFML (Adobe's licence for its font metric files), and file-level
   MPL-2.0;
-- for fonts: OFL-1.1 (approved 2026-12-23 for Plans 1.5 and 1.6);
+- for fonts: OFL-1.1 (approved 2026-12-23 for Plans 1.5 and 1.6, and
+  2026-12-30 for Plan 4.2);
 - as system libraries that signxline does not ship: LGPL-2.1 or later and
   AFL-2.1 (libdbus is AFL-2.1 OR GPL-2.0-or-later);
 - as a test tool that runs in a CI container and is never shipped: the EU DSS
