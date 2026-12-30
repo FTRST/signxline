@@ -406,6 +406,12 @@ enum Class {
     Refused(&'static str),
 }
 
+/// Form controls: refused as text, accepted as fields.
+const FORM_TAGS: &[&str] = &[
+    "select", "textarea", "button", "input", "form", "fieldset", "legend", "datalist", "optgroup",
+    "option", "output", "meter", "progress", "keygen",
+];
+
 fn class(tag: &str) -> Class {
     use Class::*;
     match tag {
@@ -437,8 +443,7 @@ fn class(tag: &str) -> Class {
             Refused("would change what the text says once its look is dropped")
         }
         "details" | "summary" => Refused("shows or hides text"),
-        "select" | "textarea" | "button" | "input" | "form" | "fieldset" | "legend"
-        | "datalist" | "optgroup" | "option" | "output" | "meter" | "progress" | "keygen" => {
+        _ if FORM_TAGS.contains(&tag) => {
             Refused("is a form control: give it a data-ds-type to make it a field")
         }
         "img" | "map" | "area" | "picture" => Refused("is an image, and images aren't kept"),
@@ -722,6 +727,13 @@ impl Flow {
         self.space = true;
     }
 
+    /// Start a new line unless one has just started.
+    fn line_break(&mut self) {
+        if !matches!(self.inline.last(), None | Some(FilledInline::HardBreak)) {
+            self.hard_break()
+        }
+    }
+
     fn trim_end(&mut self) {
         if let Some(FilledInline::Text { text, .. }) = self.inline.last_mut() {
             let len = text.trim_end_matches(' ').len();
@@ -781,6 +793,88 @@ impl Place {
             None
         }
     }
+}
+
+const CSS_WIDE: &[&str] = &["inherit", "initial", "unset", "revert", "revert-layer"];
+
+const FONT_SIZE_WORDS: &[&str] = &[
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "smaller",
+    "larger",
+    "math",
+    "inherit",
+    "initial",
+    "unset",
+    "revert",
+    "revert-layer",
+];
+
+/// The declarations of an inline style, as CSS reads them: comments are
+/// dropped, but not inside a quoted string or `url(…)`, and a `;` there
+/// doesn't end a declaration.
+fn declarations(style: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut chars = style.chars().peekable();
+    let mut quote = None::<char>;
+    let mut parens = 0usize;
+    while let Some(c) = chars.next() {
+        let cur = out.last_mut().expect("never empty");
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                cur.push(c)
+            }
+            '(' => {
+                parens += 1;
+                cur.push(c)
+            }
+            ')' => {
+                parens = parens.saturating_sub(1);
+                cur.push(c)
+            }
+            '/' if parens == 0 && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                cur.push(' ')
+            }
+            ';' if parens == 0 => out.push(String::new()),
+            _ => cur.push(c),
+        }
+    }
+    out
+}
+
+/// Drop hard breaks at the ends of a heading's lines.
+fn trim_breaks(mut content: Vec<FilledInline>) -> Vec<FilledInline> {
+    while matches!(content.last(), Some(FilledInline::HardBreak)) {
+        content.pop();
+    }
+    let lead = content
+        .iter()
+        .take_while(|i| matches!(i, FilledInline::HardBreak))
+        .count();
+    content.drain(..lead);
+    content
 }
 
 // ------------------------------------------------------------ the reader
@@ -1109,6 +1203,17 @@ impl Reader<'_> {
         if !spot && self.remove.contains(tag.as_str()) && !self.has_content(node) {
             return;
         }
+        // A field doesn't make a refused tag safe: its text would still be
+        // read as ordinary text.
+        if spot
+            && tag != "ds-signature"
+            && !FORM_TAGS.contains(&tag.as_str())
+            && let Class::Refused(why) = class(&tag)
+        {
+            return self
+                .problems
+                .add(path, Code::Invalid, &format!("<{tag}> {why}."));
+        }
         if spot && matches!(class(&tag), Class::Ignored | Class::Empty) {
             // Such a tag is passed over, and a field on it would be lost.
             return self.problems.add(
@@ -1170,7 +1275,17 @@ impl Reader<'_> {
                     ..place
                 };
                 self.children(node, path, &mut inner, marks, place);
+                if !inner.blocks.is_empty() {
+                    // Nothing in a heading may become a block of its own:
+                    // it would be lost here.
+                    return self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!("<{tag}> holds something that can't be inside a heading."),
+                    );
+                }
                 let content = inner.take_inline();
+                let content = trim_breaks(content);
                 if !content.is_empty() {
                     flow.blocks.push(Block::Heading {
                         attrs: crate::Heading {
@@ -1199,6 +1314,12 @@ impl Reader<'_> {
                 }
                 flow.flush();
                 self.table(node, path, flow, marks, place);
+            }
+            Item | Section | Row | Cell(_) | Caption if place.heading => {
+                // Like a paragraph inside a heading: a line of it.
+                flow.line_break();
+                self.children(node, path, flow, marks, place);
+                flow.line_break();
             }
             Item | Section | Row | Cell(_) | Caption => {
                 // Outside their list or table the parser drops these tags;
@@ -1300,17 +1421,7 @@ impl Reader<'_> {
     /// An inline `style`: declarations that hide text are refused, the
     /// others dropped.
     fn style(&mut self, style: &str, path: &str) -> bool {
-        let mut text = String::new();
-        let mut rest = style;
-        while let Some(i) = rest.find("/*") {
-            text.push_str(&rest[..i]);
-            text.push(' ');
-            rest = rest[i + 2..]
-                .find("*/")
-                .map_or("", |j| &rest[i + 2 + j + 2..]);
-        }
-        text.push_str(rest);
-        if text.contains('\\') {
+        if style.contains('\\') {
             self.problems.add(
                 path,
                 Code::Invalid,
@@ -1319,7 +1430,7 @@ impl Reader<'_> {
             return false;
         }
         let mut ok = true;
-        for d in text.split(';') {
+        for d in declarations(style) {
             let Some((prop, value)) = d.split_once(':') else {
                 continue;
             };
@@ -1345,6 +1456,27 @@ impl Reader<'_> {
                     &format!(
                         "The style {prop}: {value} would change what the text says once its look is dropped."
                     ),
+                );
+                ok = false;
+                continue;
+            }
+            let hidden_by = matches!(
+                prop.as_str(),
+                "display" | "visibility" | "content-visibility" | "opacity" | "font-size" | "font"
+            );
+            // A function (calc, var, …) or a size that isn't a plain number
+            // or keyword can't be checked, so it isn't trusted.
+            let unread = hidden_by
+                && (value.contains('(')
+                    || (prop == "font-size"
+                        && number.is_err()
+                        && !FONT_SIZE_WORDS.contains(&value))
+                    || (prop == "opacity" && number.is_err() && !CSS_WIDE.contains(&value)));
+            if unread {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!("The style {prop}: {value} can't be read, so it could hide text."),
                 );
                 ok = false;
                 continue;

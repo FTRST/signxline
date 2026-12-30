@@ -763,3 +763,69 @@ fn layout_limits_named() {
     marked(&"m".repeat(64)).unwrap();
     assert!(problems(marked(&"m".repeat(65))).contains("64 bytes"));
 }
+
+/// PR #124 review, finding 2: an `<li>` (or a table's part) in a heading is
+/// a line of it, never lost.
+#[test]
+fn heading_keeps_every_line() {
+    let out = shown("<h1>Pay $100<li>unless cancelled</li>Today</h1>");
+    assert_eq!(
+        out, "<h1>Pay $100<br>unless cancelled<br>Today</h1>",
+        "{out}"
+    );
+    let out = shown("<h1>Only<li>items</li></h1><p>x</p>");
+    assert_eq!(out, "<h1>Only<br>items</h1><p>x</p>", "{out}");
+    let out = shown("<h2><li>first</li><li>second</li></h2>");
+    assert_eq!(out, "<h2>first<br>second</h2>", "{out}");
+}
+
+/// PR #124 review, finding 3: a field attribute doesn't make a refused tag
+/// acceptable; form controls stay possible as fields.
+#[test]
+fn refused_tags_stay_refused_as_fields() {
+    for tag in [
+        "del", "s", "strike", "sup", "sub", "details", "summary", "img", "ruby",
+    ] {
+        refused(
+            &format!("<p>Pay <{tag} data-ds-type=\"checkbox\">$100</{tag}></p>"),
+            &format!("<{tag}>"),
+        );
+    }
+    refused(
+        "<p>Pay <foo data-ds-type=\"checkbox\">$100</foo></p>",
+        "isn't among the tags",
+    );
+    for tag in ["input", "select", "textarea", "button"] {
+        shown(&format!(
+            "<p>Pay <{tag} data-ds-type=\"checkbox\"></{tag}></p>"
+        ));
+    }
+    shown("<p>Sign <ds-signature></ds-signature></p>");
+}
+
+/// PR #124 review, finding 4: comments are read as CSS reads them, and a
+/// value that can't be read is refused where it could hide text.
+#[test]
+fn styles_read_as_css_reads_them() {
+    for style in [
+        "font-family:'/*';display:none",
+        "font-family:&quot;/*&quot;;display:none",
+        "background:url(/*);display:none",
+        "font-size:calc(0px)",
+        "font-size:var(--x)",
+        "font-size:tiny",
+        "opacity:calc(0)",
+        "font:calc(0px) serif",
+        "display:var(--d)",
+        "visibility:var(--v)",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "The style",
+        );
+    }
+    // A real comment is still dropped, and quoted text isn't a declaration.
+    shown("<p style=\"/* display:none */ color:red\">x</p>");
+    shown("<p style=\"font-family:'a;display:none'\">x</p>");
+    shown("<p style=\"font-size:small;opacity:0.5;font-size:12pt\">x</p>");
+}
