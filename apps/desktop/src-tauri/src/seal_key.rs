@@ -198,6 +198,9 @@ pub(crate) enum KeyError {
     /// The person chose the file in which the app itself keeps the key.
     #[error("IsOwnFile")]
     IsOwnFile,
+    /// The person chose the file of the document that is open or being opened.
+    #[error("IsOriginal")]
+    IsOriginal,
     /// A file can't be read or written.
     #[error("Io")]
     Io,
@@ -1601,6 +1604,7 @@ mod tests {
             ),
             (KeyError::Unusable, "Unusable", "unusable"),
             (KeyError::IsOwnFile, "IsOwnFile", "isOwnFile"),
+            (KeyError::IsOriginal, "IsOriginal", "isOriginal"),
             (KeyError::Io, "Io", "io"),
         ] {
             assert_eq!(error.to_string(), name);

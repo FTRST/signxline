@@ -836,6 +836,36 @@ fn seal_key_commands_answer() {
     }
 }
 
+/// Also under another name of the same file.
+#[test]
+fn the_seal_key_never_replaces_the_open_document() {
+    let app = TestApp::start();
+    let args = json!({ "name": "A Test", "email": null, "passphrase": "0123456789" });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+
+    let pdf = app.dialogs.pdf.clone();
+    let before = fs::read(&pdf).unwrap();
+    let link = pdf.with_file_name("another-name.pdf");
+    fs::hard_link(&pdf, &link).unwrap();
+    let export = |target: &Path| {
+        *app.dialogs.key.lock().unwrap() = Some(target.to_owned());
+        app.call("export_seal_key", json!({}))
+    };
+    let is_original = Err(r#"{"kind":"isOriginal"}"#.to_owned());
+    for target in [&pdf, &link] {
+        assert_eq!(export(target), is_original, "{}", target.display());
+        assert!(fs::read(target).unwrap() == before);
+    }
+
+    // Any other file can be replaced, also while the document is open.
+    let other = pdf.with_file_name("other.p12");
+    fs::write(&other, "old").unwrap();
+    assert_eq!(export(&other), Ok(json!("done")));
+    assert!(fs::read(&other).unwrap() != b"old");
+    assert!(fs::read(&pdf).unwrap() == before);
+}
+
 /// With a file that the person chooses. No path, name or passphrase gets into the
 /// log, whether it works or not.
 #[test]

@@ -460,6 +460,7 @@ test("a cancelled export says nothing", async () => {
 
 test.each([
   ["export", texts.export, "isOwnFile"],
+  ["export", texts.export, "isOriginal"],
   ["export", texts.export, "io"],
   ["delete", texts.delete, "io"],
 ] as const)("%s says why it failed (%s, %s)", async (what, label, kind) => {

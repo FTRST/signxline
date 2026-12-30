@@ -550,6 +550,11 @@ pub(crate) async fn export_seal_key<R: Runtime>(app: AppHandle<R>) -> Result<Key
         let Some(target) = dialogs.key_target(app, KEY_FILE) else {
             return Ok(KeyOutcome::Cancelled);
         };
+        // As for a copy, and in any spelling of the path. This also closes the file.
+        let found = save::look_at(&target).map_err(|_| KeyError::Io)?;
+        if found.is_some_and(|found| app.state::<Documents>().is_open_file(&found)) {
+            return Err(KeyError::IsOriginal);
+        }
         keys.export(&target)?;
         Ok(KeyOutcome::Done)
     })

@@ -199,6 +199,8 @@ export interface KeyError {
     | "unusable"
     // The user chose the file in which the app itself keeps the key.
     | "isOwnFile"
+    // The user chose the file of the document that is open or being opened.
+    | "isOriginal"
     | "io";
 }
 

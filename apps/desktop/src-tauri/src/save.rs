@@ -114,6 +114,49 @@ impl fmt::Debug for Place {
 
 // --------------------------------------------------------------- the items
 
+/// The most bytes that the items of a copy may have in texts and in names of fields.
+/// A page full of small letters has some thousands. As JSON, such a text can be six
+/// times as long, which still fits into a frame.
+const MAX_TEXT: usize = 16 << 20;
+
+/// The most bytes that the images of a copy may have, each counted as often as it is
+/// drawn, because the worker copies it for each place.
+const MAX_IMAGES: usize = 256 << 20;
+
+/// Adds up what `items` would copy, before anything is copied: a value is drawn at
+/// each place of its field, and a file can have any number of them.
+pub(crate) fn check_texts(fields: &[Field], values: &Values) -> Result<(), SaveError> {
+    let filled = fields.iter().filter_map(|field| {
+        let value = values.fields.get(&field.group)?;
+        let text = text_at(&field.kind, value).map_or(0, |(text, _)| text.len());
+        Some([field.group.len(), text])
+    });
+    let placed = values.placed.iter().map(|placed| match &placed.kind {
+        PlacedKind::Text { value, .. } => value.len(),
+        _ => 0,
+    });
+    fits(filled.flatten().chain(placed), MAX_TEXT)
+}
+
+/// The same for the images: the length of each, and at how many places it is drawn.
+pub(crate) fn check_images(
+    images: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<(), SaveError> {
+    let sizes = images.into_iter();
+    // What overflows is over the limit too.
+    fits(
+        sizes.map(|(len, places)| len.saturating_mul(places)),
+        MAX_IMAGES,
+    )
+}
+
+fn fits(mut sizes: impl Iterator<Item = usize>, limit: usize) -> Result<(), SaveError> {
+    let sum = sizes.try_fold(0_usize, usize::checked_add);
+    sum.filter(|sum| *sum <= limit)
+        .map(|_| ())
+        .ok_or(SaveError::TooLarge)
+}
+
 /// What is drawn for these values, and for each item where it comes from.
 pub(crate) fn items(fields: &[Field], values: &Values) -> (Vec<Item>, Vec<Place>) {
     let filled = fields.iter().filter_map(|field| {
@@ -143,10 +186,26 @@ pub(crate) fn items(fields: &[Field], values: &Values) -> (Vec<Item>, Vec<Place>
     filled.chain(placed).unzip()
 }
 
+/// The text at one place of a field with this value, if it is one, and whether it can
+/// have several lines.
+fn text_at<'a>(kind: &'a Kind, value: &'a FieldValue) -> Option<(&'a str, bool)> {
+    match (kind, value) {
+        (Kind::Text { multiline, .. }, FieldValue::Text(value)) => Some((value, *multiline)),
+        // As `Field::shown` does for the value in the file.
+        (Kind::Choice { options, .. }, FieldValue::Choice(Some(export))) => {
+            let chosen = options.iter().find(|option| option.export == *export);
+            Some((chosen.map_or(export, |option| &option.display), false))
+        }
+        _ => None,
+    }
+}
+
 /// What is drawn at one place of a field with this value.
 fn filled_in(kind: &Kind, value: &FieldValue) -> Option<ItemKind> {
+    if let Some((text, multiline)) = text_at(kind, value) {
+        return written(text, multiline);
+    }
     match (kind, value) {
-        (Kind::Text { multiline, .. }, FieldValue::Text(value)) => written(value, *multiline),
         // Also when it is off: the empty box must stay visible.
         (Kind::CheckBox { on_state, .. }, FieldValue::Button(state)) => Some(ItemKind::Check {
             on: state.as_ref() == Some(on_state),
@@ -154,11 +213,6 @@ fn filled_in(kind: &Kind, value: &FieldValue) -> Option<ItemKind> {
         (Kind::Radio { on_state, .. }, FieldValue::Button(state)) => Some(ItemKind::Radio {
             on: state.as_ref() == Some(on_state),
         }),
-        // As `Field::shown` does for the value in the file.
-        (Kind::Choice { options, .. }, FieldValue::Choice(Some(export))) => {
-            let chosen = options.iter().find(|option| option.export == *export);
-            written(chosen.map_or(export, |option| &option.display), false)
-        }
         (Kind::Signature, FieldValue::Signature(true)) => Some(ItemKind::Signature),
         _ => None,
     }
@@ -1532,6 +1586,63 @@ mod tests {
     }
 
     // -------------------------------------------------- items, names, errors
+
+    #[test]
+    fn texts_are_added_up_for_each_place() {
+        let texts = |kind: &dyn Fn() -> Kind, value: FieldValue, note: usize| {
+            let fields: Vec<Field> = (0..4).map(|_| field("note", kind(), None)).collect();
+            let kind = PlacedKind::Text {
+                value: "p".repeat(note),
+                multiline: false,
+            };
+            let values = Values {
+                fields: [("note".to_owned(), value)].into(),
+                placed: vec![Placed {
+                    page: 1,
+                    rect: rect(10.0, 20.0, 30.0, 40.0),
+                    kind,
+                }],
+            };
+            check_texts(&fields, &values)
+        };
+        // With the name of the field at each of its places.
+        let most = MAX_TEXT / 4 - "note".len();
+        let text = |len: usize| FieldValue::Text("a".repeat(len));
+        assert_eq!(texts(&|| line(None), text(most), 0), Ok(()));
+        let too_large = Err(SaveError::TooLarge);
+        assert_eq!(texts(&|| line(None), text(most), 1), too_large);
+        assert_eq!(texts(&|| line(None), text(most + 1), 0), too_large);
+
+        // What is drawn for an option is its label, not its short value.
+        let options = |len: usize| {
+            move || {
+                let mut kind = list(&["r"]);
+                if let Kind::Choice { options, .. } = &mut kind {
+                    options[0].display = "a".repeat(len);
+                }
+                kind
+            }
+        };
+        let chosen = || FieldValue::Choice(Some("r".to_owned()));
+        assert_eq!(texts(&options(most), chosen(), 0), Ok(()));
+        assert_eq!(texts(&options(most + 1), chosen(), 0), too_large);
+    }
+
+    #[test]
+    fn images_are_added_up_for_each_place() {
+        let half = MAX_IMAGES / 2;
+        assert_eq!(check_images([]), Ok(()));
+        assert_eq!(check_images([(half, 1), (1, half)]), Ok(()));
+        for images in [
+            [(half, 1), (1, half + 1)],
+            [(half, 3), (0, 0)],
+            // Neither the product nor the sum begins again at 0.
+            [(usize::MAX, 2), (0, 0)],
+            [(usize::MAX, 1), (1, 1)],
+        ] {
+            assert_eq!(check_images(images), Err(SaveError::TooLarge));
+        }
+    }
 
     #[test]
     fn items_follow_the_values() {

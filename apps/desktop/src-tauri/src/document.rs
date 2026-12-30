@@ -455,6 +455,10 @@ impl Open {
 #[derive(Default)]
 struct State {
     open: Option<Open>,
+    /// The files that a worker prepares now, each by a number of its own.
+    opening: BTreeMap<u32, Handle>,
+    /// The number of the last one.
+    last_opening: u32,
     /// How many documents were opened.
     opened: u32,
     /// The two PNGs, for this run of the app and not for one document.
@@ -515,6 +519,18 @@ pub(crate) struct Copying<'a> {
     /// The PNG of the signature and that of the initials, each only if an item
     /// uses it.
     pub(crate) images: Vec<Vec<u8>>,
+}
+
+/// A file that is being opened.
+struct Opening<'a> {
+    documents: &'a Documents,
+    number: u32,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.documents.lock().opening.remove(&self.number);
+    }
 }
 
 impl Copying<'_> {
@@ -578,6 +594,7 @@ impl Documents {
         original: Handle,
         bytes: Vec<u8>,
     ) -> Result<OpenOutcome, DocumentError> {
+        let opening = self.begin_opening(original);
         let Answer { reply, mut bytes } = workers
             .call(Request::Prepare, vec![bytes], Deadline::Prepare)
             .await?;
@@ -590,9 +607,13 @@ impl Documents {
         else {
             return Err(DocumentError::Crashed);
         };
-        let mut open = Open::new(name, original, prepared, pages, fields, &unusable)?;
 
+        // Dropped before `opening`, which locks too. The file changes its place in one
+        // step, so `is_open_file` knows it all the time.
         let mut state = self.lock();
+        let original = state.opening.remove(&opening.number);
+        let original = original.ok_or(DocumentError::Crashed)?;
+        let mut open = Open::new(name, original, prepared, pages, fields, &unusable)?;
         state.check_held()?;
         if !state.may_close() {
             return Ok(OpenOutcome::Unsaved);
@@ -691,17 +712,21 @@ impl Documents {
         if open.refused {
             return Err(SaveError::Refused);
         }
+        save::check_texts(&open.fields, &open.values)?;
         let (items, places) = save::items(&open.fields, &open.values);
-        let mut images = Vec::new();
+        let mut used = Vec::new();
         // In the order in which the worker takes them.
         for (which, kind, png) in [
             (Which::Signature, ItemKind::Signature, &state.signature),
             (Which::Initials, ItemKind::Initials, &state.initials),
         ] {
-            if items.iter().any(|item| item.kind == kind) {
-                images.push(png.clone().ok_or(SaveError::NoImage { which })?);
+            let places = items.iter().filter(|item| item.kind == kind).count();
+            if places > 0 {
+                used.push((png.as_ref().ok_or(SaveError::NoImage { which })?, places));
             }
         }
+        save::check_images(used.iter().map(|(png, places)| (png.len(), *places)))?;
+        let images = used.into_iter().map(|(png, _)| png.clone()).collect();
         // From here on nothing fails, so dropping the result always ends this.
         state.saving = true;
         Ok(Copying {
@@ -713,6 +738,27 @@ impl Documents {
             places,
             images,
         })
+    }
+
+    /// Whether this is the file of the open document, or of one that is being opened. For
+    /// what is written to a place that the person chose; a copy has
+    /// `Copying::is_original`.
+    pub(crate) fn is_open_file(&self, file: &Handle) -> bool {
+        let state = self.lock();
+        let open = state.open.iter().map(|open| &open.original);
+        open.chain(state.opening.values()).any(|own| own == file)
+    }
+
+    /// Remembers the file until the result is dropped or the document is open.
+    fn begin_opening(&self, original: Handle) -> Opening<'_> {
+        let mut state = self.lock();
+        let number = state.last_opening.wrapping_add(1);
+        state.last_opening = number;
+        state.opening.insert(number, original);
+        Opening {
+            documents: self,
+            number,
+        }
     }
 
     /// A page as a PNG, this many pixels wide. `document` is the ID that the page
@@ -978,6 +1024,10 @@ pub(crate) mod tests {
     use lopdf::{Dictionary, Object, dictionary};
     use serde_json::json;
     use tempfile::TempDir;
+
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::task::Poll;
 
     use super::*;
     use crate::items::Choice;
@@ -1471,6 +1521,45 @@ pub(crate) mod tests {
         assert!(new(fields(), &[]).is_ok());
     }
 
+    /// From when a worker gets it, or an export could replace the file meanwhile.
+    #[tokio::test]
+    async fn a_file_is_known_while_it_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        fs::write(&path, save_classic(one_page())).unwrap();
+        let handle = || Handle::from_path(&path).unwrap();
+        let (documents, workers) = (Documents::default(), workers());
+        let bytes = || fs::read(&path).unwrap();
+        let begin = |bytes| documents.open_bytes(&workers, "a.pdf".into(), handle(), bytes);
+
+        {
+            let mut opening = pin!(begin(bytes()));
+            // Exactly once, so it has begun and can't have its answer, however fast a
+            // worker is.
+            let once = poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx).is_pending()));
+            assert!(once.await);
+            assert!(documents.lock().open.is_none());
+            assert!(documents.is_open_file(&handle()));
+            assert!(!documents.is_open_file(&original()));
+            assert_eq!(opening.await, Ok(OpenOutcome::Opened));
+        }
+        assert!(documents.is_open_file(&handle()));
+        assert!(documents.lock().opening.is_empty());
+
+        assert_eq!(documents.close(true).0, CloseOutcome::Closed);
+        assert!(!documents.is_open_file(&handle()));
+        // One that can't be opened, and one that is given up.
+        assert!(begin(b"no PDF".to_vec()).await.is_err());
+        assert!(!documents.is_open_file(&handle()));
+        {
+            let mut opening = pin!(begin(bytes()));
+            let once = poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx).is_pending()));
+            assert!(once.await);
+            assert!(documents.is_open_file(&handle()));
+        }
+        assert!(!documents.is_open_file(&handle()));
+    }
+
     #[tokio::test]
     async fn open_over_unsaved_is_refused() {
         let documents = unsaved();
@@ -1642,6 +1731,39 @@ pub(crate) mod tests {
 
         assert_eq!(set(&documents, later), Ok(()));
         drop(documents.begin_copy(id).unwrap());
+    }
+
+    #[test]
+    fn a_copy_that_would_be_too_large_does_not_begin() {
+        let documents = form();
+        let which = Which::Signature;
+        documents.set_signature(which, vec![1; MAX_IMAGE]).unwrap();
+        let id = id(&documents);
+        let place = |kind: fn() -> PlacedKind, places: usize| {
+            let placed = (0..places).map(|_| Placed {
+                page: 1,
+                rect: rect(10.0, 10.0, 20.0, 20.0),
+                kind: kind(),
+            });
+            let mut state = documents.lock();
+            state.open.as_mut().unwrap().values.placed = placed.collect();
+        };
+        let too_large = Some(SaveError::TooLarge);
+
+        // 64 of the largest images are the limit.
+        place(|| PlacedKind::Signature, 65);
+        assert_eq!(documents.begin_copy(id).err(), too_large);
+        assert!(!documents.lock().saving);
+        place(|| PlacedKind::Signature, 64);
+        assert_eq!(documents.begin_copy(id).unwrap().images.len(), 1);
+
+        let text = || PlacedKind::Text {
+            value: "a".repeat(2 << 20),
+            multiline: true,
+        };
+        place(text, 9);
+        assert_eq!(documents.begin_copy(id).err(), too_large);
+        assert!(!documents.lock().saving);
     }
 
     #[test]

@@ -368,6 +368,7 @@ export const strings = {
         notYetValid: makeFailed,
         rsaNotSupported: makeFailed,
         isOwnFile: makeFailed,
+        isOriginal: makeFailed,
       },
       import: {
         ...newPassphrase,
@@ -384,11 +385,14 @@ export const strings = {
         badName: importFailed,
         badEmail: importFailed,
         isOwnFile: importFailed,
+        isOriginal: importFailed,
       },
       export: {
         noKey: "Nothing was exported, because there is no seal key any more.",
         isOwnFile:
           "Nothing was exported, because the app itself keeps the key in this file. Choose another name or another folder.",
+        isOriginal:
+          "Nothing was exported, because this PDF is open in the app, or was just being opened. Choose another name or another folder.",
         io: "The seal key could not be exported. Choose another folder, or make sure that there is enough space.",
         unusable: exportFailed,
         wrongPassphrase: exportFailed,
@@ -405,6 +409,7 @@ export const strings = {
         io: "Not all files of the seal key could be deleted. Please try again.",
         unusable: deleteFailed,
         isOwnFile: deleteFailed,
+        isOriginal: deleteFailed,
         wrongPassphrase: deleteFailed,
         tooShort: deleteFailed,
         badPassphrase: deleteFailed,
