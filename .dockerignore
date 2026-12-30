@@ -9,7 +9,16 @@
 !licences
 !apps/signxline
 !apps/signing-ui
+!apps/page-layout
+!apps/console/package.json
+!apps/console/package-lock.json
+!apps/console/index.html
+!apps/console/tsconfig.json
+!apps/console/vite.config.ts
+!apps/console/src
 !crates
+# signxline-templates compiles its schema in (include_str!).
+!docs/template-format/v1.schema.json
 crates/*/fuzz
 crates/*/corpus
 apps/signing-ui/dist

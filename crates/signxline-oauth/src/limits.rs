@@ -38,6 +38,7 @@ pub const WINDOW: Duration = Duration::minutes(1);
 /// What a bucket limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
+    ActivationIp,
     /// Sign-in attempts at one email address, by [`email_bucket`], from
     /// browsers without a valid device cookie for that address.
     LoginEmail,
@@ -46,6 +47,8 @@ pub enum Kind {
     LoginDevice,
     /// Sign-in attempts from one client address.
     LoginIp,
+    OidcStart,
+    OidcCallback,
     /// TOTP codes posted for one user.
     TotpUser,
     /// Token requests of one integration key.

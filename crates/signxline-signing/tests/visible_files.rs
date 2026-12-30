@@ -111,9 +111,15 @@ async fn sealed_subset() {
     let mut r = s.recipients(id).await.remove(0);
     r.email = "changed@example.test".into();
     let mut tx = e.store.begin().await.unwrap();
-    tx.update_recipient(e.a.id, &e.admin_viewer(), id, &r)
-        .await
-        .unwrap();
+    tx.update_recipient(
+        e.a.id,
+        &e.admin_viewer(),
+        id,
+        &r,
+        signxline_store::EnvelopeKind::Envelope,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(file(&s, &page, "1").await.0, 401);
 }

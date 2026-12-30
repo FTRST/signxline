@@ -21,7 +21,8 @@ use axum::body::Bytes;
 use signxline::ServeRole;
 use signxline::config::RenderConfig;
 use signxline::render::pool::{RenderPool, WorkerExe};
-use signxline_api::render::{Call, RenderKind, RenderRequest, Renderer, Slot};
+use signxline_api::render::{Call, RenderKind, RenderRequest, Renderer, Slot, for_account};
+use signxline_core::AccountId;
 use signxline_core::page_image::ImageRule;
 use signxline_core::tabs::anchor::AnchorQueryKey;
 
@@ -84,8 +85,8 @@ async fn local_renderer_answers_as_the_worker() {
             calls: calls(),
             window_budget: None,
         };
-        let worker = pool
-            .run(request.clone())
+        // A send slot is taken within an account's share (#73).
+        let worker = for_account(AccountId::new(), pool.run(request.clone()))
             .await
             .unwrap_or_else(|e| panic!("{name}: the worker failed: {e:?}"));
         let in_process = local

@@ -25,8 +25,8 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuthCode, CodeUse, IntegrationKey, Membership, RefreshToken, RefreshUse, Role, Store,
-    User, UserStatus,
+    Account, AuthCode, Builtin, CodeUse, IntegrationKey, Membership, RefreshToken, RefreshUse,
+    Store, User, UserStatus,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -103,6 +103,7 @@ async fn env() -> Env {
     tx.commit().await.unwrap();
 
     let state = Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -142,6 +143,7 @@ async fn add_key(e: &Env, secrets: &[&str], allowed: &[&str]) -> IntegrationKeyI
         redirect_uris: vec![REDIRECT.to_owned(), OTHER_REDIRECT.to_owned()],
         allowed_scopes: allowed.iter().map(|s| (*s).to_owned()).collect(),
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -170,7 +172,10 @@ async fn add_user(e: &Env, email: &str, status: UserStatus) -> User {
         user_id: user.id,
         account_id: e.account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -721,6 +726,38 @@ async fn code_wrong_redirect_refused() {
     }
 }
 
+/// The exchange as DocuSign documents it and its SDKs send it (D-0317).
+#[tokio::test]
+async fn code_without_redirect() {
+    let (e, key, user) = ready().await;
+    let public = add_key(&e, &[], &["signature"]).await;
+    let id = public.to_string();
+    let right = basic(key, SECRET);
+    let code = store_code(&e, key, user.id, &["signature"], None).await;
+    let sdk = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+    ];
+    let res = post_token(&e, &[right.as_str()], &sdk).await;
+    tokens(&e, &res, "with a secret").await;
+
+    for verifier in [None, Some(VERIFIER)] {
+        let code = store_code(&e, public, user.id, &["signature"], Some(CHALLENGE)).await;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", id.as_str()),
+        ];
+        form.extend(verifier.map(|v| ("code_verifier", v)));
+        let res = post_token(&e, &[], &form).await;
+        if verifier.is_some() {
+            tokens(&e, &res, "with PKCE").await;
+        } else {
+            assert_error(&res, OAuthError::InvalidGrant, "without a proof");
+        }
+    }
+}
+
 #[tokio::test]
 async fn code_wrong_verifier_refused() {
     let e = env().await;
@@ -1206,7 +1243,15 @@ async fn parameters_once() {
             "the code twice",
             vec![grant, ("code", c), ("code", c), ("redirect_uri", REDIRECT)],
         ),
-        ("no redirect_uri", vec![grant, ("code", c)]),
+        (
+            "redirect_uri twice",
+            vec![
+                grant,
+                ("code", c),
+                ("redirect_uri", REDIRECT),
+                ("redirect_uri", REDIRECT),
+            ],
+        ),
         (
             "the verifier twice",
             vec![
@@ -1267,4 +1312,32 @@ async fn parameters_once() {
     .await;
     let next = tokens(&e, &res, "an empty scope").await;
     assert_eq!(next.scope, "signature");
+}
+
+#[tokio::test]
+async fn disabled_key_refused() {
+    let (e, key, user) = ready().await;
+    let auth = Auth::Basic(key, SECRET);
+    let first = issue(&e, key, user.id, &["signature"]).await;
+    let code = store_code(&e, key, user.id, &["signature"], None).await;
+    let set = async |disabled| {
+        let mut tx = e.store.begin().await.unwrap();
+        assert!(
+            tx.set_integration_key_disabled(key, disabled)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+    };
+    set(true).await;
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    assert_error(&res, OAuthError::InvalidClient, "a code");
+    let res = refresh(&e, auth, &first.refresh, None).await;
+    assert_error(&res, OAuthError::InvalidClient, "a refresh token");
+    // Nothing was used up.
+    set(false).await;
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    tokens(&e, &res, "the code, the key enabled").await;
+    let res = refresh(&e, auth, &first.refresh, None).await;
+    tokens(&e, &res, "the token, the key enabled").await;
 }

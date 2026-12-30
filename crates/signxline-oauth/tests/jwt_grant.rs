@@ -27,7 +27,7 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, IntegrationKey, Membership, Role, RsaPublicKey, Store, User, UserStatus,
+    Account, Builtin, IntegrationKey, Membership, RsaPublicKey, Store, User, UserStatus,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -76,6 +76,7 @@ async fn env() -> Env {
             .unwrap()
     );
     let state = Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -150,6 +151,7 @@ async fn add_client(e: &Env, allowed: &[&str], n_keys: usize) -> Client {
         redirect_uris: Vec::new(),
         allowed_scopes: allowed.iter().map(|s| (*s).to_owned()).collect(),
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -183,7 +185,10 @@ async fn add_user(e: &Env, account: AccountId, status: UserStatus) -> User {
         user_id: user.id,
         account_id: account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -1125,4 +1130,16 @@ async fn jwt_error_never_echoes_input() {
     assert_eq!(error.code(), "consent_required");
     assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     assert!(!error.description().contains(MARKER));
+}
+
+#[tokio::test]
+async fn jwt_disabled_key_refused() {
+    let r = ready().await;
+    let a = sign(&rs256(Some(r.client.kid(0))), &r.claims(), r.client.pair(0));
+    granted(&r.e, &a, "before").await;
+    let mut tx = r.e.store.begin().await.unwrap();
+    let done = tx.set_integration_key_disabled(r.client.id, true).await;
+    assert!(done.unwrap());
+    tx.commit().await.unwrap();
+    refused(&r.e, &a, OAuthError::InvalidGrant, "disabled").await;
 }

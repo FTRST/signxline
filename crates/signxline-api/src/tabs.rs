@@ -92,7 +92,7 @@ use signxline_core::tabs::numerical::{
 use signxline_core::tabs::{
     Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_ITEMS_IN_TAB, MAX_TABS_PER_ENVELOPE,
     MAX_TABS_PER_REQUEST, Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule,
-    Tab, TabContext, TabError, TabInput, TabProps, TabType, Units, check_tab,
+    Tab, TabContext, TabError, TabInput, TabProps, TabSwitches, TabType, Units, check_tab,
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
@@ -100,6 +100,7 @@ use signxline_store::{
     SourceState, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, Tx, Viewer,
 };
 
+use crate::account_settings::{Rules, require_tab};
 use crate::envelopes::{
     PathParams, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
 };
@@ -144,6 +145,16 @@ pub struct TabItem {
 }
 
 impl TabItem {
+    /// An item that is alone in its list, as the console makes one.
+    pub(crate) fn one(tab_type: TabType, input: TabInput) -> TabItem {
+        TabItem {
+            tab_type,
+            index: 0,
+            input,
+            bad_long_currency: false,
+        }
+    }
+
     /// The item's path in the request (`textTabs[2]`).
     pub fn path(&self) -> String {
         format!("{}[{}]", self.tab_type.list_name(), self.index)
@@ -855,6 +866,8 @@ pub struct EnvelopeTabs<'a> {
     pub pages: &'a BTreeMap<u32, Vec<PageBox>>,
     pub tabs: &'a [TabRow],
     pub sources: &'a [AnchorSourceRow],
+    /// The types that can be added.
+    pub switches: TabSwitches,
 }
 
 /// A core refusal as the API's error: the path of the field, or the
@@ -970,6 +983,7 @@ pub fn plan(
         if !env.draft {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
+        require_tab(&env.switches, item.tab_type)?;
         if item.bad_long_currency {
             return Err(ApiError::InvalidParameterAt {
                 path: format!("{}.localePolicy.useLongCurrencyFormat", item.path()),
@@ -1246,7 +1260,12 @@ impl SentEnvelope {
         stored: &BTreeMap<u32, Vec<PageBox>>,
     ) -> Result<SentEnvelope, ApiError> {
         let preps = tx
-            .document_preps(account, viewer, envelope_id)
+            .document_preps(
+                account,
+                viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         let mut out = Vec::with_capacity(documents.len());
@@ -1328,7 +1347,9 @@ impl SentEnvelope {
 /// `others` counts the envelope's tabs besides these (stored, and added by
 /// the call before). Gives the rows to write, the placed tabs, the sources'
 /// states and the pages the rows need that this call opened, or the item's
-/// error (`ApiError::Internal` is a server fault, the whole call's). The
+/// error (`ApiError::Internal` is a server fault and `ApiError::Busy` the
+/// server's state when no render slot came free in time, each the whole
+/// call's). The
 /// pages it opens are kept in `sent` for the next item, whatever becomes of
 /// this one. Task 11's `POST …/tabs` calls it too.
 pub(crate) async fn place_after_send(
@@ -1422,25 +1443,39 @@ pub(crate) async fn place_after_send(
             // No `tabLabel` matching after the send: no transform runs.
             senders: Vec::new(),
             recipients: Vec::new(),
+            switches: TabSwitches::ON,
             stored_tab_count: others,
             blocked: None,
         };
         let first = needed.first().copied().unwrap_or(0);
         // READING: one budget of `api.send_budget_secs` holds for the
-        // worker work of the whole call; an item whose work does not end
-        // within it fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
-        // document, as a send does (D-0006), and so does every later item
-        // that needs worker work.
+        // worker work of the whole call, run under `run_until` as a send
+        // does (#73, D-0149). When it ends while the work still waits for a
+        // render slot, the server is busy: `ApiError::Busy`, which ends the
+        // whole call with `503` and `Retry-After: 5` (every caller returns
+        // it as it does `Internal`). When it ends while a worker is at
+        // work, the item fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+        // document (D-0006), and so does every later item that needs
+        // worker work.
         // The budget may be spent before this item's work starts: then it
-        // fails at once, whatever the worker would answer.
+        // fails at once with `UNABLE_TO_LOAD_DOCUMENT`, whatever the worker
+        // would answer: no slot was waited for.
         if tokio::time::Instant::now() >= deadline {
             return Err(ApiError::UnableToLoadDocument { document_id: first });
         }
-        let run = state.preparer.prepare(&work);
-        let prepared = match tokio::time::timeout_at(deadline, run).await {
+        // The work counts against the account's share of the send slots
+        // (#73, §1); a wait for that share is a wait for a slot.
+        let run = crate::render::for_account(account.id, state.preparer.prepare(&work));
+        let prepared = match crate::render::run_until(deadline, run).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err((err, _document_id))) => return Err(err),
-            Err(_elapsed) => return Err(ApiError::UnableToLoadDocument { document_id: first }),
+            Err(crate::render::OutOfTime::NoSlot) => {
+                tracing::warn!("no render slot came free within a call's budget");
+                return Err(ApiError::Busy);
+            }
+            Err(crate::render::OutOfTime::Working) => {
+                return Err(ApiError::UnableToLoadDocument { document_id: first });
+            }
         };
         // Fails closed, whatever the preparer was.
         check_complete(&work, &prepared)?;
@@ -1585,7 +1620,7 @@ pub const DELETE_TABS_ACTION: &str = "delete_tabs";
 
 /// The path parameters of the tab operations.
 const RECIPIENT_ID_PARAM: &str = "recipientId";
-const DOCUMENT_ID_PARAM: &str = "documentId";
+pub(crate) const DOCUMENT_ID_PARAM: &str = "documentId";
 
 const ACTIVE: &str = "active";
 
@@ -1595,8 +1630,9 @@ pub(crate) async fn read_all(
     tx: &mut (dyn Tx + '_),
     caller: &Caller,
     envelope_id: EnvelopeId,
+    kind: signxline_store::EnvelopeKind,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
-    read_all_as(tx, caller.account.id, &caller.viewer, envelope_id).await
+    read_all_as(tx, caller.account.id, &caller.viewer, envelope_id, kind).await
 }
 
 /// [`read_all`] as `viewer` of `account`, for a write without a caller (a
@@ -1606,13 +1642,14 @@ pub(crate) async fn read_all_as(
     account: AccountId,
     viewer: &Viewer,
     envelope_id: EnvelopeId,
+    kind: signxline_store::EnvelopeKind,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
     let tabs = tx
-        .tabs(account, viewer, envelope_id, &TabFilter::default())
+        .tabs(account, viewer, envelope_id, kind, &TabFilter::default())
         .await
         .map_err(store_error)?;
     let sources = tx
-        .anchor_sources(account, viewer, envelope_id)
+        .anchor_sources(account, viewer, envelope_id, kind)
         .await
         .map_err(store_error)?;
     Ok((tabs, sources))
@@ -2139,12 +2176,24 @@ pub async fn get_recipient_tabs(
 ) -> Result<Json<Value>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let raw = path_param(&params, RECIPIENT_ID_PARAM)?;
+    let subject = (envelope_id, signxline_store::EnvelopeKind::Envelope);
+    get_recipient_tabs_of(&state, &caller, subject, raw).await
+}
+
+/// [`get_recipient_tabs`] on `subject`, an envelope or a template.
+pub(crate) async fn get_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    subject: (EnvelopeId, signxline_store::EnvelopeKind),
+    raw: &str,
+) -> Result<Json<Value>, ApiError> {
+    let (envelope_id, kind) = subject;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let holder = recipient_of(&fresh, raw)?.recipient_id;
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    let (tabs, sources) = read_all(&mut *tx, caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
     let scope = Scope {
         recipient: Some(holder),
@@ -2190,6 +2239,19 @@ pub async fn get_document_tabs(
 ) -> Result<Json<Value>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let raw = path_param(&params, DOCUMENT_ID_PARAM)?;
+    let subject = (envelope_id, signxline_store::EnvelopeKind::Envelope);
+    get_document_tabs_of(&state, &caller, subject, raw, query).await
+}
+
+/// [`get_document_tabs`] on `subject`, an envelope or a template.
+pub(crate) async fn get_document_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    subject: (EnvelopeId, signxline_store::EnvelopeKind),
+    raw: &str,
+    query: Result<Query<DocumentTabsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (envelope_id, kind) = subject;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let pages = query
         .page_numbers
@@ -2197,14 +2259,14 @@ pub async fn get_document_tabs(
         .map(page_numbers)
         .transpose()?;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
     if !fresh.documents.iter().any(|d| d.document_id == document_id) {
         return Err(ApiError::DocumentDoesNotExist { document_id });
     }
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    let (tabs, sources) = read_all(&mut *tx, caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
     let scope = Scope {
         recipient: None,
@@ -2380,7 +2442,7 @@ pub async fn get_form_data(
     let target = Target::new(&state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
 
     let envelope = &fresh.envelope;
@@ -2452,8 +2514,10 @@ pub async fn get_form_data(
 /// recipient its path names, the client's address, and its items
 /// ([`parse_tabs`]: every error there is the whole call's, and so is more
 /// than [`MAX_TABS_PER_REQUEST`] items).
-struct TabCall {
+pub(crate) struct TabCall {
     envelope_id: EnvelopeId,
+    /// Whether `envelope_id` names an envelope or a template.
+    kind: signxline_store::EnvelopeKind,
     recipient: String,
     client_ip: Option<String>,
     parsed: ParsedTabs,
@@ -2462,7 +2526,7 @@ struct TabCall {
 /// The body of a tab write. Its names are in the contract's spelling
 /// ([`crate::names`], D-0180), and [`parse_tabs`] reads it.
 #[derive(Deserialize)]
-pub(crate) struct TabsBody(Value);
+pub(crate) struct TabsBody(pub(crate) Value);
 
 impl RequestBody for TabsBody {
     const CONTRACT: ContractType = ContractType::EnvelopeRecipientTabs;
@@ -2470,15 +2534,34 @@ impl RequestBody for TabsBody {
 
 impl TabCall {
     async fn read(params: &PathParams, req: Request) -> Result<TabCall, ApiError> {
-        let envelope_id = path_envelope_id(params)?;
+        let subject = (
+            path_envelope_id(params)?,
+            signxline_store::EnvelopeKind::Envelope,
+        );
+        TabCall::read_as(subject, params, req, |body| {
+            parse_json::<TabsBody>(body).map(|TabsBody(value)| value)
+        })
+        .await
+    }
+
+    /// The call on `subject` (an envelope or a template), whose body
+    /// `parse` reads as the operation's contract type names it.
+    pub(crate) async fn read_as(
+        subject: (EnvelopeId, signxline_store::EnvelopeKind),
+        params: &PathParams,
+        req: Request,
+        parse: fn(&[u8]) -> Result<Value, ApiError>,
+    ) -> Result<TabCall, ApiError> {
+        let (envelope_id, kind) = subject;
         let recipient = path_param(params, RECIPIENT_ID_PARAM)?.to_owned();
         let client_ip = client_ip(&req);
         let body = optional_json_body(req).await?;
-        let TabsBody(value) = parse_json(&body)?;
+        let value = parse(&body)?;
         let parsed = parse_tabs(Some(&value))?;
         check_request_count(parsed.items.len())?;
         Ok(TabCall {
             envelope_id,
+            kind,
             recipient,
             client_ip,
             parsed,
@@ -2597,8 +2680,19 @@ pub async fn post_recipient_tabs(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let call = TabCall::read(&params, req).await?;
+    post_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// [`post_recipient_tabs`] once its call is read, on an envelope or a
+/// template. A template is a draft: its tabs are placed as a draft's.
+pub(crate) async fn post_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    call: TabCall,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let writer = caller.writer();
-    let mut target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
+    let client_ip = call.client_ip.clone();
+    let mut target = Target::of(call.kind, state, &writer, call.envelope_id, client_ip);
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     signer_of(&first, &call.recipient)?;
@@ -2615,7 +2709,7 @@ pub async fn post_recipient_tabs(
         store_opened(&target, posted.sent.opened()).await;
         answers
     };
-    call.note_tooltip(&state, &caller);
+    call.note_tooltip(state, caller);
     let answer = listed_answers(&call.parsed.items, answers);
     Ok((StatusCode::CREATED, Json(answer)))
 }
@@ -2641,6 +2735,7 @@ fn post_on_draft(
         pages: &held.pages,
         tabs: &held.tabs,
         sources: &held.sources,
+        switches: fresh.rules()?.tabs,
     };
     let mut added = TabWrites::default();
     let mut answers = Vec::with_capacity(call.parsed.items.len());
@@ -2667,6 +2762,7 @@ fn post_on_draft(
 /// one result per item; and the documents that read opened.
 struct Posted {
     version: u64,
+    rules: Rules,
     items: Vec<Result<PlacedTabs, ApiError>>,
     sent: SentEnvelope,
 }
@@ -2698,6 +2794,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
         return Err(ApiError::EnvelopeInvalidStatus);
     }
     let holder = signer_of(&fresh, &call.recipient)?.recipient_id;
+    let rules = fresh.rules()?.clone();
     let takes = takes_tabs(&fresh.state(), holder);
     // Only a caller's request places tabs after the send (fail closed).
     if !target.is_caller() {
@@ -2722,6 +2819,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             pages: &pages,
             tabs: &held.tabs,
             sources: &held.sources,
+            switches: rules.tabs,
         };
         let planned = plan(&env, &added, holder, &one_item(item), false);
         let placed = match planned {
@@ -2740,8 +2838,14 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             }
             Err(e) => Err(e),
         };
-        if matches!(placed, Err(ApiError::Internal)) {
-            return Err(ApiError::Internal);
+        // `Busy` (no render slot came free within the budget) is the
+        // server's state, not the item's: like `Internal` it ends the call
+        // (#73, D-0149). Nothing of the call is stored by then: the read
+        // above was rolled back, `place_after_send` only reads blobs and
+        // keeps what it opens in `sent`, and the write and `store_opened`
+        // come after this function.
+        if let Err(e @ (ApiError::Internal | ApiError::Busy)) = &placed {
+            return Err(e.clone());
         }
         if let Ok(p) = &placed {
             added.extend(p.writes.clone());
@@ -2751,6 +2855,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
     }
     Ok(Posted {
         version: fresh.envelope.version,
+        rules,
         items,
         sent,
     })
@@ -2766,6 +2871,7 @@ fn post_after_send(
     call: &TabCall,
     posted: &Posted,
 ) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_rules(&posted.rules)?;
     fresh.check_open()?;
     let row = signer_of(fresh, &call.recipient)?;
     let guid = row.recipient_id_guid.to_string();
@@ -2821,6 +2927,7 @@ async fn insert_opened(target: &Target<'_>, opened: &[PagesWrite]) -> Result<(),
             write.document_id,
             write.opened_blob,
             &write.pages,
+            target.kind,
         )
         .await
         .map_err(store_error)?;
@@ -2870,9 +2977,22 @@ struct ById<'a> {
 
 impl<'a> ById<'a> {
     fn of(held: &'a Held) -> ById<'a> {
-        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
+        ById::only(held, |_| true)
+    }
+
+    /// Those that `item` names, for one item among many held.
+    fn named(held: &'a Held, item: &TabItem) -> ById<'a> {
+        let radios = item.input.radios.iter().map(|r| r.tab_id.as_deref());
+        let ids = radios.chain([item.input.tab_id.as_deref()]);
+        let ids: BTreeSet<TabId> = ids.flatten().filter_map(parse_id).collect();
+        ById::only(held, |id| ids.contains(&id))
+    }
+
+    fn only(held: &'a Held, wanted: impl Fn(TabId) -> bool) -> ById<'a> {
+        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending && wanted(s.source_id);
+        let tabs = held.tabs.iter().filter(|t| wanted(t.tab_id));
         ById {
-            tabs: held.tabs.iter().map(|t| (t.tab_id, t)).collect(),
+            tabs: tabs.map(|t| (t.tab_id, t)).collect(),
             sources: held
                 .sources
                 .iter()
@@ -2949,7 +3069,7 @@ fn find_group<'a>(tabs: &'a [TabRow], holder: u32, item: &TabItem) -> Option<&'a
 
 /// The details of the one audit event of a `PUT` or `DELETE`: the recipient
 /// and each tab the call wrote as `tabId:type`, as `add_tabs` names them.
-fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
+pub(crate) fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
     let tabs: Vec<String> = written
         .iter()
         .map(|(id, kind)| format!("{id}:{}", kind_name(*kind)))
@@ -2987,8 +3107,19 @@ pub async fn put_recipient_tabs(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let call = TabCall::read(&params, req).await?;
+    put_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// [`put_recipient_tabs`] once its call is read, on an envelope or a
+/// template.
+pub(crate) async fn put_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    call: TabCall,
+) -> Result<Json<Value>, ApiError> {
     let writer = caller.writer();
-    let mut target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
+    let client_ip = call.client_ip.clone();
+    let mut target = Target::of(call.kind, state, &writer, call.envelope_id, client_ip);
     let opened = open_for_put(&target, &call).await?;
     let answers = match &opened {
         None => {
@@ -3006,7 +3137,7 @@ pub async fn put_recipient_tabs(
             answers
         }
     };
-    call.note_tooltip(&state, &caller);
+    call.note_tooltip(state, caller);
     Ok(Json(listed_answers(&call.parsed.items, answers)))
 }
 
@@ -3153,7 +3284,12 @@ async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Open
         .await
         {
             Ok(_) => {}
-            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            // `Busy` (no render slot came free within the budget) is the
+            // server's state, not the document's: like `Internal` it ends
+            // the call (#73, D-0149). Nothing is stored by then: the read
+            // above was rolled back, `place_after_send` only reads blobs and
+            // keeps what it opens in `sent`, and the write comes after.
+            Err(e @ (ApiError::Internal | ApiError::Busy)) => return Err(e),
             Err(e) => {
                 errors.insert(document_id, e);
             }
@@ -3555,15 +3691,29 @@ impl Put<'_> {
             shown.value.to_owned()
         };
         // READING: a value sent as it is stored changes nothing (an echo of
-        // a read), so one that a form field gave stays the field's. Two
-        // items of a list may share a value: the same one must be selected.
-        let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
+        // a read), so one that a form field gave stays the field's, with the
+        // documents it came from. For a list the whole list of items (text,
+        // value and selection of each, in order) must be unchanged too: items
+        // may share a value, so a swap of two of them, or an earlier item
+        // given the selected value, is a sender's choice that a later
+        // replacement of the PDF must not undo. A `PUT` without `listItems`
+        // keeps the stored list (`overlay`), so it compares equal.
         let mut props = tab.props;
-        if shown.props.from_field && value == shown.value && item(&props) == item(shown.props) {
-            props.from_field = true;
+        props.from_field = shown.props.from_field
+            && value == shown.value
+            && props.list_items == shown.props.list_items;
+        if props.from_field {
             props
                 .field_documents
                 .clone_from(&shown.props.field_documents);
+        }
+        // A dimension that isn't sent keeps how it came about: a text placed
+        // without one is drawn on one line, also after a move.
+        if !present_text(&item.input.width) {
+            props.auto_width = shown.props.auto_width;
+        }
+        if !present_text(&item.input.height) {
+            props.one_line = shown.props.one_line;
         }
         let mut staged = Staged::default();
         match found {
@@ -3989,6 +4139,71 @@ fn put_change(
     Ok(change)
 }
 
+/// A stored tab as a request would give it, to make another one like it. A
+/// size that nobody gave stays one that nobody gave.
+pub(crate) fn copied(row: &TabRow) -> TabInput {
+    let mut input = stored_input(&Shown::row(row, &[]));
+    if let Some((width, height)) = row.props.unscaled {
+        input.width = Some(width.to_string());
+        input.height = Some(height.to_string());
+    }
+    if row.props.auto_width {
+        input.width = None;
+    }
+    if row.props.one_line {
+        input.height = None;
+    }
+    input
+}
+
+/// One change of a draft's field as `PUT …/tabs` makes it, but refused as a
+/// whole: the rows it leaves, and whether it clears the marks of forms. A
+/// radio is named in an item of its group.
+pub(crate) fn edit_one(
+    fresh: &Fresh,
+    held: &Held,
+    holder: u32,
+    item: &TabItem,
+) -> Result<(Vec<TabRow>, bool), ApiError> {
+    let row = signer_of(fresh, &holder.to_string())?;
+    let put = Put {
+        holder,
+        guid: row.recipient_id_guid.to_string(),
+        documents: document_ids(fresh),
+        pages: &held.pages,
+        opened: BTreeSet::new(),
+        open_errors: None,
+        draft: true,
+        held,
+        by_id: ById::named(held, item),
+        seen: BTreeSet::new(),
+        edits: TabEdits::default(),
+        written: Vec::new(),
+        corners: BTreeMap::new(),
+    };
+    let staged = if item.tab_type == TabType::RadioGroup {
+        let missing = || ApiError::TabDoesNotExist { path: item.path() };
+        let group = find_group(&held.tabs, holder, item).ok_or_else(missing)?;
+        let mut staged = Staged::default();
+        for (j, sent) in item.input.radios.iter().enumerate() {
+            let found = put.by_id.radio(group, sent.tab_id.as_deref());
+            put.radio(
+                item,
+                j,
+                group,
+                found.ok_or_else(missing)?,
+                sent,
+                &mut staged,
+            )?;
+        }
+        staged
+    } else {
+        put.tab(item)?.0
+    };
+    let rows = staged.updated.into_iter().map(|(row, _)| row).collect();
+    Ok((rows, staged.clears))
+}
+
 // ---------------------------------------------------------------- DELETE
 
 /// `Recipients_DeleteRecipientTabs`: deletes the signer's tabs the request
@@ -4006,11 +4221,22 @@ pub async fn delete_recipient_tabs(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let call = TabCall::read(&params, req).await?;
+    delete_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// [`delete_recipient_tabs`] once its call is read, on an envelope or a
+/// template.
+pub(crate) async fn delete_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    call: TabCall,
+) -> Result<Json<Value>, ApiError> {
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
+    let client_ip = call.client_ip.clone();
+    let target = Target::of(call.kind, state, &writer, call.envelope_id, client_ip);
     let write = |fresh: &Fresh, held: &Held| delete_change(fresh, held, &call);
     let answers = write_envelope_with(&target, Retry::Fresh, true, write).await?;
-    call.note_tooltip(&state, &caller);
+    call.note_tooltip(state, caller);
     Ok(Json(listed_answers(&call.parsed.items, answers)))
 }
 
@@ -4132,6 +4358,7 @@ mod tests {
             pages,
             tabs,
             sources,
+            switches: TabSwitches::ON,
         }
     }
 

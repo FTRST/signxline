@@ -31,8 +31,8 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuthCode, IntegrationKey, Membership, RefreshToken, Role, RsaPublicKey, Store, User,
-    UserStatus,
+    Account, AuthCode, Builtin, IntegrationKey, Membership, RefreshToken, RsaPublicKey, Store,
+    User, UserStatus,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -110,6 +110,7 @@ async fn env() -> Env {
             .unwrap()
     );
     let state = Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -175,6 +176,7 @@ async fn add_key(e: &Env, account: AccountId) -> IntegrationKeyId {
         redirect_uris: vec![REDIRECT.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -197,6 +199,7 @@ async fn add_public_key(e: &Env, account: AccountId) -> IntegrationKeyId {
         redirect_uris: vec![REDIRECT.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -267,7 +270,10 @@ async fn consent(e: &Env, account: AccountId, user: UserId, key: IntegrationKeyI
         user_id: user,
         account_id: account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

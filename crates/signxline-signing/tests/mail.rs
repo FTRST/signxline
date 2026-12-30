@@ -826,6 +826,13 @@ async fn a_resend_makes_another_link() {
     }
     let viewer = s.env.admin_viewer();
     let mut tx = s.env.store.begin().await.unwrap();
-    let row = tx.get_envelope(s.env.a.id, envelope, &viewer).await;
+    let row = tx
+        .get_envelope(
+            s.env.a.id,
+            envelope,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert_eq!(row.unwrap().unwrap().status, EnvelopeStatus::Sent);
 }

@@ -47,3 +47,4 @@ added = []
 gotenberg = "docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d"
 # Sends the harness's own requests. No example runs in it.
 node = "docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389"
+zeroauthy = "ghcr.io/occupysaas/zeroauthy:1.0.0@sha256:36d37bfd24b8e4df446f4bc8cd56c1a71aad695bd6b83f74b16239eb29766dfd"

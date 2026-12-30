@@ -235,8 +235,8 @@ test("Java's driver", async (t) => {
   });
 
   await t.test("tells an error as its answer", () => {
-    const { status, lines } = run(["driver", "22", "{}"]);
-    assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 22" }]);
+    const { status, lines } = run(["driver", "29", "{}"]);
+    assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 29" }]);
     const refused = answer("5", {}, { "GET /envelopes/e": [404, { errorCode: "ENVELOPE_DOES_NOT_EXIST" }] });
     assert.equal(refused.status, 1);
     assert.match(refused.error, /404.*ENVELOPE_DOES_NOT_EXIST/);

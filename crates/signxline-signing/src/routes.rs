@@ -67,6 +67,10 @@ pub fn router(state: Arc<SigningState>) -> Router {
             get(crate::content::content),
         )
         .route(
+            "/signing/api/sessions/{id}/documents/{doc}/reflow",
+            get(crate::reflow::reflow),
+        )
+        .route(
             "/signing/api/sessions/{id}/documents/{doc}/pages/{page}/text",
             get(crate::content::text),
         )
@@ -105,6 +109,7 @@ pub fn router(state: Arc<SigningState>) -> Router {
         .route("/signing/s/{id}", get(session_page))
         .with_state(state.clone())
         .merge(assets::router())
+        .layer(middleware::from_fn(signxline_api::guard::refuse_delegation))
         .layer(middleware::from_fn(headers))
         .layer(middleware::from_fn_with_state(state, own_host))
         .into_service::<Body>();

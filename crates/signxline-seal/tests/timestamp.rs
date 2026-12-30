@@ -209,14 +209,16 @@ async fn timestamp_transport() {
     let away = support::serve(move |_| Redirect::temporary(good.as_str())).await;
     assert_eq!(refusal(client(away)).await, TsaError::Status(307));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = listener.local_addr().unwrap();
-    drop(listener);
+    // Bound without listening: it refuses connections, and no other test gets its port.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = socket.local_addr().unwrap();
     let error = refusal(client(
         format!("http://user:hunter2@{closed}/").parse().unwrap(),
     ))
     .await;
     assert_eq!(error, TsaError::Unreachable);
+    drop(socket);
 }
 
 #[tokio::test(start_paused = true)]

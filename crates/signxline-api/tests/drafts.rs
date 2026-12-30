@@ -19,7 +19,7 @@ use common::{
     item_code, person,
 };
 use serde_json::{Value, json};
-use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
+use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, prepare_job, purge};
 use signxline_api::prepare::{DocumentWork, Preparation, PrepareMode, PrepareWork, WorkerPreparer};
 use signxline_api::render::{Call, Renderer};
 use signxline_api::{ApiConfig, ApiError, BuildId, Prepared, PreparedInput, Preparer};
@@ -141,7 +141,13 @@ async fn move_to(e: &Env, token: &str, folder: &str, id: EnvelopeId) {
 async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .tabs(e.a.id, &e.admin_viewer(), id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -151,7 +157,12 @@ async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
 async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .anchor_sources(e.a.id, &e.admin_viewer(), id)
+        .anchor_sources(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -161,7 +172,12 @@ async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
 async fn preps_of(e: &Env, id: EnvelopeId) -> Vec<DocumentPrepRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -180,7 +196,13 @@ async fn prep_of(e: &Env, id: EnvelopeId, document_id: u32) -> DocumentPrepRow {
 async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .pages(e.a.id, &e.admin_viewer(), id, document_id)
+        .pages(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -191,7 +213,12 @@ async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
 async fn envelope_prep(e: &Env, id: EnvelopeId) -> EnvelopePrepRow {
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -204,15 +231,21 @@ async fn set_envelope_prep(e: &Env, id: EnvelopeId, change: impl FnOnce(&mut Env
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
     let mut prep = tx
-        .envelope_prep(e.a.id, &viewer, id)
+        .envelope_prep(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .unwrap();
     change(&mut prep);
     assert!(
-        tx.set_envelope_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_envelope_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }
@@ -224,9 +257,15 @@ async fn set_mark(e: &Env, id: EnvelopeId, document_id: u32, build: &str) {
     prep.prepared_build = Some(build.to_owned());
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.set_document_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }
@@ -445,11 +484,8 @@ impl Converter for ToPdf {
     }
 }
 
-/// READING (spec §9.1, Plan 1.7): only the send converts, so a draft with a
-/// document that is not a PDF is left to it: the job opens nothing and
-/// stores no mark and no error.
 #[tokio::test]
-async fn non_pdf_draft_job_does_nothing() {
+async fn mixed_draft_job_prepares_both() {
     let e = env_pdf_with(|state| state.converter = Arc::new(ToPdf(letter_hello()))).await;
     let token = e.token_a(&e.sender_a).await;
     let mut word = inline_doc(2, b"PK\x03\x04word text");
@@ -468,15 +504,48 @@ async fn non_pdf_draft_job_does_nothing() {
     let results = e.run_jobs().await;
     assert_eq!(results.len(), 1, "{results:?}");
     all_ok(&results);
-    assert_eq!(e.read_envelope(id).await.version, 1);
+    assert_eq!(e.read_envelope(id).await.version, 2);
     assert!(
         preps_of(&e, id)
             .await
             .iter()
-            .all(|p| p.prepared_build.is_none() && p.page_count.is_none())
+            .all(|p| p.prepared_build.is_some() && p.page_count == Some(1))
     );
     assert_eq!(envelope_prep(&e, id).await, EnvelopePrepRow::default());
-    assert!(e.renderer.requests().is_empty());
+    assert!(!e.renderer.requests().is_empty());
+}
+
+/// A converter that is down for its first call.
+#[derive(Default)]
+struct Late(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl Converter for Late {
+    fn accepts(&self, file_extension: &str) -> bool {
+        file_extension == "docx"
+    }
+    async fn convert(&self, _: &ConvertInput, _: u64) -> Result<axum::body::Bytes, ConvertError> {
+        if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Ok(letter_hello().into())
+        } else {
+            Err(ConvertError::Unreachable)
+        }
+    }
+}
+
+#[tokio::test]
+async fn converter_outage_is_not_the_documents_fault() {
+    let e = env_pdf_with(|state| state.converter = Arc::new(Late::default())).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut word = inline_doc(1, b"PK\x03\x04word text");
+    word["name"] = json!("doc1.docx");
+    let id = create(&e, &token, &definition("created", vec![word], json!({}))).await;
+    let job = e.faults.enqueued(PREPARE_KIND).pop().unwrap().1;
+    assert!(prepare_job(&e.api, &job.payload).await.is_err());
+    assert_eq!(envelope_prep(&e, id).await, EnvelopePrepRow::default());
+    assert_eq!(e.read_envelope(id).await.version, 1);
+    prepare_job(&e.api, &job.payload).await.unwrap();
+    assert_eq!(preps_of(&e, id).await[0].page_count, Some(1));
 }
 
 // ------------------------------------------------------------- the marks
@@ -870,9 +939,15 @@ async fn cache_image(e: &Env, id: EnvelopeId, working: &BlobMeta) -> BlobMeta {
         blob_id: image.id,
     };
     assert!(
-        tx.insert_page_image_if_current(e.a.id, &e.admin_viewer(), id, &row)
-            .await
-            .unwrap()
+        tx.insert_page_image_if_current(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     image
@@ -1016,15 +1091,21 @@ async fn prepared_with_image(e: &Env, id: EnvelopeId) -> (BlobMeta, BlobMeta) {
     tx.insert_blob_meta(&first).await.unwrap();
     tx.insert_blob_meta(&image).await.unwrap();
     let mut prep = tx
-        .document_preps(e.a.id, &viewer, id)
+        .document_preps(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .remove(0);
     prep.working_blob_id = Some(first.id);
     assert!(
-        tx.set_document_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let row = PageImageRow {
         envelope_id: id,
@@ -1036,9 +1117,15 @@ async fn prepared_with_image(e: &Env, id: EnvelopeId) -> (BlobMeta, BlobMeta) {
         blob_id: image.id,
     };
     assert!(
-        tx.insert_page_image_if_current(e.a.id, &viewer, id, &row)
-            .await
-            .unwrap()
+        tx.insert_page_image_if_current(
+            e.a.id,
+            &viewer,
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     (first, image)
@@ -1293,11 +1380,28 @@ async fn pre_plan_sent_envelope_has_no_pages() {
     prep.page_count = None;
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.set_document_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
-    assert!(tx.delete_pages(e.a.id, &viewer, id, 1).await.unwrap() > 0);
+    assert!(
+        tx.delete_pages(
+            e.a.id,
+            &viewer,
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+            > 0
+    );
     tx.commit().await.unwrap();
 
     let documents = get_documents(&e, &token, id).await;

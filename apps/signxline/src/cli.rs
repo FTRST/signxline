@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use signxline_core::{AccountId, IntegrationKeyId, MasterKey, SealAuthorityId, SealKeyId, UserId};
-use signxline_store::Role;
+use signxline_store::Builtin;
 use uuid::Uuid;
 
 use crate::App;
@@ -137,7 +137,46 @@ pub enum AccountCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum IdentityCommand {
+    List {
+        #[arg(long)]
+        user: UserId,
+    },
+    Link {
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        subject: String,
+    },
+    /// Vouch for the current addresses of the selected users.
+    Allow {
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        user: Option<UserId>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+    },
+    /// Remove the configured issuer's link, revoke permission and end all login sessions.
+    Unlink {
+        #[arg(long)]
+        user: UserId,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum UserCommand {
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+    /// Replace an open invitation link and print it for private delivery.
+    Activate {
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        account: AccountId,
+    },
     Create {
         #[arg(long)]
         email: String,
@@ -149,7 +188,7 @@ pub enum UserCommand {
         #[arg(long, requires = "role")]
         account: Option<AccountId>,
         #[arg(long, value_parser = parse_role, requires = "account")]
-        role: Option<Role>,
+        role: Option<Builtin>,
     },
     /// Turns a user's second factor (TOTP) on or off.
     Totp {
@@ -190,6 +229,18 @@ pub enum IntegrationKeyCommand {
         /// it the key allows signature and impersonation.
         #[arg(long)]
         scope: Vec<String>,
+    },
+    /// Refuses the key: no new tokens, and what it opened in the console
+    /// ends. Access tokens already given out last until they expire. During
+    /// an upgrade it counts once every server has been replaced.
+    Disable {
+        #[arg(long)]
+        key: IntegrationKeyId,
+    },
+    /// Lets a disabled key in again.
+    Enable {
+        #[arg(long)]
+        key: IntegrationKeyId,
     },
     /// Manages the key's client secrets.
     Secret {
@@ -318,11 +369,12 @@ pub enum RotateKey {
     },
 }
 
-fn parse_role(s: &str) -> Result<Role, String> {
+fn parse_role(s: &str) -> Result<Builtin, String> {
     match s {
-        "admin" => Ok(Role::Admin),
-        "sender" => Ok(Role::Sender),
-        _ => Err("expected admin or sender".into()),
+        "admin" => Ok(Builtin::Admin),
+        "sender" => Ok(Builtin::Sender),
+        "viewer" => Ok(Builtin::Viewer),
+        _ => Err("expected admin, sender or viewer".into()),
     }
 }
 
@@ -486,16 +538,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     },
             } => {
                 let mut tx = app.store.begin().await.map_err(Failure::other)?;
-                let mut dates = tx.account_dates(account).await.map_err(Failure::other)?;
-                if let Some(value) = date_format {
-                    dates.date_format = value;
-                }
-                if let Some(value) = time_zone {
-                    dates.time_zone = value;
-                }
-                signxline_api::complete::date(&dates, time::OffsetDateTime::now_utc())
-                    .map_err(Failure::other)?;
-                tx.set_account_dates(account, &dates)
+                let change = |dates: &mut signxline_store::DateSettings| {
+                    if let Some(value) = date_format {
+                        dates.date_format = value;
+                    }
+                    if let Some(value) = time_zone {
+                        dates.time_zone = value;
+                    }
+                };
+                let now = time::OffsetDateTime::now_utc();
+                signxline_api::account_settings::set_dates(&mut *tx, account, change, now)
                     .await
                     .map_err(Failure::other)?;
                 tx.commit().await.map_err(Failure::other)?;
@@ -535,6 +587,49 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .await
                 .map_err(Failure::other)?;
                 println!("{id}");
+                Ok(())
+            }
+            Command::User {
+                command: UserCommand::Activate { user, account },
+            } => {
+                use signxline_oauth::{Clock, SystemClock, random};
+                let token = random::token();
+                let link = crate::worker::activation_link(&app, &token)
+                    .ok_or_else(|| Failure::other("No OAuth host"))?;
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let lock = tx.change_rights(account).await.map_err(Failure::other)?;
+                let at = SystemClock.now();
+                if !tx
+                    .replace_link(&lock, user, random::hash(token.expose()), at)
+                    .await
+                    .map_err(Failure::other)?
+                {
+                    return Err(Failure::other("No open invitation"));
+                }
+                tx.audit_directory(
+                    &lock,
+                    &[signxline_store::AccountChange {
+                        account_id: account,
+                        at,
+                        actor: None,
+                        client_ip: None,
+                        action: "user.activation_link".into(),
+                        details: serde_json::json!({"userId":user}),
+                    }],
+                )
+                .await
+                .map_err(Failure::other)?;
+                tx.commit().await.map_err(Failure::other)?;
+                println!("{}", link.expose());
+                Ok(())
+            }
+            Command::User {
+                command: UserCommand::Identity { command },
+            } => {
+                let output = crate::admin::identity(&app, command)
+                    .await
+                    .map_err(Failure::other)?;
+                print!("{output}");
                 Ok(())
             }
             Command::User {
@@ -653,6 +748,12 @@ async fn integration_key(app: &App, command: IntegrationKeyCommand) -> Result<()
                 .map_err(Failure::other)?;
             println!("{id}");
         }
+        IntegrationKeyCommand::Disable { key } => admin::set_key_disabled(app, key, true)
+            .await
+            .map_err(Failure::other)?,
+        IntegrationKeyCommand::Enable { key } => admin::set_key_disabled(app, key, false)
+            .await
+            .map_err(Failure::other)?,
         IntegrationKeyCommand::Secret {
             command: SecretCommand::Add { key },
         } => {

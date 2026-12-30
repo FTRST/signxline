@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Code {
     Invalid,
     Unknown,
@@ -23,21 +23,24 @@ impl Code {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Problem {
     pub place: String,
     pub code: Code,
     pub text: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Problems {
     pub first: Vec<Problem>,
     pub more: usize,
 }
 
 impl Problems {
-    pub(crate) fn add(&mut self, path: &str, code: Code, msg: &str) {
+    /// Adds a problem; past the first 100 it is only counted.
+    pub fn add(&mut self, path: &str, code: Code, msg: &str) {
         if self.first.len() < 100 {
             self.first.push(Problem {
                 place: path.into(),

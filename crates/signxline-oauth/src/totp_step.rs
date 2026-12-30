@@ -98,14 +98,7 @@ pub(crate) async fn totp_step(
     };
     let old = flow.session.session_hash;
     let Some(step) = step else {
-        return wrong_code(
-            &state,
-            &flow.request.redirect_uri,
-            &request_id,
-            &session,
-            old,
-        )
-        .await;
+        return wrong_code(&state, flow.redirect_uri(), &request_id, &session, old).await;
     };
 
     // A new session with a new ID, which expires when the old one would.
@@ -117,24 +110,17 @@ pub(crate) async fn totp_step(
     let new = LoginSession {
         session_hash: random::hash(new_id.expose()),
         user_id: user,
-        created_at: now,
+        created_at: flow.session.created_at,
         expires_at: flow.session.expires_at,
         totp_passed: true,
         totp_failures: 0,
     };
-    let request_hash = flow.request.id_hash;
-    match pass(&*state.store, user, step, old, &new, request_hash).await {
+    let request_hash = random::hash(&request_id);
+    match pass(&state, user, step, old, &new, request_hash).await {
         Err(e) => server_error("store", &e).into_response(),
         Ok(Pass::Used) => {
             // A step accepted before: a wrong code.
-            wrong_code(
-                &state,
-                &flow.request.redirect_uri,
-                &request_id,
-                &session,
-                old,
-            )
-            .await
+            wrong_code(&state, flow.redirect_uri(), &request_id, &session, old).await
         }
         Ok(Pass::Gone) => refused(PageError::Expired, "session or request gone").into_response(),
         Ok(Pass::Done(email)) => {
@@ -173,14 +159,14 @@ enum Pass {
 /// user's email address. Rolled back unless all of it holds (a user gone
 /// since the flow was read counts as `Gone`).
 async fn pass(
-    store: &dyn Store,
+    state: &crate::OAuthState,
     user: UserId,
     step: u64,
     old: [u8; 32],
     new: &LoginSession,
     request_hash: [u8; 32],
 ) -> Result<Pass, StoreError> {
-    let mut tx = store.begin().await?;
+    let mut tx = state.store.begin().await?;
     if !tx.accept_totp_step(user, step).await? {
         tx.rollback().await?;
         return Ok(Pass::Used);
@@ -190,9 +176,14 @@ async fn pass(
         return Ok(Pass::Gone);
     }
     tx.insert_login_session(new).await?;
-    if !tx
-        .rebind_auth_request(request_hash, old, new.session_hash)
-        .await?
+    if !crate::login::rebind(
+        &mut *tx,
+        request_hash,
+        old,
+        new.session_hash,
+        state.clock.now(),
+    )
+    .await?
     {
         tx.rollback().await?;
         return Ok(Pass::Gone);

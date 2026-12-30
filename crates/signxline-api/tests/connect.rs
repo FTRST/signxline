@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use signxline_api::ApiError;
 use signxline_api::connect::NotificationInput;
 use signxline_core::{EnvelopeId, SecretPurpose, UserId};
-use signxline_store::{CONNECT_DELIVER_KIND, ConnectTarget, DeliveryRow, DeliveryStatus, Role};
+use signxline_store::{Builtin, CONNECT_DELIVER_KIND, ConnectTarget, DeliveryRow, DeliveryStatus};
 
 const LIST: &str = "Connect_GetConnectConfigs";
 const CREATE: &str = "Connect_PostConnectConfiguration";
@@ -242,7 +242,7 @@ async fn only_admins() {
 #[tokio::test]
 async fn another_accounts_configuration_does_not_exist() {
     let e = env().await;
-    e.add_member(e.admin_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Admin).await;
     let in_a = e.token_a(&e.admin_a).await;
     let in_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
     post(&e, &in_a, &minimal()).await;
@@ -660,7 +660,7 @@ fn definition(status: &str, signers: &[u32]) -> Value {
 async fn drain(e: &Env) -> Vec<DeliveryRow> {
     let mut sent = Vec::new();
     loop {
-        let lease = Duration::from_secs(60);
+        let lease = Duration::from_secs(3600);
         let kinds = [CONNECT_DELIVER_KIND];
         let jobs = e.store.claim_jobs("w", &kinds, 100, lease).await.unwrap();
         if jobs.is_empty() {
@@ -927,7 +927,7 @@ async fn only_receivers_that_asked_get_an_event() {
     assert_eq!(targets, HashSet::from(chosen.map(ConnectTarget::Config)));
 
     // Another account's envelope is not A's to tell of.
-    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Sender).await;
     let in_b = e.token(&e.sender_a, e.b.id, &["signature"]).await;
     let path = account_path(e.b.id, "/envelopes");
     let body = definition("sent", &[1]);

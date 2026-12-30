@@ -182,7 +182,8 @@ async fn repair_failure() {
     seed(&e,"DELETE FROM job; UPDATE workflow_due SET due_at=-9223372036854775807,retry_at=-9223372036854775807 WHERE subject='envelope'").await;
     assert!(repair_due(&e.api, 1).await.is_err());
     let mut tx = e.store.begin().await.unwrap();
-    assert!(tx.lock_due(&key).await.unwrap().unwrap().retry_at > NOW);
+    let lock = tx.share_rights(key.account).await.unwrap();
+    assert!(tx.lock_due(&lock, &key).await.unwrap().unwrap().retry_at > NOW);
     tx.rollback().await.unwrap();
 }
 async fn terminal_timer() {
@@ -197,7 +198,8 @@ async fn terminal_timer() {
             seed(&e, sql).await;
             run_due(&e.api, &row).await.unwrap();
             let mut tx = e.store.begin().await.unwrap();
-            assert!(tx.lock_due(&k).await.unwrap().is_none());
+            let lock = tx.share_rights(k.account).await.unwrap();
+            assert!(tx.lock_due(&lock, &k).await.unwrap().is_none());
             assert!(
                 tx.workflow(k.account, k.envelope)
                     .await
@@ -231,6 +233,7 @@ async fn live_timer() {
     let row = arm(&e, &k).await;
     run_due(&e.api, &row).await.unwrap();
     let mut tx = e.store.begin().await.unwrap();
-    assert_eq!(tx.lock_due(&k).await.unwrap(), Some(row));
+    let lock = tx.share_rights(k.account).await.unwrap();
+    assert_eq!(tx.lock_due(&lock, &k).await.unwrap(), Some(row));
     tx.rollback().await.unwrap();
 }

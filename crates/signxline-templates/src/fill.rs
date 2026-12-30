@@ -14,7 +14,7 @@ pub enum FilledInline {
 #[serde(deny_unknown_fields)]
 pub struct Filled {
     #[serde(deserialize_with = "version")]
-    version: u8,
+    pub(crate) version: u8,
     pub title: String,
     pub language: String,
     pub page: Page,

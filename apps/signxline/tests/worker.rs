@@ -18,7 +18,7 @@ use signxline::worker::{
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, JobId, UserId};
 use signxline_store::{
-    Account, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob, Role,
+    Account, Builtin, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob,
     User, UserStatus, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
@@ -490,10 +490,7 @@ async fn pool_runs_purge_and_sweep() {
         status: UserStatus::Active,
         created_at: now,
     };
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let content = b"%PDF-1.7\nthrowaway".to_vec();
 
     // A draft deleted a day more than the retention ago, with a document.
@@ -505,6 +502,7 @@ async fn pool_runs_purge_and_sweep() {
     let retention = signxline_api::jobs::draft_retention(&app.config.api);
     let deleted_at = now - time::Duration::try_from(retention).unwrap() - time::Duration::days(1);
     let envelope = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -533,7 +531,10 @@ async fn pool_runs_purge_and_sweep() {
         user_id: user.id,
         account_id: account.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -549,11 +550,18 @@ async fn pool_runs_purge_and_sweep() {
         size: meta.size,
         sha256: meta.sha256,
         source: None,
+        reflow: None,
     };
     assert!(
-        tx.insert_document(account.id, &viewer, envelope.id, &document)
-            .await
-            .unwrap()
+        tx.insert_document(
+            account.id,
+            &viewer,
+            envelope.id,
+            &document,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let purge_id = tx
         .enqueue_job(NewJob {
@@ -600,7 +608,12 @@ async fn pool_runs_purge_and_sweep() {
 
     let mut tx = app.store.begin().await.unwrap();
     let left = tx
-        .get_envelope(account.id, envelope.id, &viewer)
+        .get_envelope(
+            account.id,
+            envelope.id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     let blob_row = tx.get_blob_meta(account.id, meta.id).await.unwrap();
@@ -636,7 +649,10 @@ async fn account(app: &App) -> (Account, User) {
         user_id: user.id,
         account_id: account.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -648,10 +664,7 @@ async fn account(app: &App) -> (Account, User) {
 /// create enqueues it.
 async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, JobId) {
     let now = whole_millis(OffsetDateTime::now_utc());
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let content = common::pdf_noting("prepared by the job");
     let meta = app
         .blobs
@@ -659,6 +672,7 @@ async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, Job
         .await
         .unwrap();
     let envelope = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -693,11 +707,18 @@ async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, Job
         size: meta.size,
         sha256: meta.sha256,
         source: None,
+        reflow: None,
     };
     assert!(
-        tx.insert_document(account.id, &viewer, envelope.id, &document)
-            .await
-            .unwrap()
+        tx.insert_document(
+            account.id,
+            &viewer,
+            envelope.id,
+            &document,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let job_id = tx
         .enqueue_job(NewJob {
@@ -787,10 +808,7 @@ async fn serve_runs_prepare_jobs() {
     let owner = account(&app).await;
     let (id, job_id) = draft(&owner, &app).await;
     let (account, user) = owner;
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let token = CancellationToken::new();
     let run = serve_jobs(&app, &token);
     let job = tried(&app, job_id).await;
@@ -799,10 +817,32 @@ async fn serve_runs_prepare_jobs() {
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
 
     let mut tx = app.store.begin().await.unwrap();
-    let preps = tx.document_preps(account.id, &viewer, id).await.unwrap();
-    let pages = tx.pages(account.id, &viewer, id, 1).await.unwrap();
+    let preps = tx
+        .document_preps(
+            account.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
+    let pages = tx
+        .pages(
+            account.id,
+            &viewer,
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let row = tx
-        .get_envelope(account.id, id, &viewer)
+        .get_envelope(
+            account.id,
+            id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -841,12 +881,17 @@ async fn a_preparation_past_the_wall_limit_is_stored() {
     token.cancel();
     run.await.unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
-    let viewer = Viewer {
-        user: owner.1.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(owner.1.id, false);
     let mut tx = app.store.begin().await.unwrap();
-    let prep = tx.envelope_prep(owner.0.id, &viewer, id).await.unwrap();
+    let prep = tx
+        .envelope_prep(
+            owner.0.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     let error = prep.unwrap().preparation_error;
     assert_eq!(error, Some(("PDF_VALIDATION_FAILED".to_owned(), 1)));

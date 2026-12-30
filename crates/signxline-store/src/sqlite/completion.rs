@@ -54,7 +54,7 @@ impl CompletionTx for SqliteTx {
         &mut self,
         envelope: EnvelopeId,
     ) -> Result<Option<AccountId>, StoreError> {
-        sqlx::query("SELECT account_id FROM envelope WHERE id = ?1")
+        sqlx::query("SELECT account_id FROM envelope WHERE id = ?1 AND kind = 'envelope'")
             .bind(envelope.to_string())
             .fetch_optional(&mut *self.tx)
             .await?
@@ -62,6 +62,10 @@ impl CompletionTx for SqliteTx {
             .transpose()
     }
 
+    async fn keyed_job(&mut self, key: &str) -> Result<Option<(String, i64)>, StoreError> {
+        Ok(sqlx::query_as("SELECT status, CAST(attempts AS BIGINT) FROM job WHERE dedupe_key=$1 AND status IN ('queued','running','failed') ORDER BY CASE WHEN status='failed' THEN 1 ELSE 0 END, created_at DESC LIMIT 1")
+    .bind(key).fetch_optional(&mut *self.tx).await?)
+    }
     async fn completion_candidates(
         &mut self,
         limit: u32,
@@ -69,7 +73,7 @@ impl CompletionTx for SqliteTx {
         // Match EnvelopeState::all_acted. The last routing order stays set until Finalize.
         sqlx::query(
             "SELECT e.id, e.version FROM envelope e
-             WHERE e.status IN ('sent','delivered')
+             WHERE e.kind = 'envelope' AND e.status IN ('sent','delivered')
              AND NOT EXISTS (SELECT 1 FROM recipient r WHERE r.envelope_id=e.id
                  AND r.kind IN ('signer','certified_delivery') AND r.status NOT IN ('completed','declined')
                  AND NOT EXISTS (SELECT 1 FROM workflow_step s WHERE s.envelope_id=e.id

@@ -89,14 +89,27 @@ async fn html_word_and_excel_are_sent_as_pdfs() {
         }
 
         let id: EnvelopeId = id.parse().unwrap();
-        let viewer = Viewer {
-            user: e.admin,
-            admin: true,
-        };
+        let viewer = Viewer::new(e.admin, true);
         let mut tx = e.app.store.begin().await.unwrap();
-        let envelope = tx.get_envelope(e.account, id, &viewer).await.unwrap();
+        let envelope = tx
+            .get_envelope(
+                e.account,
+                id,
+                &viewer,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap();
         assert_eq!(envelope.unwrap().status, EnvelopeStatus::Sent);
-        let rows = tx.documents(e.account, &viewer, id).await.unwrap();
+        let rows = tx
+            .documents(
+                e.account,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap();
         assert_eq!(rows.len(), DOCUMENTS.len());
         for (row, (extension, marker, content)) in rows.iter().zip(DOCUMENTS) {
             let source = row.source.as_ref().unwrap();

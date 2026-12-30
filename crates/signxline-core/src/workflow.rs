@@ -155,10 +155,30 @@ pub fn resume(
     Ok(crate::envelope::Transition { state, effects })
 }
 
+/// Whether a sent envelope waits and nobody was reached yet.
+pub fn undispatched(state: &EnvelopeState) -> bool {
+    state.status.is_open()
+        && matches!(
+            state.route_plan.phase,
+            RoutePhase::Held | RoutePhase::Waiting(_)
+        )
+        && state
+            .recipients
+            .iter()
+            .all(|r| r.status == RecipientStatus::Created)
+}
+
 /// Takes back a send that was not dispatched. No other way leads back to a draft.
 pub fn reset_intent(state: &mut EnvelopeState) -> Result<(), TransitionError> {
-    if !state.status.is_open() || state.route_plan.phase != RoutePhase::Held {
+    if !undispatched(state) {
         return Err(TransitionError::InvalidStatus);
+    }
+    if matches!(state.route_plan.phase, RoutePhase::Waiting(_)) {
+        state.route_plan.phase = RoutePhase::Routing;
+        state.route_plan.skipped.clear();
+        for gate in state.route_plan.gates.values_mut() {
+            *gate = GateState::Pending;
+        }
     }
     state.status = crate::envelope::EnvelopeStatus::Created;
     state.folder = crate::envelope::Folder::Draft;
@@ -208,13 +228,25 @@ mod tests {
         // The first gate holds it again, and that is another hold.
         s = resume(&s, NOW).unwrap().state;
         assert_eq!(s.route_plan.phase, RoutePhase::Waiting(1));
-        assert!(reset_intent(&mut s).is_err());
+        let mut first = s.clone();
+        reset_intent(&mut first).unwrap();
+        assert_eq!(
+            first,
+            draft(&[(CarbonCopy, 1), (Signer, 1), (Signer, 2)], &[1])
+        );
         let next = resume(&s, NOW).unwrap();
         assert_eq!(next.effects.len(), 2);
         s = next.state;
         assert_eq!(s.current_routing_order, Some(1));
         assert_eq!(s.recipients[2].status, Created);
         assert!(resume(&s, NOW).is_err());
+    }
+    #[test]
+    fn reached_copy_prevents_reset() {
+        let mut s = draft(&[(CarbonCopy, 1), (Signer, 2)], &[2]);
+        step(&mut s, Action::Send);
+        assert_eq!(s.route_plan.phase, RoutePhase::Waiting(2));
+        assert!(reset_intent(&mut s).is_err());
     }
     #[test]
     fn first_and_last_gate() {
@@ -229,6 +261,7 @@ mod tests {
         assert_eq!(s.current_routing_order, None);
         assert_eq!(s.recipients[1].status, Created);
         assert!(!s.all_acted());
+        assert!(reset_intent(&mut s).is_err());
         assert!(release_order(&mut s, 1, NOW).is_err());
         release_order(&mut s, 3, NOW).unwrap();
         assert_eq!(s.current_routing_order, Some(3));

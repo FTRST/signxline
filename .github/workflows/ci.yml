@@ -90,7 +90,15 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.track == 'console'
+        with:
+          node-version: 24
+      - run: make console
+        if: matrix.track == 'console'
       - run: node scripts/test-track.mjs ${{ matrix.track }}
+      - run: bash apps/console/scripts/check-release.sh
+        if: matrix.track == 'console'
       # Only from main, which all other branches can read.
       - if: github.ref == 'refs/heads/main' && matrix.track == 'server'
         run: scripts/prune-target.sh target
@@ -130,6 +138,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.part == 'complete'
+        with:
+          node-version: 24
       - run: make test-corpus-${{ matrix.part }}
 
   # The name that the rules of main require. It passes only if every part has.
@@ -166,6 +178,8 @@ jobs:
     env:
       SIGNXLINE_TEST_PG_URL: postgres://postgres:signxline@127.0.0.1:5432/postgres
     steps:
+      - name: Require the PostgreSQL test database
+        run: test -n "$SIGNXLINE_TEST_PG_URL"
       - uses: actions/checkout@v4
       - run: rustup show
       # sqlite keeps them, for both.
@@ -178,6 +192,12 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.track == 'console'
+        with:
+          node-version: 24
+      - run: make console
+        if: matrix.track == 'console'
       - run: node scripts/test-track.mjs ${{ matrix.track }}
 
   # The name that the rules of main require. It passes only if every part has.

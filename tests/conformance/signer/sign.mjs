@@ -116,7 +116,111 @@ async function inspect({ files }) {
 
 // Neither browser diagnostics nor the input (links and codes) go to a log.
 const mail = "/data/mail";
+async function accountPage(visit) {
+  trust();
+  const browser = await chromium.launch({ timeout: 300_000 });
+  try {
+    // A context of its own may open more pages.
+    const page = await (await browser.newContext()).newPage();
+    page.setDefaultTimeout(300_000);
+    return await visit(page);
+  } finally {
+    await browser.close();
+  }
+}
+
+async function identity(page, { mode, email, password, url, redirect }) {
+  const step = name => console.error("identity: " + name);
+  const oauth = "https://account-d.docusign.com";
+  const provider = "https://login.example.test";
+  let invitation;
+  if (mode === "invite") {
+    step("read invitation mail");
+    invitation = await waitForInvitation(mail, [], email, undefined, true);
+    await page.goto(invitation, { waitUntil: "commit" });
+    const opened = page.context().waitForEvent("page");
+    opened.catch(() => {});
+    await page.getByRole("link", { name: "Sign in with zeroauthy" }).click();
+    page = await opened;
+    page.setDefaultTimeout(300_000);
+  } else {
+    await page.goto(url ?? oauth + "/console/login");
+  }
+  step("check password option and choose provider");
+  const link = page.getByRole("link", { name: "Continue with zeroauthy" });
+  await link.waitFor();
+  if (await page.locator('input[name="password"]').count() !== Number(mode === "sdk")) throw new Error();
+  const authorize = page.waitForRequest(r => r.url().startsWith(provider + "/authorize?"));
+  authorize.catch(() => {});
+  await link.click();
+  const params = new URL((await authorize).url()).searchParams;
+  if (params.get("code_challenge_method") !== "S256" || !params.get("code_challenge") ||
+      params.get("redirect_uri") !== oauth + "/oauth/oidc/callback") throw new Error();
+  step("enter provider credentials");
+  const username = page.locator("#username");
+  await username.waitFor();
+  if (new URL(page.url()).origin !== provider) throw new Error();
+  await username.fill(email);
+  const field = page.locator("#password");
+  if (!await field.isVisible()) await username.press("Enter");
+  await field.waitFor();
+  if (new URL(page.url()).origin !== provider) throw new Error();
+  await field.fill(password);
+  const callback = page.waitForResponse(r => r.url().startsWith(oauth + "/oauth/oidc/callback?"));
+  callback.catch(() => {});
+  await field.press("Enter");
+  step("check provider callback");
+  const response = await callback;
+  if (!new URL(response.url()).searchParams.has("code")) throw new Error();
+  if (mode === "deny") {
+    if (response.status() !== 403) throw new Error();
+    await page.getByText("This login has no user here.", { exact: false }).waitFor();
+    return { refused: true };
+  }
+  if (response.status() >= 400) throw new Error();
+  if (mode === "invite") {
+    step("reopen invitation in signed in session");
+    await page.waitForLoadState("domcontentloaded");
+    const review = await page.context().newPage();
+    review.setDefaultTimeout(300_000);
+    await review.goto(invitation, { waitUntil: "commit" });
+    await review.getByRole("button", { name: "Accept invitation" }).click();
+    await review.getByText("You have joined the account.", { exact: false }).waitFor();
+    return { joined: true };
+  }
+  step("allow access and collect authorization code");
+  const returned = page.waitForRequest(r => r.url().startsWith(redirect + "?"));
+  returned.catch(() => {});
+  await page.getByRole("button", { name: "Allow", exact: true }).click();
+  const result = new URL((await returned).url()).searchParams;
+  return { code: result.get("code"), state: result.get("state") };
+}
+
 const actions = {
+  identity: request => accountPage(page => identity(page, request)),
+  async activate({ since, email, password, accessCode }) {
+    const link = await waitForInvitation(mail, since, email, undefined, true);
+    return accountPage(async page => {
+      await page.goto(link, { waitUntil: "commit" });
+      await page.getByLabel("Access code").fill(accessCode);
+      await page.getByLabel("Choose a password").fill(password);
+      await page.getByRole("button", { name: "Accept invitation" }).click();
+      await page.getByText("You have joined the account.", { exact: false }).waitFor();
+      return { joined: true };
+    });
+  },
+  login: ({ url, redirect, email, password }) => accountPage(async page => {
+    // Nothing answers at the return address, and a route doesn't see redirects.
+    const returned = page.waitForRequest(r => r.url().startsWith(redirect + "?"));
+    returned.catch(() => {});
+    await page.goto(url);
+    await page.locator("#email").fill(email);
+    await page.locator("#password").fill(password);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Allow", exact: true }).click();
+    const params = new URL((await returned).url()).searchParams;
+    return { code: params.get("code"), state: params.get("state") };
+  }),
   count: ({ since, to }) => mailCount(mail, since, to),
   snapshot: () => snapshot(mail),
   invitation: ({ since, to }) => waitForInvitation(mail, since, to),

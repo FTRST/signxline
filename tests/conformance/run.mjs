@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 21>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <1 to 28, or settings>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -15,7 +15,8 @@
 // what `prepare` fetches (.cache here).
 //
 // A run leaves its report, with a log for each cell that ran, in `report` in the
-// cache. Only a full run of the pins can populate the release matrix.
+// cache. `settings` is a check of our own with the SDKs, which the report keeps
+// apart from the examples. Only a full run of the pins can populate the release matrix.
 // Exit status: 0 for success, 1 for failure, 2 if unable to start, 3 if incomplete.
 
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
@@ -27,14 +28,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { addSettings } from "./lib/added.mjs";
+import { configureIdentity, checkIdentity } from "./lib/identity.mjs";
 import { connect } from "./lib/api.mjs";
 import { listsOf, readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
 import { driverOf, HOST } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
-import { isSettled, kindOf, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
-import { checkSeal, orderOf, prepareValidators, runParts, suiteTests } from "./lib/sealed.mjs";
+import { isSettled, kindOf, OWN, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
+import { checkSeal, orderOf, ownOf, prepareValidators, runOwn, runParts, suiteTests } from "./lib/sealed.mjs";
 import { FaultyExample, RETURN, runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
@@ -156,6 +158,7 @@ async function prepare(languages) {
     Object.assign(prepared, { server, checkout });
   }
   for (const [name, image] of Object.entries(pins.images)) {
+    if (name === "zeroauthy" && !languages.includes("node")) continue;
     if (!(await imageId(image))) {
       console.log(`${name}: fetching the image`);
       await run("docker", ["pull", image], { timeout: 1_800_000 });
@@ -281,12 +284,12 @@ async function addOwn({ language, added }, pin, dir) {
 // The run's own certificate, keys and accounts. `server` is for signxline alone,
 // `trust` for the examples. The authority's key stays in the container that made
 // it and is gone with it.
-async function makeSecrets(project, image, dir, timestamp, prod) {
+async function makeSecrets(project, image, dir, timestamp, prod, identity) {
   const server = join(dir, "server");
   const trust = join(dir, "trust");
   await mkdir(server);
   await mkdir(trust);
-  const names = HOSTS.map((host) => `--name ${host}`).join(" ");
+  const names = (identity ? [...HOSTS, "login.example.test"] : HOSTS).map((host) => `--name ${host}`).join(" ");
   const { stdout } = await run("docker", [
     "run", "--rm", "--pull", "never", "--name", `${project}-keys`, "--label", `${LABEL}=${project}`,
     "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -310,19 +313,21 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
   keep(...keySecrets(app.privateKey));
   const [account, user, key] = [randomUUID(), randomUUID(), randomUUID()];
   const observer = randomUUID();
+  const viewer = randomUUID();
   const scopes = ["signature", "impersonation"];
   // JSON is YAML too.
   const seed = {
     accounts: [{ id: account, name: "Conformance" }],
     users: [{ id: user, ...HOST },
-      { id: observer, email: "observer@example.test", name: "Other Admin" }],
-    memberships: [{ user, account, default: true, role: "admin" }, { user: observer, account, default: true, role: "admin" }],
+      { id: observer, email: "observer@example.test", name: "Other Admin" },
+      { id: viewer, email: "viewer@example.test", name: "Group Member" }],
+    memberships: [{ user, account, default: true, role: "admin" }, { user: observer, account, default: true, role: "admin" },
+      { user: viewer, account, default: true, role: "viewer" }],
     integration_keys: [
-      { id: key, account, name: "Conformance", scopes, rsa_keys: [{ kid: randomUUID(), pem: app.publicKey }] },
+      { id: key, account, name: "Conformance", scopes, redirect_uris: ["https://return.example.test/agent"], rsa_keys: [{ kid: randomUUID(), pem: app.publicKey }] },
     ],
-    consents: [{ user, key, scopes }, { user: observer, key, scopes }],
+    consents: [{ user, key, scopes }, { user: observer, key, scopes }, { user: viewer, key, scopes }],
   };
-  await writeFile(join(server, "seed.json"), JSON.stringify(seed));
   let config = await readFile(join(here, "server.yaml"), "utf8");
   if (prod) config = config.replace("mode: dev", "mode: prod");
   if (timestamp) {
@@ -330,9 +335,11 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
     keep(...keySecrets(await readFile(join(dir, "tsa/key"), "utf8")));
     config += "  tsa_url: http://tsa:8080\n  tsa_ca_file: /run/conformance/tsa.pem\n";
   }
+  if (identity) config += await configureIdentity(dir, seed, identity);
+  await writeFile(join(server, "seed.json"), JSON.stringify(seed));
   await writeFile(join(server, "config.yaml"), config);
   await writeFile(join(trust, "app.key"), app.privateKey);
-  await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, observer, integrationKey: key }));
+  await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, observer, viewer, integrationKey: key }));
   // The containers' users are others than the one who runs this. The folder
   // above is closed to everybody else on this machine.
   for (const folder of [server, trust]) {
@@ -446,6 +453,7 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
   const entry = { part, level, tests: [], log: `logs/${scenario}-${language}-${part}${level ? "-" + level : ""}.txt` };
   const lines = [];
   const log = (line) => lines.push(line.trimEnd());
+  if (scenario === 28) log("Example 43: web app not run.");
   const start = Date.now();
   const call = driverOf(container, scenario, { returnUrl, account: app.account, token: api.token, log });
   let result = "pass";
@@ -518,11 +526,14 @@ function tell(found, languages, program) {
     const more = result === "pass" ? "" : `: ${found.cells[i].reason || reason}`;
     console.log(hide(`${language} ${scenario} (${SCENARIOS[scenario - 1]}): ${shown[result]}${more}`));
   }
+  for (const { check, language, result, reason } of found.own) {
+    console.log(hide(`${language}, ${OWN[check]}: ${shown[result]}${result === "pass" ? "" : `: ${reason}`}`));
+  }
   console.log(`report: ${join(report, "report.json")}`);
-  if (all.some(({ result }) => result === "fail")) {
+  if ([...all, ...found.own].some(({ result }) => result === "fail")) {
     return 1;
   }
-  if (all.every(isSettled)) {
+  if (all.every(isSettled) && found.own.every(({ result }) => result === "pass")) {
     console.log(`${all.filter(cell => cell.result === "pass").length} of ${all.length} cells passed (${found.kind}, ${found.mode}).`);
     return 0;
   }
@@ -544,9 +555,12 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
   const cells = languages.flatMap(language => order.map(number => ({
     cell: { language, scenario: number, result: "pass", reason: "", runs: [] }, logs: [],
   })));
+  const ownChecks = languages.flatMap(language => ownOf(scenario, prod).map(check => ({
+    cell: { check, language, result: "pass", reason: "", runs: [] }, logs: [],
+  })));
   const sources = [];
   const queue = [...languages];
-  const total = cells.reduce((sum, { cell }) => sum + required(cell.scenario).length, 0);
+  const total = cells.reduce((sum, { cell }) => sum + required(cell.scenario).length, ownChecks.length);
   let finished = 0;
   function progress(name) {
     console.log(`[${++finished}/${total}] ${name}`);
@@ -558,9 +572,10 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
       const signed = own.filter(({ cell }) => required(cell.scenario).some(run => run.level));
       // Separate projects give each language and level its own DNS aliases,
       // account, mail folder and keys. Keep only one level in memory at once.
-      if (signed.length) await serverRun(language, images, pins, signed, prod, "B-B", progress);
+      if (signed.length) await serverRun(language, images, pins, signed, [], prod, "B-B", progress);
       if (signalled || crashed) throw new Error("stopped");
-      sources.push(await serverRun(language, images, pins, own, prod, signed.length ? "B-T" : null, progress));
+      const checks = ownChecks.filter(item => item.cell.language === language);
+      sources.push(await serverRun(language, images, pins, own, checks, prod, signed.length ? "B-T" : null, progress));
     }
   }
   const ended = await Promise.allSettled(Array.from({ length: Math.min(jobs, languages.length) }, worker));
@@ -573,15 +588,16 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
     pins, sources, image: images.server, mode: prod ? "prod" : "dev",
     kind, content, namedImage: process.env.SIGNXLINE_IMAGE || undefined,
     cells: cells.map(({ cell }) => cell),
+    own: ownChecks.map(({ cell }) => cell),
   };
   if (content && (await readCheckout(root, true)).content !== content) {
     throw new Error("The checkout changed during this run. Run full conformance again.");
   }
-  await keepReport(found, cells);
+  await keepReport(found, [...cells, ...ownChecks]);
   return tell(found, languages, images.program);
 }
 
-async function serverRun(language, images, pins, cells, prod, level, progress) {
+async function serverRun(language, images, pins, cells, checks, prod, level, progress, identity) {
   const timestamp = level === "B-T";
   const pin = pins.sources[language];
   const project = `signxline-conformance-${randomBytes(6).toString("hex")}`;
@@ -591,7 +607,7 @@ async function serverRun(language, images, pins, cells, prod, level, progress) {
   try {
     console.log(`run ${project}, signxline ${images.server}, ${images.program}`);
     const source = await checkedCopy(language, pin, dir);
-    await makeSecrets(project, images.server, dir, timestamp, prod);
+    await makeSecrets(project, images.server, dir, timestamp, prod, identity);
     await addOwn(source, pin, dir);
     const runners = images.runners[language] ? [language] : [];
     const podman = await isPodman();
@@ -612,7 +628,14 @@ async function serverRun(language, images, pins, cells, prod, level, progress) {
     }
     const services = ["client", "gotenberg", "server", "signer", ...runners];
     if (timestamp) services.push("tsa");
-    const profiles = timestamp ? [...runners, "timestamp"] : runners;
+    const profiles = [...runners];
+    if (timestamp) profiles.push("timestamp");
+    if (identity) {
+      profiles.push("identity");
+      services.push("identity");
+      env.RUN_IDENTITY_IMAGE = images.identity;
+      console.log("identity: starting signxline and zeroauthy with SQLite");
+    }
     const up = ["up", "-d", "--wait", "--wait-timeout", "300", ...services.sort()];
     await run("docker", [...composeArgs(project, podman, profiles), ...up], { env, timeout: 300_000 });
 
@@ -634,9 +657,17 @@ async function serverRun(language, images, pins, cells, prod, level, progress) {
 
     await needClosedNetworks(project, services);
     const app = JSON.parse(await readFile(join(dir, "trust/app.json"), "utf8"));
-    const api = await connect(`${project}-client-1`, app, await readFile(join(dir, "trust/app.key"), "utf8"));
+    const privateKey = await readFile(join(dir, "trust/app.key"), "utf8");
+    const connectApi = () => connect(`${project}-client-1`, app, privateKey);
+    if (identity) {
+      await checkIdentity(project, dir, app, identity, connectApi, () => needClosedNetworks(project, services));
+      return source;
+    }
+    const api = await connectApi();
     const context = { project, dir, language, app, api, prod, pin };
-    await runParts(cells, level, runners.length ? runPart.bind(null, context) : null, progress);
+    const perform = runners.length ? runPart.bind(null, context) : null;
+    await runParts(cells, level, perform, progress);
+    await runOwn(checks, perform, progress);
 
     // Once more, before any result is told: a container could have been given
     // another network in the meantime.
@@ -730,14 +761,15 @@ function parse(args) {
     allowPositionals: true,
   });
   const [command, ...rest] = positionals;
+  if (command === "identity" && args.length === 1) return { command, languages: ["node"] };
   if (!["prepare", "run"].includes(command) || rest.length > 0 || (command === "prepare" && (values.scenario || values.prod || values.jobs))) {
-    throw new Error("usage: node run.mjs prepare|run [--lang <language>] [--scenario <number>] [--jobs 1..4] [--prod]");
+    throw new Error("usage: node run.mjs identity OR prepare|run [--lang <language>] [--scenario <number>] [--jobs 1..4] [--prod]");
   }
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[01])$/.test(values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 21`);
+  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[0-8])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 28, and there is ${Object.keys(OWN).join(", ")}`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");
@@ -773,7 +805,16 @@ try {
         delete process.env[name];
       }
     }
-    process.exitCode = await runScenarios(what);
+    if (what.command === "identity") {
+      const pins = await readPins();
+      const images = await findImages(what.languages, pins);
+      images.identity = await imageId(pins.images.zeroauthy);
+      if (!images.identity) throw new CannotStart("Run make conformance-prepare LANG=node first");
+      await serverRun("node", images, pins, [], [], false, null, null, {});
+      console.log("identity: all checks passed");
+    } else {
+      process.exitCode = await runScenarios(what);
+    }
   }
 } catch (error) {
   if (!signalled && !crashed) {

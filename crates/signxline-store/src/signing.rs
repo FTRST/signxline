@@ -13,6 +13,7 @@
 //!
 //! **Secrets.** Tokens and session secrets come in as SHA-256 only. No `Debug`
 //! here shows a hash, an address, a value or a URL.
+use crate::EnvelopeKind;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -393,6 +394,7 @@ pub trait SigningTx: Send {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Locate the envelope before consuming a view or creating a session.

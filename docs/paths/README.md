@@ -13,17 +13,16 @@ labelled `path`. The design behind these rules is
 
 ## Free today
 
-Sub-project 1 is complete: Plans 1.1 to 1.8 have merged, and 2.2 and 4.1 too. So
-these are free to claim:
+Sub-project 1 is complete: Plans 1.1 to 1.8 have merged, and so have 2.1 to 2.5,
+3.1, 3.2, 3.5 and 4.1. These are free to claim:
 
-- **Templates and console:** 2.1, 2.3, 2.4 and 2.5
-- **Accounts and identity:** 3.1, 3.2, 3.3, 3.4, 3.5 and 3.6
-- **Desktop:** 4.2 or 4.6, one at a time, and 4.4
+- **Accounts and identity:** 3.4 and 3.6
+- **Desktop:** 4.4
 
-Plan 4.3 waits for 4.2 (the order of its track), 2.6 for the rest of its
-sub-project.
+Plans 2.6, 3.3 and 4.2 are claimed. Plan 4.3 waits for 4.2 (the order of its
+track).
 
-This section is a snapshot from 2026-12-26. The live status is always the
+This section is a snapshot from 2026-12-30. The live status is always the
 issue list:
 
 ```bash

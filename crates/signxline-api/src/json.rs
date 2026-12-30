@@ -171,6 +171,44 @@ pub fn parse_json<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
     Body::new(bytes, T::CONTRACT)?.parse()
 }
 
+/// Keep the normal name and shape checks, but refuse NUL per directory entry.
+pub(crate) fn directory_batch<T: RequestBody>(
+    bytes: &[u8],
+    unwrap: impl FnOnce(T) -> serde_json::Value,
+    key: &str,
+) -> Result<serde_json::Value, ApiError> {
+    use serde_json::Value;
+    fn invalid(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains('\0'),
+            Value::Array(a) => a.iter().any(invalid),
+            Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || invalid(v)),
+            _ => false,
+        }
+    }
+    if !has_nul_escape(bytes) {
+        return parse_json(bytes).map(unwrap);
+    }
+    let body = Body {
+        text: canonical(bytes, T::CONTRACT),
+        contract: T::CONTRACT,
+    };
+    let mut v = unwrap(body.parse()?);
+    let rows = v
+        .get_mut(key)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| refused(None))?;
+    for row in rows {
+        if invalid(row) {
+            *row = Value::Null;
+        }
+    }
+    if invalid(&v) {
+        return Err(refused(None));
+    }
+    Ok(v)
+}
+
 /// A body after [`parse_json`]'s checks of its text and with its names in the
 /// contract's spelling, to be parsed into one type or more. So an operation that
 /// looks for refused fields before it reads the body does this work once.
@@ -191,8 +229,49 @@ impl<'a> Body<'a> {
         Ok(Body { text, contract })
     }
 
+    pub(crate) fn value(&self) -> Result<serde_json::Value, ApiError> {
+        typed(self.text.as_ref().map_err(|_| refused(None))?)
+    }
+
+    /// Ordinary envelopes ignore templateRequired, including values that
+    /// would be invalid on a template. Keep the typed read for all other fields.
+    pub(crate) fn parse_ordinary<T: RequestBody>(&self) -> Result<T, ApiError> {
+        match self.parse() {
+            Err(ApiError::InvalidRequestBody { path: Some(path) })
+                if path.ends_with(".templateRequired") => {}
+            result => return result,
+        }
+        let mut value = self.value()?;
+        let recipients = if self.contract == ContractType::EnvelopeDefinition {
+            value.get_mut("recipients")
+        } else {
+            Some(&mut value)
+        };
+        if let Some(recipients) = recipients {
+            for list in signxline_core::from_template::RECIPIENT_LISTS {
+                for r in recipients
+                    .get_mut(list)
+                    .and_then(serde_json::Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(r) = r.as_object_mut() {
+                        r.remove("templateRequired");
+                    }
+                }
+            }
+        }
+        typed(&serde_json::to_vec(&value).map_err(|e| ApiError::internal("definition", &e))?)
+    }
+
     pub(crate) fn parse<T: RequestBody>(&self) -> Result<T, ApiError> {
-        assert_eq!(T::CONTRACT, self.contract, "the body of one operation");
+        // A template's definition and its envelope twin have the same fields
+        // (`templateRecipients` and `envelopeRecipients`), so one is read as
+        // the other.
+        assert!(
+            T::CONTRACT == self.contract || T::CONTRACT.fields() == self.contract.fields(),
+            "the body of one operation"
+        );
         match &self.text {
             Ok(text) => typed(text),
             // An error of type before the place where reading ended comes

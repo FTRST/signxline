@@ -133,6 +133,77 @@ impl RequestBody for NotificationDefaults {
     const CONTRACT: ContractType = ContractType::NotificationDefaults;
 }
 
+/// Read by the table of [`crate::account_settings`].
+#[derive(serde::Deserialize)]
+pub(crate) struct AccountSettings(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for AccountSettings {
+    const CONTRACT: ContractType = ContractType::AccountSettingsInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct TabSettings(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for TabSettings {
+    const CONTRACT: ContractType = ContractType::TabAccountSettings;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct PasswordRules(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for PasswordRules {
+    const CONTRACT: ContractType = ContractType::AccountPasswordRules;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInformation(pub serde_json::Value);
+impl RequestBody for UserInformation {
+    const CONTRACT: ContractType = ContractType::UserInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationCreateRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationCreateRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationCreateRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationUpdateRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationUpdateRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationUpdateRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationsRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationsRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationsRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationsDeleteRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationsDeleteRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationsDeleteRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct NewUsersDefinition(pub serde_json::Value);
+impl RequestBody for NewUsersDefinition {
+    const CONTRACT: ContractType = ContractType::NewUsersDefinition;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInformationList(pub serde_json::Value);
+impl RequestBody for UserInformationList {
+    const CONTRACT: ContractType = ContractType::UserInformationList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInfoList(pub serde_json::Value);
+impl RequestBody for UserInfoList {
+    const CONTRACT: ContractType = ContractType::UserInfoList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct GroupInformation(pub serde_json::Value);
+impl RequestBody for GroupInformation {
+    const CONTRACT: ContractType = ContractType::GroupInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct PermissionProfile(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for PermissionProfile {
+    const CONTRACT: ContractType = ContractType::PermissionProfile;
+}
+pub(crate) type AccountCustomField = crate::account_fields::FieldInput;
+impl RequestBody for AccountCustomField {
+    const CONTRACT: ContractType = ContractType::CustomField;
+}
+
 /// An object has the same name twice, with different values, or the body has too
 /// many levels or values.
 #[derive(Debug, PartialEq, Eq)]
@@ -803,6 +874,14 @@ mod tests {
             of::<CustomFieldsInput>("CustomFields_PutCustomFields", &mut unknown),
             of::<DocumentRefs>("Documents_DeleteDocuments", &mut unknown),
             of::<DocumentsDefinition>("Documents_PutDocuments", &mut unknown),
+            of::<crate::html_definition::HtmlDefinitionInput>(
+                "ResponsiveHtml_PostResponsiveHtmlPreview",
+                &mut unknown,
+            ),
+            of::<crate::html_definition::HtmlDefinitionInput>(
+                "ResponsiveHtml_PostDocumentResponsiveHtmlPreview",
+                &mut unknown,
+            ),
             of::<EnvelopeDefinition>("Envelopes_PostEnvelopes", &mut unknown),
             of::<EnvelopeUpdate>("Envelopes_PutEnvelope", &mut unknown),
             of::<EnvelopeIdsRequest>("Envelopes_PutStatus", &mut unknown),
@@ -815,6 +894,102 @@ mod tests {
             of::<TabsBody>("Recipients_PostRecipientTabs", &mut unknown),
             of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
             of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
+            of::<crate::templates::EnvelopeTemplateInput>("Templates_PostTemplates", &mut unknown),
+            of::<crate::templates::TemplateUpdate>("Templates_PutTemplate", &mut unknown),
+            of::<DocumentsDefinition>("Documents_PutTemplateDocuments", &mut unknown),
+            of::<DocumentRefs>("Documents_DeleteTemplateDocuments", &mut unknown),
+            of::<DocumentsDefinition>("Documents_PutTemplateDocument", &mut unknown),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_PostTemplateRecipients",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_PutTemplateRecipients",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_DeleteTemplateRecipients",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_DeleteTemplateRecipient",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateTabsInput>(
+                "Recipients_PostTemplateRecipientTabs",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateTabsInput>(
+                "Recipients_PutTemplateRecipientTabs",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateTabsInput>(
+                "Recipients_DeleteTemplateRecipientTabs",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateCustomFieldsInput>(
+                "CustomFields_PostTemplateCustomFields",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateCustomFieldsInput>(
+                "CustomFields_PutTemplateCustomFields",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateCustomFieldsInput<CustomFieldRef>>(
+                "CustomFields_DeleteTemplateCustomFields",
+                &mut unknown,
+            ),
+            of::<crate::views::ConsoleView>("Views_PostAccountConsoleView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeSenderView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
+            of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::UserAuthorizationCreateRequest>(
+                "UserAuthorization_CreateUserAuthorization",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationUpdateRequest>(
+                "UserAuthorization_UpdateUserAuthorization",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationsRequest>(
+                "UserAuthorizations_PostUserAuthorizations",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationsDeleteRequest>(
+                "UserAuthorizations_DeleteUserAuthorizations",
+                &mut unknown,
+            ),
+            of::<super::NewUsersDefinition>("Users_PostUsers", &mut unknown),
+            of::<super::UserInformationList>("Users_PutUsers", &mut unknown),
+            of::<super::UserInfoList>("Users_DeleteUsers", &mut unknown),
+            of::<super::UserInformation>("User_PutUser", &mut unknown),
+            of::<super::GroupInformation>("Groups_PostGroups", &mut unknown),
+            of::<super::GroupInformation>("Groups_PutGroups", &mut unknown),
+            of::<super::GroupInformation>("Groups_DeleteGroups", &mut unknown),
+            of::<super::UserInfoList>("Groups_PutGroupUsers", &mut unknown),
+            of::<super::UserInfoList>("Groups_DeleteGroupUsers", &mut unknown),
+            of::<super::PermissionProfile>(
+                "PermissionProfiles_PostPermissionProfiles",
+                &mut unknown,
+            ),
+            of::<super::PermissionProfile>(
+                "PermissionProfiles_PutPermissionProfiles",
+                &mut unknown,
+            ),
+            of::<super::TabSettings>("TabSettings_PutSettings", &mut unknown),
+            of::<super::PasswordRules>(
+                "AccountPasswordRules_PutAccountPasswordRules",
+                &mut unknown,
+            ),
+            of::<super::AccountCustomField>(
+                "AccountCustomFields_PostAccountCustomFields",
+                &mut unknown,
+            ),
+            of::<super::AccountCustomField>(
+                "AccountCustomFields_PutAccountCustomFields",
+                &mut unknown,
+            ),
         ];
         ours.sort();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/esignature.yaml");

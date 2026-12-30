@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{PgTx, VISIBLE, visible_query};
+use crate::EnvelopeKind;
 use crate::envelopes::{u32_from_db, u32_to_i32, u64_from_db, u64_to_db};
 use crate::oauth::hash32;
 use crate::signing::{
@@ -136,7 +137,7 @@ fn mail_row(r: &PgRow) -> Result<MailRow, StoreError> {
 /// Locks the envelope's row until the end of the transaction, whoever may see
 /// it. Goes before [`lock_recipient`].
 async fn lock_envelope_row(conn: &mut PgConnection, envelope: &str) -> Result<(), StoreError> {
-    sqlx::query("SELECT 1 FROM envelope WHERE id = $1 FOR NO KEY UPDATE")
+    sqlx::query("SELECT 1 FROM envelope WHERE id = $1 AND kind = 'envelope' FOR NO KEY UPDATE")
         .bind(envelope)
         .execute(conn)
         .await?;
@@ -291,7 +292,7 @@ impl PgTx {
                 "SELECT {AT_COLUMNS}
                  FROM signing_session s
                  JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-                 JOIN envelope e ON e.id = r.envelope_id
+                 JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
                  WHERE s.id = $1 AND s.secret_hash = $2
                    AND NOT EXISTS (SELECT 1 FROM workflow w WHERE w.envelope_id=e.id
                        AND (w.failure_code IS NOT NULL OR (w.expires_at IS NOT NULL
@@ -314,11 +315,11 @@ impl PgTx {
                AND auth_version = (SELECT r.auth_version FROM recipient r
                                    WHERE r.recipient_id_guid = recipient_guid)
                AND (read_only OR NOT EXISTS (
-                   SELECT 1 FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+                   SELECT 1 FROM recipient r JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
                    WHERE r.recipient_id_guid = recipient_guid AND r.host_user_id IS NOT NULL
                      AND NOT EXISTS (
                          SELECT 1 FROM app_user u
-                         JOIN membership m ON m.user_id = u.id AND m.account_id = e.account_id
+                         JOIN membership m ON m.status = 'active' AND m.user_id = u.id AND m.account_id = e.account_id
                          WHERE u.id = r.host_user_id AND u.status = 'active'
                            AND u.name = r.host_name AND u.email = r.host_email)))",
         )
@@ -336,7 +337,7 @@ impl PgTx {
             "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
              FROM signing_session s
              JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
+             JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE s.id = $1"
         )))
         .bind(session.to_string())
@@ -386,7 +387,7 @@ impl PgTx {
             "SELECT 1
              FROM signing_session s
              JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
+             JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE s.id = $1 AND NOT s.read_only
                AND (r.access_code_hash IS NULL OR s.access_ok)
                AND (r.host_user_id IS NULL OR r.guest_confirmed_at IS NOT NULL)
@@ -465,12 +466,14 @@ impl SigningTx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let found = visible_query(
             format!("SELECT 1 FROM envelope e WHERE {VISIBLE} FOR NO KEY UPDATE"),
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?;
@@ -490,7 +493,7 @@ impl SigningTx for PgTx {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {AT_COLUMNS} FROM {source} t
              JOIN recipient r ON r.recipient_id_guid=t.recipient_guid
-             JOIN envelope e ON e.id=r.envelope_id
+             JOIN envelope e ON e.id=r.envelope_id AND e.kind = 'envelope'
              WHERE t.token_hash=$1"
         )))
         .bind(token_hash.to_vec())
@@ -545,7 +548,7 @@ impl SigningTx for PgTx {
                     {AT_COLUMNS}
              FROM signing_link l
              JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
+             JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE l.token_hash = $1 AND l.expires_at > $2
                AND l.link_version = r.link_version AND r.client_user_id IS NULL"
         )))
@@ -643,7 +646,7 @@ impl SigningTx for PgTx {
             "SELECT e.status NOT IN ('sent', 'delivered') OR r.status = 'completed' AS over,
                     r.host_user_id IS NOT NULL AS hosted,
                     {AT_COLUMNS}
-             FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+             FROM recipient r JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE r.recipient_id_guid = $1"
         )))
         .bind(view.guid.to_string())
@@ -700,7 +703,7 @@ impl SigningTx for PgTx {
                 guest_confirmed_at = NULL, disclosure = NULL,
                 status = 'sent', delivered_at = NULL
              WHERE recipient_id_guid = $1 AND status IN ('sent', 'delivered')
-               AND EXISTS (SELECT 1 FROM envelope e WHERE e.id = envelope_id
+               AND EXISTS (SELECT 1 FROM envelope e WHERE e.id = envelope_id AND e.kind = 'envelope'
                              AND e.status IN ('sent', 'delivered'))
              RETURNING auth_version",
         )
@@ -774,7 +777,7 @@ impl SigningTx for PgTx {
             "SELECT {SESSION_COLUMNS}, {AT_COLUMNS}
              FROM signing_session s
              JOIN recipient r ON r.recipient_id_guid = s.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
+             JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE s.id = $1 AND s.secret_hash = $2"
         )))
         .bind(session.to_string())
@@ -1023,7 +1026,7 @@ impl SigningTx for PgTx {
     ) -> Result<Vec<RecipientAt>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {AT_COLUMNS}
-             FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+             FROM recipient r JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE r.recipient_id_guid IN (
                  SELECT recipient_guid FROM code_attempt WHERE started_at <= $1
                  UNION SELECT recipient_guid FROM code_lock WHERE {LOCK_IS_KNOWN})
@@ -1178,7 +1181,7 @@ impl SigningTx for PgTx {
                                             sha256, created_at)
              SELECT $1, r.recipient_id_guid, $3, $4, $5, b.id, $7, $8
              FROM recipient r
-             JOIN envelope e ON e.id = r.envelope_id
+             JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              JOIN blob b ON b.account_id = e.account_id
              WHERE r.recipient_id_guid = $2 AND r.recipient_id_guid = $9 AND b.id = $6",
         )
@@ -1303,7 +1306,7 @@ impl SigningTx for PgTx {
                     e.id AS at_envelope
              FROM email_outbox m
              LEFT JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
-             JOIN envelope e ON e.id = COALESCE(m.envelope_id, r.envelope_id)
+             JOIN envelope e ON e.id = COALESCE(m.envelope_id, r.envelope_id) AND e.kind = 'envelope'
              WHERE m.id = $1"
         )))
         .bind(mail.to_string())
@@ -1423,7 +1426,7 @@ impl SigningTx for PgTx {
             "SELECT r.recipient_id_guid, COALESCE(r.host_email, r.email) AS email, m.address_hash
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
-             JOIN envelope e ON e.id = r.envelope_id
+             JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE e.account_id = $1 AND e.id = $2 AND m.kind IN ($3,'reminder','warning')
                AND (m.status = $4 OR m.in_doubt > 0)",
         )

@@ -54,7 +54,9 @@ use signxline_core::envelope::caller_id;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::{APP_WIDTHS, DEFAULT_DPI, ImageRule, plan};
 use signxline_core::{BlobId, EnvelopeId, PageId};
-use signxline_store::{Account, BlobError, BlobMeta, InsertPages, PageImageRow, PageRow, Tx};
+use signxline_store::{
+    Account, BlobError, BlobMeta, EnvelopeKind, InsertPages, PageImageRow, PageRow, Tx,
+};
 
 use crate::envelopes::{PathParams, path_envelope_id, path_param, store_error};
 use crate::error::ApiError;
@@ -388,7 +390,7 @@ async fn read_document(
     let account = target.account().id;
     let viewer = target.viewer();
     let current = tx
-        .document_preps(account, &viewer, target.envelope_id)
+        .document_preps(account, &viewer, target.envelope_id, target.kind)
         .await
         .map_err(store_error)?
         .iter()
@@ -401,7 +403,13 @@ async fn read_document(
         .map_err(store_error)?
         .ok_or_else(|| ApiError::internal("pages", &"a document has no blob row"))?;
     let pages = tx
-        .pages(account, &viewer, target.envelope_id, document_id)
+        .pages(
+            account,
+            &viewer,
+            target.envelope_id,
+            document_id,
+            target.kind,
+        )
         .await
         .map_err(store_error)?;
     Ok(DocumentState {
@@ -459,6 +467,7 @@ async fn store_pages(
             document_id,
             opened_blob,
             &rows,
+            target.kind,
         )
         .await
         .map_err(store_error)?;
@@ -469,7 +478,13 @@ async fn store_pages(
         }
         InsertPages::ListExists => {
             let stored = tx
-                .pages(account, &viewer, target.envelope_id, document_id)
+                .pages(
+                    account,
+                    &viewer,
+                    target.envelope_id,
+                    document_id,
+                    target.kind,
+                )
                 .await
                 .map_err(store_error)?;
             tx.rollback().await.map_err(store_error)?;
@@ -497,7 +512,12 @@ async fn run(state: &ApiState, request: RenderRequest) -> Result<RenderOutput, F
         Ok(output) => Ok(output),
         Err(RenderError { failure, .. }) => Err(match failure {
             RenderFailure::Busy => Failed::Busy,
-            RenderFailure::Pdf(_) | RenderFailure::Protocol | RenderFailure::Unavailable => {
+            // Page operations take image slots, which need no account: a
+            // `NoAccount` here is a fault of the server.
+            RenderFailure::Pdf(_)
+            | RenderFailure::Protocol
+            | RenderFailure::Unavailable
+            | RenderFailure::NoAccount => {
                 Failed::Api(ApiError::internal("pages", &"the render worker failed"))
             }
             RenderFailure::Cpu
@@ -650,7 +670,7 @@ async fn insert_image(target: &Target<'_>, meta: &BlobMeta, row: &PageImageRow) 
         return CacheEnd::BeforeCommit;
     }
     match tx
-        .insert_page_image_if_current(account, &viewer, target.envelope_id, row)
+        .insert_page_image_if_current(account, &viewer, target.envelope_id, row, target.kind)
         .await
     {
         Ok(true) => {}
@@ -729,6 +749,36 @@ async fn page_image(
     query: Result<Query<PageImageQuery>, QueryRejection>,
 ) -> Result<Response, Failed> {
     let envelope_id = path_envelope_id(params)?;
+    page_image_in(
+        state,
+        caller,
+        (envelope_id, EnvelopeKind::Envelope),
+        params,
+        query,
+    )
+    .await
+}
+
+/// `Pages_GetPageImage` or `Pages_GetTemplatePageImage`, on the envelope or
+/// the template `subject` names. A template is never prepared: its pages
+/// are opened and rendered when asked, as a draft's before its preparation.
+pub(crate) async fn get_page_image_in(
+    state: &ApiState,
+    caller: &Caller,
+    subject: (EnvelopeId, EnvelopeKind),
+    params: &PathParams,
+    query: Result<Query<PageImageQuery>, QueryRejection>,
+) -> Response {
+    answer(page_image_in(state, caller, subject, params, query).await)
+}
+
+async fn page_image_in(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, kind): (EnvelopeId, EnvelopeKind),
+    params: &PathParams,
+    query: Result<Query<PageImageQuery>, QueryRejection>,
+) -> Result<Response, Failed> {
     let raw_document = path_param(params, DOCUMENT_ID_PARAM)?;
     let raw_page = path_param(params, PAGE_NUMBER_PARAM)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
@@ -739,7 +789,7 @@ async fn page_image(
         false,
     )?;
     let writer = caller.writer();
-    let target = Target::new(state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     read_page_image(&target, raw_document, raw_page, &rule, None).await
 }
 
@@ -805,6 +855,7 @@ async fn page_image_once(
                     doc.blob.id,
                     page,
                     planned.width,
+                    target.kind,
                 )
                 .await
                 .map_err(store_error)?;
@@ -912,6 +963,35 @@ async fn page_images(
     query: Result<Query<PagesQuery>, QueryRejection>,
 ) -> Result<Response, Failed> {
     let envelope_id = path_envelope_id(params)?;
+    page_images_in(
+        state,
+        caller,
+        (envelope_id, EnvelopeKind::Envelope),
+        params,
+        query,
+    )
+    .await
+}
+
+/// `Pages_GetPageImages` or `Pages_GetTemplatePageImages`, on the envelope
+/// or the template `subject` names (see [`get_page_image_in`]).
+pub(crate) async fn get_page_images_in(
+    state: &ApiState,
+    caller: &Caller,
+    subject: (EnvelopeId, EnvelopeKind),
+    params: &PathParams,
+    query: Result<Query<PagesQuery>, QueryRejection>,
+) -> Response {
+    answer(page_images_in(state, caller, subject, params, query).await)
+}
+
+async fn page_images_in(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, kind): (EnvelopeId, EnvelopeKind),
+    params: &PathParams,
+    query: Result<Query<PagesQuery>, QueryRejection>,
+) -> Result<Response, Failed> {
     let raw_document = path_param(params, DOCUMENT_ID_PARAM)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let window = asked(&query)?;
@@ -922,7 +1002,7 @@ async fn page_images(
         true,
     )?;
     let writer = caller.writer();
-    let target = Target::new(state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     for _ in 0..ATTEMPTS {
         if let Some(found) = page_images_once(&target, raw_document, window, &rule).await? {
             // The images' own headers, as on the single image.
@@ -972,6 +1052,7 @@ async fn page_images_once(
     };
     Ok(Some(page_images_answer(
         target.envelope_id,
+        target.kind,
         doc.document_id,
         window,
         rows.len(),
@@ -1064,6 +1145,7 @@ async fn render_window(
 // window in the middle answers both.
 fn page_images_answer(
     envelope_id: EnvelopeId,
+    kind: EnvelopeKind,
     document_id: u32,
     window: Asked,
     total: usize,
@@ -1084,10 +1166,13 @@ fn page_images_answer(
             image_bytes: STANDARD.encode(&image.png),
         })
         .collect();
+    let base = match kind {
+        EnvelopeKind::Envelope => envelope_uri(envelope_id),
+        EnvelopeKind::Template => crate::templates::template_uri(envelope_id),
+    };
     let uri = |start: u64| {
         format!(
-            "{}/documents/{document_id}/pages?start_position={start}&count={}",
-            envelope_uri(envelope_id),
+            "{base}/documents/{document_id}/pages?start_position={start}&count={}",
             window.count
         )
     };

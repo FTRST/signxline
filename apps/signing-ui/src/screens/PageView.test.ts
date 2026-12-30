@@ -115,7 +115,7 @@ test("keyboard focus scrolls the field clear of the bar", async () => {
   const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
   const scroll = vi.spyOn(place.querySelector(".target")!, "scrollIntoView");
   place.querySelector("input")!.focus();
-  expect(scroll).toHaveBeenCalledWith({ block: "center" });
+  await vi.waitFor(() => expect(scroll).toHaveBeenCalledWith({ block: "center" }));
 });
 
 test.each([320, 390, 1280])("multiline values signal more and show every line on focus at %i", async width => {
@@ -131,16 +131,50 @@ test.each([320, 390, 1280])("multiline values signal more and show every line on
   expect(place.querySelector(".target .full")?.textContent).toBe(value);
 });
 
+const pointer = (type: string) => new Event(type, { bubbles: true });
+const later = () => new Promise(resolve => setTimeout(resolve));
+
+test("the page doesn't move between a finger and its click", async () => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const scroll = vi.spyOn(place.querySelector(".target")!, "scrollIntoView");
+  const input = place.querySelector("input")!;
+  // A browser gives a tap in this order.
+  input.dispatchEvent(pointer("pointerdown"));
+  input.dispatchEvent(pointer("pointerup"));
+  input.focus();
+  input.click();
+  expect(scroll).not.toHaveBeenCalled();
+  await later();
+  expect(scroll).toHaveBeenCalledTimes(1);
+});
+
+test.each(["pointercancel", "blur"])("a press that ends in %s leaves nothing behind", async type => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const scroll = vi.spyOn(place.querySelector(".target")!, "scrollIntoView");
+  const input = place.querySelector("input")!;
+  input.dispatchEvent(pointer("pointerdown"));
+  input.focus();
+  window.dispatchEvent(new Event(type));
+  window.dispatchEvent(new Event("pointerup"));
+  await later();
+  expect(scroll).not.toHaveBeenCalled();
+  input.blur();
+  input.focus();
+  await later();
+  expect(scroll).toHaveBeenCalledTimes(1);
+});
+
 test("pointer focus scrolls only after release", async () => {
   const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
   const target = place.querySelector<HTMLElement>(".target")!;
   const scroll = vi.spyOn(target, "scrollIntoView");
-  vi.spyOn(target, "matches").mockImplementation(selector => selector === ":active");
   const input = place.querySelector("input")!;
+  input.dispatchEvent(pointer("pointerdown"));
   input.focus();
+  await later();
   expect(scroll).not.toHaveBeenCalled();
-  input.dispatchEvent(new Event("pointerup", { bubbles: true }));
-  await settle();
+  input.dispatchEvent(pointer("pointerup"));
+  await later();
   expect(scroll).toHaveBeenCalledWith({ block: "center" });
 });
 

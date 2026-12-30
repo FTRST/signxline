@@ -1,5 +1,7 @@
 # Plan 3.1 — Bring-your-own OIDC
 
+Built. See the [spec](../superpowers/specs/2026-12-29-signxline-plan-3.1-byo-oidc-design.md), [plan](../superpowers/plans/2026-12-29-signxline-plan-3.1-byo-oidc.md) and [guide](../sign-in.md).
+
 Issue: [#17](https://github.com/occupysaas/signxline/issues/17)
 
 ## Track and dependencies
@@ -41,6 +43,6 @@ New entries in [`docs/compat/decisions.md`](../compat/decisions.md) from this it
 
 1. Claim the issue (see [Claiming](README.md#claiming)).
 2. Sub-project 3 has no design document yet, so a full spec is required before a plan.
-3. Spec: `docs/superpowers/specs/YYYY-MM-DD-signxline-plan-3.1-byo-oidc-design.md`
-4. Plan: `docs/superpowers/plans/YYYY-MM-DD-signxline-plan-3.1-byo-oidc.md`
+3. Spec: `docs/superpowers/specs/2026-12-29-signxline-plan-3.1-byo-oidc-design.md`
+4. Plan: `docs/superpowers/plans/2026-12-29-signxline-plan-3.1-byo-oidc.md`
 5. Branch on your fork: `plan-3.1-byo-oidc`. The pull request says `Closes #17`.

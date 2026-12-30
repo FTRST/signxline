@@ -16,6 +16,7 @@ metrics.workspace = true
 sha2.workspace = true
 signxline-certificate.workspace = true
 signxline-fonts.workspace = true
+signxline-templates.workspace = true
 signxline-seal.workspace = true
 signxline-pdf.workspace = true
 async-trait.workspace = true
@@ -37,6 +38,9 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+signxline-oauth = { workspace = true, features = ["oidc-testing"] }
+signxline-store = { workspace = true, features = ["storetest"] }
+flate2.workspace = true
 lopdf.workspace = true
 # The in-memory timestamp authority shared with signxline-seal.
 cms.workspace = true
@@ -61,3 +65,6 @@ tracing-test = { workspace = true, features = ["no-env-filter"] }
 [lints.rust]
 # cargo-fuzz sets it.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[build-dependencies]
+sha2.workspace = true

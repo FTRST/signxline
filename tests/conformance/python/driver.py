@@ -46,6 +46,22 @@ def embedded(controller, given):
     return made(controller.worker(args))
 
 
+def sending(given):
+    from app.ds_config import DS_CONFIG
+
+    controller = example("eg011_embedded_sending").Eg011EmbeddedSendingController
+    args = controller.get_args()
+    args["ds_return_url"] = given["returnUrl"]
+    return made(controller.worker(args, DS_CONFIG["doc_docx"], DS_CONFIG["doc_pdf"]))
+
+
+def console(given):
+    controller = example("eg012_embedded_console").Eg012EmbeddedConsoleController
+    args = controller.get_args()
+    args["ds_return_url"] = given["returnUrl"]
+    return {"url": controller.worker(args)["redirect_url"]}
+
+
 def via_email(_):
     from app.ds_config import DS_CONFIG
     from app.eSignature.views.eg002_signing_via_email import get_args
@@ -131,7 +147,63 @@ def workflow_form(given):
     return fields
 
 
+def settings(given):
+    """Not an example: signxline's own check of the SDK."""
+    from docusign_esign import AccountsApi, AccountSettingsInformation, ApiClient
+
+    client = ApiClient()
+    client.host = given["basePath"]
+    client.set_default_header("Authorization", f"Bearer {given['token']}")
+    accounts, account = AccountsApi(client), given["account"]
+    before = accounts.list_settings(account)
+    accounts.update_settings(account, account_settings_information=before)
+    change = AccountSettingsInformation(sign_date_format=given["signDateFormat"])
+    accounts.update_settings(account, account_settings_information=change)
+    return {"data": {"before": plain(before), "after": plain(accounts.list_settings(account))}}
+
+
+def change_setting(_):
+    controller = example("eg026_permissions_change_single_setting").Eg026PermissionsChangeSingleSettingController
+    profile, changes = controller.worker(controller.get_args())
+    return {"data": plain(profile), "changes": changes}
+
+
+def delete_profile(_):
+    controller = example("eg027_permissions_delete").Eg027PermissionsDeleteController
+    controller.worker(controller.get_args())
+    return {"data": {}}
+
+
+def shared(given):
+    from docusign_esign import ApiException
+
+    controller = example("eg043_shared_access").Eg043SharedAccessController
+    args = dict(account_id=given["account"], access_token=given["token"], base_path=given["basePath"])
+    if given["step"] == "invite":
+        args.update(user_name=given["userName"], email=given["email"], activation=given["accessCode"])
+        return {"data": plain(controller.create_agent(args))}
+    args["user_id"] = given["userId"]
+    if given["step"] == "list":
+        return {"data": plain(controller.get_envelopes(args))}
+    args["agent_user_id"] = given["agentUserId"]
+    try:
+        return {"data": plain(controller.create_authorization(args)) or {}}
+    except ApiException as error:
+        code = json.loads(error.body)["errorCode"]
+        if code != "USER_NOT_FOUND":
+            raise
+        return {"data": {"status": error.status, "errorCode": code}}
+
+
 SCENARIOS = {
+    "24": lambda _: read(example("eg024_permissions_creating").Eg024PermissionsCreatingController),
+    "25": lambda _: read(example("eg025_permissions_set_user_group").Eg025PermissionsSetUserGroupController),
+    "26": change_setting,
+    "27": delete_profile,
+    "28": shared,
+    "22": sending,
+    "23": console,
+    "settings": settings,
     "14": workflow(14, "eg031_bulk_send", "Eg031BulkSendController"),
     "15": workflow(15, "eg032_pause_signature_workflow", "Eg032PauseSignatureWorkflowController"),
     "16": workflow(16, "eg033_unpause_signature_workflow", "Eg033UnpauseSignatureWorkflowController"),
@@ -184,7 +256,12 @@ def main(scenario, text):
         "accessCode": given.get("accessCode"),
         "document_id": given.get("documentId"),
     }
-    if int(scenario) >= 14:
+    if scenario in ("22", "23"):
+        form["starting_view"] = given["startingView"]
+    elif scenario in ("24", "25", "26", "27", "28"):
+        form.update(permission_profile_name=given.get("profileName"),
+                    permission_profile=given.get("profileId"), group=given.get("groupId"))
+    elif scenario.isdigit() and int(scenario) >= 14:
         form.update(workflow_form(given))
     from app import app
     from flask import session

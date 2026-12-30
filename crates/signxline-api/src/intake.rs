@@ -19,7 +19,10 @@
 //! `Content-Disposition` (disposition `form-data` or `file`, the parameter
 //! name in any case); a part without one, naming no listed document, naming
 //! one twice, or naming one that has `documentBase64` is
-//! `INVALID_REQUEST_PARAMETER`; a listed document with no content is
+//! `INVALID_REQUEST_PARAMETER`. For a definition made from composite
+//! templates a part names its document through [`PartNames`]: by its item's
+//! `compositeTemplateId`, when the part gives one, and the `documentId` it
+//! was sent with. A listed document with no content is
 //! `NO_DOCUMENT_RECEIVED`, and so is an empty one that is no `pdf`. A `pdf`
 //! that does not start with `%PDF-` is `PDF_VALIDATION_FAILED`, and an Office
 //! file or picture that does not start as its format does
@@ -51,11 +54,14 @@ use signxline_store::{Account, BlobMeta, Blobs};
 
 use crate::config::ApiConfig;
 use crate::error::ApiError;
+use crate::html_definition::{HtmlSpec, Intake};
 use crate::model::{DocumentInput, check_count};
 use crate::prepare::PDF_HEADER;
 
 /// The file extension of documents that need no conversion.
 pub const PDF: &str = "pdf";
+/// The extension of an HTML source kept as sent (Plan 2.4).
+pub const HTML: &str = "html";
 
 /// The endings of a document's name that are read as its file extension.
 /// Any other text after a dot is part of the name, as in "Acme Inc.
@@ -133,6 +139,17 @@ pub struct DocumentSpec {
     /// The `documentBase64` text, when the definition has one that is not
     /// empty.
     base64: Option<String>,
+    /// `htmlDefinition`, checked; whether it applies depends on the bytes
+    /// (Plan 2.4 spec §3).
+    html: Option<Intake>,
+}
+
+impl DocumentSpec {
+    /// Whether the document is an HTML source (`htmlDefinition` with HTML
+    /// code), which has no bytes of its own.
+    pub fn has_html_source(&self) -> bool {
+        matches!(self.html, Some(Intake::Source(_)))
+    }
 }
 
 impl fmt::Debug for DocumentSpec {
@@ -144,6 +161,7 @@ impl fmt::Debug for DocumentSpec {
             .field("order", &self.order)
             .field("transform_pdf_fields", &self.transform_pdf_fields)
             .field("base64_len", &self.base64.as_ref().map(String::len))
+            .field("html", &self.html)
             .finish()
     }
 }
@@ -158,6 +176,11 @@ pub struct Received {
     pub order: u32,
     pub transform_pdf_fields: bool,
     pub bytes: Bytes,
+    /// An HTML source (`htmlDefinition`): `bytes` are its HTML until
+    /// [`crate::html_intake::read_sources`] reads it.
+    pub html: Option<HtmlSpec>,
+    /// Set by [`crate::html_intake::read_sources`] for an HTML source.
+    pub reflow: Option<signxline_store::DocumentReflow>,
 }
 
 impl fmt::Debug for Received {
@@ -169,6 +192,8 @@ impl fmt::Debug for Received {
             .field("order", &self.order)
             .field("transform_pdf_fields", &self.transform_pdf_fields)
             .field("bytes_len", &self.bytes.len())
+            .field("html", &self.html)
+            .field("reflow", &self.reflow)
             .finish()
     }
 }
@@ -188,8 +213,29 @@ pub fn check_documents(
             return Err(ApiError::DuplicateDocumentId { document_id });
         }
         let name = doc.name.unwrap_or_default();
-        let file_extension = file_extension(doc.file_extension.as_deref(), &name);
-        check_extension(converter, &file_extension)?;
+        let html = doc
+            .html_definition
+            .map(|def| crate::html_definition::check(i, document_id, def))
+            .transpose()?;
+        let base64 = doc.document_base64.filter(|text| !text.is_empty());
+        // An HTML source has no bytes of its own: it is laid out as a PDF.
+        let file_extension = if let Some(Intake::Source(_)) = &html {
+            if base64.is_some() {
+                return Err(crate::html_definition::with_bytes(i));
+            }
+            if doc
+                .file_extension
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+            {
+                return Err(crate::html_definition::beside(i, "fileExtension"));
+            }
+            PDF.to_owned()
+        } else {
+            let file_extension = file_extension(doc.file_extension.as_deref(), &name);
+            check_extension(converter, &file_extension)?;
+            file_extension
+        };
         let order = match doc.order.as_deref() {
             None | Some("") => {
                 u32::try_from(i + 1).map_err(|_| ApiError::InvalidRequestParameter)?
@@ -202,7 +248,8 @@ pub fn check_documents(
             file_extension,
             order,
             transform_pdf_fields: doc.transform_pdf_fields.unwrap_or(false),
-            base64: doc.document_base64.filter(|text| !text.is_empty()),
+            base64,
+            html,
         });
     }
     Ok(specs)
@@ -223,14 +270,14 @@ pub(crate) fn file_extension(given: Option<&str>, name: &str) -> String {
 }
 
 /// The decoded bytes counted so far, against the two limits.
-struct Budget {
+pub(crate) struct Budget {
     document_max: u64,
     envelope_max: u64,
     total: u64,
 }
 
 impl Budget {
-    fn new(config: &ApiConfig) -> Budget {
+    pub(crate) fn new(config: &ApiConfig) -> Budget {
         Budget {
             document_max: config.document_max_bytes,
             envelope_max: config.envelope_max_bytes,
@@ -239,7 +286,7 @@ impl Budget {
     }
 
     /// Whether one more document of `len` bytes fits.
-    fn fits(&self, len: u64) -> Result<(), ApiError> {
+    pub(crate) fn fits(&self, len: u64) -> Result<(), ApiError> {
         if len > self.document_max || self.total.saturating_add(len) > self.envelope_max {
             return Err(ApiError::RequestTooLarge);
         }
@@ -271,6 +318,7 @@ pub async fn receive(
     config: &ApiConfig,
     specs: Vec<DocumentSpec>,
     parts: Option<&mut Multipart>,
+    names: Option<&PartNames>,
 ) -> Result<Vec<Received>, ApiError> {
     let mut budget = Budget::new(config);
     for spec in &specs {
@@ -279,7 +327,7 @@ pub async fn receive(
         }
     }
     let mut from_parts = match parts {
-        Some(parts) => read_parts(parts, &specs, &mut budget).await?,
+        Some(parts) => read_parts(parts, &specs, names, &mut budget).await?,
         None => HashMap::new(),
     };
     let mut received = Vec::with_capacity(specs.len());
@@ -291,8 +339,32 @@ pub async fn receive(
             order,
             transform_pdf_fields,
             base64,
+            html,
         } = spec;
-        let bytes = match (base64, from_parts.remove(&document_id)) {
+        let part = from_parts.remove(&document_id);
+        if let Some(intake) = html {
+            let has_bytes = base64.is_some() || part.is_some();
+            if let Some(spec) = intake.resolve(i, has_bytes)? {
+                // Read and laid out in the render worker by the caller
+                // (`html_intake::read_sources`); the source's own limit
+                // (2 MiB) is the reader's.
+                received.push(Received {
+                    document_id,
+                    name,
+                    file_extension: HTML.to_owned(),
+                    order,
+                    transform_pdf_fields,
+                    bytes: Bytes::from(spec.source.clone().into_bytes()),
+                    html: Some(HtmlSpec {
+                        source: String::new(),
+                        ..spec
+                    }),
+                    reflow: None,
+                });
+                continue;
+            }
+        }
+        let bytes = match (base64, part) {
             (Some(text), _) => Bytes::from(decode(&text, i)?),
             (None, Some(bytes)) => bytes,
             (None, None) => return Err(ApiError::NoDocumentReceived { document_id }),
@@ -309,6 +381,8 @@ pub async fn receive(
             order,
             transform_pdf_fields,
             bytes,
+            html: None,
+            reflow: None,
         });
     }
     Ok(received)
@@ -329,17 +403,66 @@ pub(crate) fn decode(text: &str, index: usize) -> Result<Vec<u8>, ApiError> {
         })
 }
 
+/// The documents of a definition made from composite templates (Plan 2.1
+/// spec §6) as the parts of a multipart request name them: each by the
+/// `compositeTemplateId` of its item, if it has one, and the `documentId`
+/// it was sent with, which the definition has numbered again.
+#[derive(Debug, Default, Clone)]
+pub struct PartNames(pub Vec<PartName>);
+
+/// One document of a composite item, see [`PartNames`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartName {
+    /// The `compositeTemplateId` of its item.
+    pub composite_template_id: Option<String>,
+    /// The `documentId` it was sent with.
+    pub sent: u32,
+    /// Its `documentId` in the definition.
+    pub document_id: u32,
+}
+
+impl PartNames {
+    /// The document a part names: with a `compositeTemplateId`, the one
+    /// document of that item with the `documentId`; without, the one
+    /// document of the request with it. None, or more than one, is no
+    /// document.
+    #[must_use]
+    pub fn find(&self, composite_template_id: Option<&str>, sent: u32) -> Option<u32> {
+        let mut found = self.0.iter().filter(|n| {
+            n.sent == sent
+                && composite_template_id
+                    .is_none_or(|id| n.composite_template_id.as_deref() == Some(id))
+        });
+        match (found.next(), found.next()) {
+            (Some(one), None) => Some(one.document_id),
+            _ => None,
+        }
+    }
+}
+
 /// Reads every remaining part as a document's content, by the `documentId`
-/// its `Content-Disposition` names.
+/// its `Content-Disposition` names, through `names` when the definition was
+/// made from composite templates.
 async fn read_parts(
     parts: &mut Multipart,
     specs: &[DocumentSpec],
+    names: Option<&PartNames>,
     budget: &mut Budget,
 ) -> Result<HashMap<u32, Bytes>, ApiError> {
     let mut got: HashMap<u32, Bytes> = HashMap::new();
     while let Some(mut field) = parts.next_field().await.map_err(multipart_error)? {
         let document_id =
             part_document_id(field.headers()).ok_or(ApiError::InvalidRequestParameter)?;
+        let document_id = match names {
+            Some(names) => {
+                let item = part_composite_template_id(field.headers())
+                    .ok_or(ApiError::InvalidRequestParameter)?;
+                names
+                    .find(item.as_deref(), document_id)
+                    .ok_or(ApiError::InvalidRequestParameter)?
+            }
+            None => document_id,
+        };
         let listed = specs
             .iter()
             .find(|spec| spec.document_id == document_id)
@@ -377,6 +500,25 @@ pub fn multipart_error(err: MultipartError) -> ApiError {
 /// valid caller ID. It may follow a quote that is never closed
 /// ([`split_params`]).
 pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
+    caller_id(&part_param(headers, "documentid")??).ok()
+}
+
+/// The `compositeTemplateId` parameter of the part's one
+/// `Content-Disposition`, read as [`part_document_id`] reads `documentId`:
+/// `Some(None)` without it, `None` when it is there twice, empty, or the
+/// header can't be read.
+pub fn part_composite_template_id(headers: &HeaderMap) -> Option<Option<String>> {
+    match part_param(headers, "compositetemplateid")? {
+        Some(id) if id.is_empty() => None,
+        found => Some(found),
+    }
+}
+
+/// The parameter `name` (lower case; matched in any case) of the part's one
+/// `Content-Disposition` whose disposition is `form-data` or `file`:
+/// `Some(None)` without it, `None` when it is there twice or the header
+/// isn't one such.
+fn part_param(headers: &HeaderMap, name: &str) -> Option<Option<String>> {
     let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
@@ -391,17 +533,17 @@ pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
     }
     let mut found = None;
     for item in items {
-        let Some((name, value)) = item.split_once('=') else {
+        let Some((key, value)) = item.split_once('=') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("documentid") {
+        if key.trim().eq_ignore_ascii_case(name) {
             if found.is_some() {
                 return None;
             }
             found = Some(unquote(value.trim()));
         }
     }
-    caller_id(&found?).ok()
+    Some(found)
 }
 
 /// The `filename` parameter (its name in any case, its value quoted or not)
@@ -559,6 +701,55 @@ mod tests {
             HeaderValue::from_str(value).unwrap(),
         );
         headers
+    }
+
+    #[test]
+    fn composite_template_id_from_disposition() {
+        for (value, expected) in [
+            ("form-data; documentId=1", Some(None)),
+            (
+                "form-data; documentId=1; compositeTemplateId=a",
+                Some(Some("a")),
+            ),
+            (
+                "file; COMPOSITETEMPLATEID=\"x y\"; documentid=2",
+                Some(Some("x y")),
+            ),
+            ("form-data; compositeTemplateId=\"\"", None),
+            (
+                "form-data; compositeTemplateId=a; compositetemplateid=b",
+                None,
+            ),
+            ("attachment; compositeTemplateId=a", None),
+        ] {
+            assert_eq!(
+                part_composite_template_id(&disposition(value)),
+                expected.map(|v| v.map(str::to_owned)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parts_named_through_composite_items() {
+        let name = |item: Option<&str>, sent, document_id| PartName {
+            composite_template_id: item.map(str::to_owned),
+            sent,
+            document_id,
+        };
+        let names = PartNames(vec![
+            name(Some("a"), 1, 1),
+            name(Some("b"), 1, 2),
+            name(None, 5, 3),
+        ]);
+        assert_eq!(names.find(Some("a"), 1), Some(1));
+        assert_eq!(names.find(Some("b"), 1), Some(2));
+        // Two items sent 1: without the item, neither.
+        assert_eq!(names.find(None, 1), None);
+        assert_eq!(names.find(None, 5), Some(3));
+        assert_eq!(names.find(Some("a"), 5), None);
+        assert_eq!(names.find(Some("c"), 1), None);
+        assert_eq!(names.find(None, 2), None);
     }
 
     #[test]
@@ -784,6 +975,8 @@ mod tests {
         let shown = format!("{specs:?}");
         assert!(!shown.contains("SECRET-MARKER"), "{shown}");
         let received = Received {
+            html: None,
+            reflow: None,
             document_id: 1,
             name: "a".into(),
             file_extension: PDF.into(),

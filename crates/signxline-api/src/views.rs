@@ -1,7 +1,9 @@
 //! Recipient views (Plan 1.5 spec §5.2; D-0151): the operation that makes one,
-//! `POST …/views/recipient`, and where the browser goes at the end.
+//! `POST …/views/recipient`, and where the browser goes at the end. Also the
+//! views of the sending console (Plan 2.3 spec §5; D-0236), whose tickets and
+//! visits are in [`crate::console`].
 //!
-//! The answer's URL opens an envelope for whoever has it, once and for five
+//! A recipient view's URL opens an envelope for whoever has it, once and for five
 //! minutes. Only the hash of its token is stored, and nothing here logs a value
 //! of the request.
 
@@ -13,7 +15,7 @@ use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::{HeaderName, StatusCode, header};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_oauth::random;
 use signxline_store::{RecipientRow, RecipientViewRow};
@@ -21,6 +23,7 @@ use time::Duration;
 use url::{Host, Url, form_urlencoded};
 use uuid::Uuid;
 
+use crate::console::{TicketInput, VisitKind, issue_visit};
 use crate::envelopes::{client_ip, optional_json_body, path_envelope_id, store_error};
 use crate::error::ApiError;
 use crate::fields::check_view_fields;
@@ -106,9 +109,15 @@ pub(crate) async fn create_recipient_view(
     let target = Target::new(&state, &writer, envelope_id, client_ip);
     let token = random::token();
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     // Until the commit nobody changes the recipient, and the trail can't fork.
     let visible = tx
-        .lock_envelope(writer.account.id, &writer.viewer, envelope_id)
+        .lock_envelope(
+            writer.account.id,
+            &writer.viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     if !visible {
@@ -119,7 +128,7 @@ pub(crate) async fn create_recipient_view(
         crate::timers::Gate::Live => {}
         crate::timers::Gate::Blocked => return Err(ApiError::EnvelopeInvalidStatus),
         crate::timers::Gate::Expired => {
-            tx.commit().await.map_err(store_error)?;
+            tx.commit_for(held).await.map_err(store_error)?;
             return Err(ApiError::EnvelopeInvalidStatus);
         }
     }
@@ -153,12 +162,128 @@ pub(crate) async fn create_recipient_view(
     details.extend(said.map(|said| (said.detail.to_owned(), said.value)));
     let event = audit_effect("view_created", details);
     append_audit(&mut *tx, &target, vec![(event, fresh.envelope.status)]).await?;
-    tx.commit()
+    tx.commit_for(held)
         .await
         .map_err(|e| ApiError::internal("store commit", &e))?;
 
     let origin = signing_url.origin().ascii_serialization();
     let url = format!("{origin}/signing/view/{}", token.expose());
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    Ok((StatusCode::CREATED, no_store, Json(EnvelopeViews { url })))
+}
+
+/// The contract's `envelopeViewRequest`. No `Debug`: the URL is the caller's.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvelopeView {
+    return_url: Option<String>,
+    view_access: Option<String>,
+    settings: Option<Value>,
+}
+
+impl RequestBody for EnvelopeView {
+    const CONTRACT: ContractType = ContractType::EnvelopeViewRequest;
+}
+
+/// The contract's `consoleViewRequest`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConsoleView {
+    envelope_id: Option<String>,
+    return_url: Option<String>,
+}
+
+impl RequestBody for ConsoleView {
+    const CONTRACT: ContractType = ContractType::ConsoleViewRequest;
+}
+
+/// `POST …/envelopes/{envelopeId}/views/sender`.
+pub(crate) async fn create_sender_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Created, ApiError> {
+    envelope_view(&state, &caller, &params, req, VisitKind::Sender).await
+}
+
+/// `POST …/envelopes/{envelopeId}/views/edit`: the same under its old name.
+pub(crate) async fn create_edit_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Created, ApiError> {
+    envelope_view(&state, &caller, &params, req, VisitKind::Edit).await
+}
+
+/// `POST …/envelopes/{envelopeId}/views/correct`.
+pub(crate) async fn create_correct_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Created, ApiError> {
+    envelope_view(&state, &caller, &params, req, VisitKind::Correct).await
+}
+
+async fn envelope_view(
+    state: &ApiState,
+    caller: &Caller,
+    params: &Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+    kind: VisitKind,
+) -> Result<Created, ApiError> {
+    let target = path_envelope_id(params)?;
+    let raw = optional_json_body(req).await?;
+    let given: EnvelopeView = Body::new(&raw, EnvelopeView::CONTRACT)?.parse()?;
+    // The older request has no `viewAccess`. DocuSign replaced it for being
+    // unsafe, so there is no reason to begin with it.
+    if given.view_access.as_deref() != Some("envelope") {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    let settings = given.settings.unwrap_or_else(|| json!({}));
+    let asked = TicketInput {
+        client: caller.guard.principal.client_id,
+        account: caller.account.id,
+        kind,
+        target: Some(target),
+        settings: &settings,
+        return_url: given.return_url.as_deref(),
+    };
+    issued(state, caller, asked).await
+}
+
+/// `POST …/views/console`: all that the caller may do in the account.
+pub(crate) async fn create_console_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    req: Request,
+) -> Result<Created, ApiError> {
+    let raw = optional_json_body(req).await?;
+    let given: ConsoleView = Body::new(&raw, ConsoleView::CONTRACT)?.parse()?;
+    let given_text = |text: Option<String>| text.filter(|text| !text.is_empty());
+    let target = given_text(given.envelope_id)
+        .map(|id| id.parse().map_err(|_| ApiError::EnvelopeDoesNotExist))
+        .transpose()?;
+    let return_url = given_text(given.return_url);
+    let asked = TicketInput {
+        client: caller.guard.principal.client_id,
+        account: caller.account.id,
+        kind: VisitKind::Console,
+        target,
+        settings: &json!({}),
+        return_url: return_url.as_deref(),
+    };
+    issued(&state, &caller, asked).await
+}
+
+async fn issued(
+    state: &ApiState,
+    caller: &Caller,
+    asked: TicketInput<'_>,
+) -> Result<Created, ApiError> {
+    let url = issue_visit(state, caller.viewer.actor, asked).await?;
     let no_store = [(header::CACHE_CONTROL, "no-store")];
     Ok((StatusCode::CREATED, no_store, Json(EnvelopeViews { url })))
 }
@@ -360,7 +485,7 @@ impl Use {
 
 /// Whether the browser may go to `url` at the end. What a URL parser would
 /// repair or drop is refused, since the text is used as it was given.
-fn is_return_url(url: &str, dev: bool) -> bool {
+pub(crate) fn is_return_url(url: &str, dev: bool) -> bool {
     let odd = |c: char| c.is_whitespace() || c.is_control() || c == '\\';
     let Some((_, rest)) = url.split_once("://") else {
         return false;
@@ -410,7 +535,7 @@ fn origins(given: Option<Vec<String>>, dev: bool) -> Result<Vec<String>, ApiErro
 /// names between single dots: the characters a host has in `frame-ancestors`. An
 /// IPv6 address has others. CSP Level 3 allows a dot at the end, but it is
 /// refused: to a browser that is another origin than the name without it.
-fn origin(text: &str, dev: bool) -> Option<String> {
+pub(crate) fn origin(text: &str, dev: bool) -> Option<String> {
     if text.len() > MAX_ORIGIN {
         return None;
     }
@@ -449,9 +574,15 @@ pub fn framed_by(ancestors: &[String], dev: bool) -> String {
 /// parts too, and the fragment stay as they were given; an `event` that was
 /// there is replaced.
 pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
-    let (url, fragment) = match row.return_url.split_once('#') {
+    callback(&row.return_url, event, None)
+}
+
+/// `url` with `event` and, if given, `envelopeId` set. What had these names
+/// is replaced; all else stays as it was given.
+pub(crate) fn callback(url: &str, event: &str, envelope: Option<&str>) -> String {
+    let (url, fragment) = match url.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
-        None => (row.return_url.as_str(), None),
+        None => (url, None),
     };
     let (base, query) = match url.split_once('?') {
         Some((base, query)) => (base, Some(query)),
@@ -460,13 +591,19 @@ pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
     // An empty query has no parts, though splitting it gives one.
     let parts = query.filter(|query| !query.is_empty());
     let parts = parts.into_iter().flat_map(|query| query.split('&'));
+    let replaced =
+        |part: &str| names(part, "event") || (envelope.is_some() && names(part, "envelopeId"));
     let mut to = format!("{base}?");
-    for part in parts.filter(|part| !names_event(part)) {
+    for part in parts.filter(|part| !replaced(part)) {
         to.push_str(part);
         to.push('&');
     }
     to.push_str("event=");
     to.push_str(event);
+    if let Some(id) = envelope {
+        to.push_str("&envelopeId=");
+        to.push_str(id);
+    }
     if let Some(fragment) = fragment {
         to.push('#');
         to.push_str(fragment);
@@ -474,11 +611,11 @@ pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
     to
 }
 
-/// Whether a pair of a query is one that the receiver reads as `event`, also
+/// Whether a pair of a query is one that the receiver reads as `wanted`, also
 /// with a letter that is percent-encoded.
-fn names_event(pair: &str) -> bool {
+fn names(pair: &str, wanted: &str) -> bool {
     let mut pairs = form_urlencoded::parse(pair.as_bytes());
-    pairs.next().is_some_and(|(name, _)| name == "event")
+    pairs.next().is_some_and(|(name, _)| name == wanted)
 }
 
 #[cfg(test)]
@@ -488,6 +625,19 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
+
+    #[test]
+    fn callback_names_the_envelope() {
+        let url = "https://a.test/x?%65vent=x&a=1&envelope%49d=9&eventful=2#f";
+        assert_eq!(
+            callback(url, "save", Some("7")),
+            "https://a.test/x?a=1&eventful=2&event=save&envelopeId=7#f"
+        );
+        assert_eq!(
+            callback(url, "cancel", None),
+            "https://a.test/x?a=1&envelope%49d=9&eventful=2&event=cancel#f"
+        );
+    }
 
     #[test]
     fn event_keeps_the_query() {

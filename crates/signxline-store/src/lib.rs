@@ -1,15 +1,28 @@
 //! Storage for signxline: store traits, SQLite and PostgreSQL drivers,
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
+mod account_settings;
 mod blobs;
 mod bulk;
 mod completion;
 mod connect;
+mod directory;
+mod identity;
+pub use identity::{Identity, IdentityTx};
 mod envelopes;
 mod error;
 mod jobs;
 mod migrate;
 mod model;
+mod profiles;
+pub use directory::{
+    AUTHORIZATION_KIND, Authorization, AuthorizationQuery, DirectoryGroup, DirectoryPage,
+    DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser, INVITATION_KIND, Invitation,
+    InvitationMail,
+};
+pub use profiles::{PermissionProfile, ProfileTx};
+mod rights;
+pub use rights::{Builtin, Held, MemberStatus, Permission, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
 pub mod postgres;
 mod seal;
@@ -35,6 +48,10 @@ use signxline_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub use account_settings::{
+    AccountChange, AccountFieldRow, AccountFields, AccountSettingsTx, AccountSetup,
+    FIRST_ACCOUNT_FIELD_ID,
+};
 pub use blobs::{BlobConfig, BlobError, Blobs, StaleObject};
 pub use completion::*;
 pub use connect::{
@@ -42,13 +59,14 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Host,
-    Purge, RecipientRow, SourceDocument, Viewer,
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentReflow, DocumentRow, EnvelopeFilter,
+    EnvelopeKind, EnvelopeRow, Host, Purge, RecipientRow, ReflowKind, ReflowSettings,
+    SourceDocument, StoredReflow, TemplateFilter, TemplateOrder, TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
-pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User, UserStatus};
+pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, User, UserStatus};
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
@@ -178,7 +196,29 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx {
+pub trait Tx:
+    ProfileTx
+    + DirectoryTx
+    + IdentityTx
+    + RightsTx
+    + ConnectTx
+    + SigningTx
+    + SealTx
+    + CompletionTx
+    + WorkflowTx
+    + BulkTx
+    + AccountSettingsTx
+{
+    /// One seed at a time.
+    async fn lock_seed(&mut self) -> Result<(), StoreError>;
+    /// Keeps the user as they are read next, until this transaction ends.
+    async fn lock_seed_user(&mut self, id: UserId) -> Result<(), StoreError>;
+    /// `false` if the account exists. It keeps its key: another one couldn't
+    /// open what is stored.
+    async fn insert_account(&mut self, account: &Account) -> Result<bool, StoreError>;
+
+    /// The `settings` count for a new account only. Those of an account that exists
+    /// stay, so that a rename from an older copy can't undo an admin's change.
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -191,11 +231,30 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// A default membership clears the user's other default.
     async fn upsert_membership(&mut self, membership: &Membership) -> Result<(), StoreError>;
     /// The default first, then by account name.
-    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError>;
-    /// Whether `user` is active and a member of `account`. If so, neither can
-    /// end before this transaction does.
-    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
-
+    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError> {
+        Ok(self
+            .named_memberships(user)
+            .await?
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect())
+    }
+    /// Read each membership and its account name in one statement.
+    async fn named_memberships(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<(Membership, String)>, StoreError>;
+    /// Discover only the account IDs for ordered rights locking.
+    async fn membership_accounts_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<AccountId>, StoreError>;
+    async fn set_membership_default(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+        value: bool,
+    ) -> Result<(), StoreError>;
     async fn insert_blob_meta(&mut self, meta: &BlobMeta) -> Result<(), StoreError>;
     async fn get_blob_meta(
         &mut self,
@@ -245,11 +304,23 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         &mut self,
         id: IntegrationKeyId,
     ) -> Result<Option<IntegrationKey>, StoreError>;
+    /// The same, and nobody disables it before the end of the transaction.
+    async fn hold_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError>;
     /// Deletes the key with everything that goes with it: its client
     /// secrets, RSA keys, consents, pending authorization requests,
     /// authorization codes and refresh tokens (the schema cascades them).
     /// False if there was none.
     async fn delete_integration_key(&mut self, id: IntegrationKeyId) -> Result<bool, StoreError>;
+    /// Disabling also ends what was opened through the key. Returns whether
+    /// there is such a key.
+    async fn set_integration_key_disabled(
+        &mut self,
+        id: IntegrationKeyId,
+        disabled: bool,
+    ) -> Result<bool, StoreError>;
 
     /// Stores the SHA-256 `hash` of a client secret of `key`. Fails with
     /// `Conflict` if any key already has a secret with that hash.
@@ -327,6 +398,130 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     // Every expiry check in this section reads "valid while `expires_at >
     // now`": at `expires_at` itself a row has expired.
 
+    async fn insert_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        expiry: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    async fn rebind_console_pending(
+        &mut self,
+        request: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    async fn take_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError>;
+    /// Hold the login and its user's status and factor settings until commit.
+    async fn hold_console_login(
+        &mut self,
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError>;
+    async fn delete_console_grant(&mut self, secret: [u8; 32]) -> Result<bool, StoreError>;
+    async fn insert_console_grant(
+        &mut self,
+        secret: [u8; 32],
+        grant: &ConsoleGrant,
+    ) -> Result<(), StoreError>;
+    async fn insert_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        file: &crate::ConsoleUpload,
+    ) -> Result<(), StoreError>;
+    async fn console_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+        consume: bool,
+    ) -> Result<Option<crate::ConsoleUpload>, StoreError>;
+    /// How many files that can still be used the scope of `key` has staged, and
+    /// their bytes.
+    async fn staged_uploads(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<(u64, u64), StoreError>;
+    async fn expire_upload(
+        &mut self,
+        account: AccountId,
+        blob: BlobId,
+        now: OffsetDateTime,
+    ) -> Result<Option<BlobMeta>, StoreError>;
+    async fn console_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<Option<crate::ConsoleReceipt>, StoreError>;
+    async fn save_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        row: &crate::ConsoleReceipt,
+        expires: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn append_console_access(&mut self, event: &ConsoleAccess) -> Result<(), StoreError>;
+    async fn insert_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+        ticket: &ConsoleTicket,
+    ) -> Result<(), StoreError>;
+    /// Spends the ticket. Only one caller gets it, however late it is.
+    async fn take_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+    ) -> Result<Option<ConsoleTicket>, StoreError>;
+    async fn set_visit_step(&mut self, id: Uuid, step: &str) -> Result<(), StoreError>;
+    /// Where the holder of a visit that has ended may go until `deadline`.
+    async fn insert_console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        deadline: OffsetDateTime,
+        redirect: &str,
+    ) -> Result<(), StoreError>;
+    async fn console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, StoreError>;
+    async fn insert_console_visit(&mut self, visit: &ConsoleVisit) -> Result<(), StoreError>;
+    /// Holds the visit, its issuer and its client until commit. `None` also if
+    /// the issuer isn't active or the client is disabled.
+    async fn hold_console_visit(&mut self, id: Uuid) -> Result<Option<ConsoleVisit>, StoreError>;
+    async fn touch_console_visit(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    /// Ends the visit for whoever knows its secret.
+    async fn end_console_visit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+    ) -> Result<Option<ConsoleVisit>, StoreError>;
+    /// Read without locking the child so logout can cascade from the login.
+    async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError>;
+    async fn console_grant(
+        &mut self,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+        lock: bool,
+    ) -> Result<Option<ConsoleGrant>, StoreError>;
+
     /// Stores a validated authorization request, bound to the session whose
     /// ID hashes to `request.session_hash`. Fails with `Conflict` if its
     /// `id_hash` is taken.
@@ -342,12 +537,13 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// Binds the request `id_hash` to the session `new` instead of `old`, in
     /// one statement, for when the session ID changes at login. True if the
     /// request was bound to `old`; false, and nothing changes, otherwise.
-    /// Expiry is not checked here: `take_auth_request` checks it.
+    /// Requires a live request and, for a forced login, a sufficiently recent sign-in.
     async fn rebind_auth_request(
         &mut self,
         id_hash: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
     /// Deletes and returns the request `id_hash`, in one statement, only if
     /// it is bound to `session` and has not expired (`expires_at > now`).
@@ -476,17 +672,22 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopeRow>, StoreError> {
         Ok(self
-            .versioned_envelope(account, id, viewer)
+            .versioned_envelope(account, id, viewer, kind)
             .await?
             .map(|(row, _)| row))
+    }
+    async fn consistent_list(&mut self) -> Result<(), StoreError> {
+        Ok(())
     }
     async fn versioned_envelope(
         &mut self,
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<(EnvelopeRow, u64)>, StoreError>;
     /// Writes every mutable column of `envelope` and adds one to `version`,
     /// only if the envelope is visible and its version is `expected`.
@@ -502,6 +703,8 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         self.update_with_policy(account, viewer, envelope, expected, None)
             .await
     }
+    /// For a change whose time is `last_status_at`. Any other change names its
+    /// time through [`Tx::update_versioned`].
     async fn update_with_policy(
         &mut self,
         account: AccountId,
@@ -509,7 +712,35 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: &EnvelopeRow,
         expected: u64,
         policy: Option<&WorkflowRow>,
+    ) -> Result<bool, StoreError> {
+        self.update_versioned(
+            account,
+            viewer,
+            envelope,
+            expected,
+            policy,
+            Some(envelope.last_status_at),
+        )
+        .await
+    }
+    /// `edited` is the time of the change; the stored one never goes back.
+    /// Only preparation passes None. It still advances the storage version.
+    async fn update_versioned(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+        policy: Option<&WorkflowRow>,
+        edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError>;
+    async fn edit_revision(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+        kind: EnvelopeKind,
+    ) -> Result<Option<u64>, StoreError>;
 
     /// The envelope's recipients by routing order, then recipient ID.
     async fn recipients(
@@ -517,6 +748,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError>;
     /// False if the envelope is not visible. `Conflict` on a repeated
     /// recipient ID in the envelope or a repeated GUID anywhere.
@@ -526,6 +758,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Updates the recipient with the row's recipient ID; its GUID stays. A
     /// new name, address, client user ID or access code hash raises
@@ -541,6 +774,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the recipient with everything of theirs, and the `blob` rows of
     /// their adopted signatures that nothing else refers to. False if there is
@@ -551,37 +785,57 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
-    /// The envelope's documents by order, then document ID.
+    /// The envelope's documents by order, then document ID. A reflow comes
+    /// with its settings only (`document` `None`): see
+    /// [`Tx::document_reflow`].
     async fn documents(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentRow>, StoreError>;
     /// False if the envelope is not visible, or the row's blob or its
     /// source's is not the account's. `Conflict` on a repeated document ID, or on a blob that
-    /// already backs a document (a blob backs at most one).
+    /// already backs a document (a blob backs at most one). A row with a
+    /// reflow needs its resolved document (`Db` error otherwise).
     async fn insert_document(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    /// Points the document with the row's ID at the row's blob and metadata,
-    /// deletes the old `blob` row and returns its meta, in this transaction.
-    /// `None`, and nothing changes, if there is no such document, the
-    /// envelope is not visible or the new blob is not the account's.
-    /// `Conflict` if the new blob already backs a document.
+    /// Moves a document to another place in the envelope's order.
+    async fn order_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        order: u32,
+        kind: EnvelopeKind,
+    ) -> Result<bool, StoreError>;
+    /// Points the document with the row's ID at the row's blob, source,
+    /// reflow and metadata: a row without a source or a reflow clears the
+    /// stored one. Deletes the old `blob` row, and the old source's if the
+    /// row doesn't keep it, and returns their metas (the blob's first), in
+    /// this transaction. `None`, and nothing changes, if there is no such
+    /// document, the envelope is not visible or a new blob is not the
+    /// account's. `Conflict` if the new blob already backs a document. A
+    /// row with a reflow needs its resolved document (`Db` error otherwise).
     async fn replace_document(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
-    ) -> Result<Option<BlobMeta>, StoreError>;
+        kind: EnvelopeKind,
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError>;
     /// Points the document at the PDF it was converted to, the row's blob
     /// and metadata, and keeps the blob and extension it had as its source,
     /// whatever the row's `source` says. No blob is deleted. False, and
@@ -594,17 +848,30 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    /// Deletes the document and its `blob` row and returns the blob's meta,
-    /// in this transaction. `None` if there is no such document or the
-    /// envelope is not visible.
+    /// Deletes the document and its `blob` row, and its source's, and
+    /// returns their metas (the blob's first), in this transaction. `None`
+    /// if there is no such document or the envelope is not visible.
     async fn delete_document(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
-    ) -> Result<Option<BlobMeta>, StoreError>;
+        kind: EnvelopeKind,
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError>;
+    /// The document's reflow settings and resolved document (Plan 2.4).
+    /// `None` if it has none, there is no such document or the envelope is
+    /// not visible.
+    async fn document_reflow(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        kind: EnvelopeKind,
+    ) -> Result<Option<StoredReflow>, StoreError>;
 
     /// The envelope's custom fields by field ID.
     async fn custom_fields(
@@ -612,6 +879,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<CustomFieldRow>, StoreError>;
     /// False if the envelope is not visible. `Conflict` on a repeated field
     /// ID or name in the envelope.
@@ -621,6 +889,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         field: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Updates the field with the row's field ID. False if there is none or
     /// the envelope is not visible. `Conflict` on a name taken in the
@@ -631,6 +900,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         field: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// False if there is no such field or the envelope is not visible.
     async fn delete_custom_field(
@@ -639,6 +909,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         field_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Appends the event to its envelope's chain. False if the envelope is
@@ -648,6 +919,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         event: &AuditEventRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// The envelope's event with the highest `seq`.
     async fn last_audit_event(
@@ -655,6 +927,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<AuditEventRow>, StoreError>;
     /// The envelope's events by `seq`.
     async fn audit_events(
@@ -662,7 +935,53 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError>;
+
+    /// The template's row, if the template is visible to `viewer`.
+    async fn template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+    ) -> Result<Option<TemplateRow>, StoreError>;
+    /// Writes the template's row on create: `name`, `description`, who changed
+    /// it and when. False if the template is not visible.
+    async fn insert_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes the row's `name`, `description`, who changed it and when; never
+    /// `last_used_at`. False if the template is not visible.
+    async fn update_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes only `last_used_at` on use, and never an earlier time than it has. False if hidden or in the recycle bin.
+    async fn use_template(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    /// People still expected to act at the current routing order.
+    async fn next_people(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        ids: &[EnvelopeId],
+    ) -> Result<Vec<(EnvelopeId, String)>, StoreError>;
 
     /// The account's envelopes visible to `viewer` that match `filter`
     /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from
@@ -675,6 +994,15 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         filter: &EnvelopeFilter,
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    /// The account's templates visible to `viewer` that match `filter`, with
+    /// their `template` rows, sorted as `filter` says and then by ID, from
+    /// `filter.start`, at most `filter.count`; and how many match in all.
+    async fn list_templates(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &TemplateFilter,
+    ) -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError>;
 
     // ---------------------------------------------------- consumer disclosure
 
@@ -712,6 +1040,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopePrepRow>, StoreError>;
     /// Writes the envelope's preparation state. False if it is not visible.
     async fn set_envelope_prep(
@@ -720,6 +1049,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// The preparation state of the envelope's documents, by order, then
     /// document ID.
@@ -728,6 +1058,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentPrepRow>, StoreError>;
     /// Writes the preparation state of the document with the row's ID, in
     /// one `UPDATE` of its row (which locks it on PostgreSQL). False if
@@ -741,6 +1072,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &DocumentPrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// The document's stored pages, by page number.
@@ -750,6 +1082,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Vec<PageRow>, StoreError>;
     /// Inside a preparation's transaction (spec §8.2, §9.1): keeps the
     /// stored pages, and their `pageId`s, when their count and sizes (as
@@ -767,6 +1100,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         document_id: u32,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Stores the page list a read derived from `opened_blob` (spec §8.2),
     /// only if that blob is still the document's current one (its working
@@ -781,6 +1115,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// [`InsertPages::BlobNotCurrent`]. Some rows but not all (a list mixed
     /// with one committed meanwhile) is a `Db` error: the caller rolls
     /// back, and no list is stored in part.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_pages_if_none(
         &mut self,
         account: AccountId,
@@ -789,6 +1124,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         document_id: u32,
         opened_blob: BlobId,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError>;
     /// Deletes the document's page list; call it after the `UPDATE` of the
     /// document row. Returns how many pages it deleted.
@@ -798,6 +1134,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError>;
 
     /// The envelope's tabs that match `filter`, by `seq`.
@@ -806,11 +1143,13 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
         filter: &TabFilter,
     ) -> Result<Vec<TabRow>, StoreError>;
     /// The recipient's radio group on `document_id` named `group_name`,
     /// compared byte for byte (SQL `=` under the default collation, never a
     /// case fold).
+    #[allow(clippy::too_many_arguments)]
     async fn find_radio_group(
         &mut self,
         account: AccountId,
@@ -819,6 +1158,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         recipient_id: u32,
         group_name: &str,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError>;
     /// Inserts the tab with the next `seq` of the envelope, whatever the
     /// row says. False if the envelope is not visible, or the row names a
@@ -831,6 +1171,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab: &TabRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Writes the document, position, label, value, flags, order and props
     /// of the tab with the row's `tab_id`; its type, recipient, group,
@@ -848,6 +1189,18 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         tab: &TabRow,
         detach: Detach,
+        kind: EnvelopeKind,
+    ) -> Result<bool, StoreError>;
+    /// Gives a fixed tab another holder. A group's radios are moved one by
+    /// one with it.
+    async fn move_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+        recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the tab (a group with its radios). A tab placed from a
     /// source that leaves no tab placed from it sets the source `deleted`;
@@ -860,6 +1213,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the placed tabs `placed` names (see [`Placed`]) and returns
     /// how many.
@@ -869,6 +1223,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         placed: Placed,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError>;
 
     /// The envelope's anchor sources, by source ID.
@@ -877,6 +1232,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AnchorSourceRow>, StoreError>;
     /// False if the envelope is not visible, or the row names a group that
     /// is not a radio group of the envelope. `Conflict` on a repeated
@@ -887,6 +1243,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         source: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Writes the sent fields (not the anchor) of the source `source_id`
     /// unless it is `deleted`. False otherwise. The tabs placed from it
@@ -898,6 +1255,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         source_id: TabId,
         source: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Sets the `pending` source `source_id` `deleted`; for an anchored
     /// radio, its group goes as `delete_tab` of its last radio would take
@@ -908,6 +1266,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Sets the source's state. A `deleted` source stays deleted: false.
     /// An anchored radio set `absent` takes its group, and with it the
@@ -920,6 +1279,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         source_id: TabId,
         state: SourceState,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// First locks the document row (`FOR UPDATE` on PostgreSQL), then
@@ -936,8 +1296,10 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         document_id: u32,
         derived: Derived,
+        kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError>;
     /// The cached image of `page` of `rendered_blob` at `width` pixels.
+    #[allow(clippy::too_many_arguments)]
     async fn page_image(
         &mut self,
         account: AccountId,
@@ -946,6 +1308,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         rendered_blob: BlobId,
         page: u32,
         width: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError>;
     /// One conditional insert, `ON CONFLICT DO NOTHING`: only if the
     /// row's `rendered_blob_id` is the document's current blob (its
@@ -959,6 +1322,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         image: &PageImageRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Purges the draft `envelope` of the account deleted at `deleted_at`
@@ -997,6 +1361,10 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         blobs: &[(AccountId, BlobId)],
     ) -> Result<HashSet<BlobId>, StoreError>;
 
+    async fn commit_for(self: Box<Self>, held: Held) -> Result<(), StoreError> {
+        self.check_lock(&held.lock)?;
+        self.commit().await
+    }
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
 }
@@ -1009,5 +1377,118 @@ pub async fn store_from_url(url: &str) -> Result<Arc<dyn Store>, StoreError> {
         Some("sqlite") => Ok(Arc::new(sqlite::SqliteStore::open(url).await?)),
         Some("postgres" | "postgresql") => Ok(Arc::new(postgres::PgStore::open(url).await?)),
         _ => Err(StoreError::Db("unsupported store url scheme".into())),
+    }
+}
+
+pub struct ConsoleGrant {
+    pub scope: String,
+    pub session_hash: [u8; 32],
+    pub user_id: UserId,
+    pub account_id: Option<AccountId>,
+    pub expires_at: OffsetDateTime,
+}
+
+/// What an application may open the console for, once.
+pub struct ConsoleTicket {
+    pub issuer: UserId,
+    pub client: IntegrationKeyId,
+    pub account: AccountId,
+    pub kind: String,
+    pub target: Option<EnvelopeId>,
+    /// JSON.
+    pub settings: String,
+    pub return_url: Option<String>,
+    pub expires_at: OffsetDateTime,
+}
+
+/// A browser that came in with a ticket.
+pub struct ConsoleVisit {
+    pub id: Uuid,
+    pub secret_hash: [u8; 32],
+    pub issuer: UserId,
+    pub client: IntegrationKeyId,
+    pub account: AccountId,
+    pub kind: String,
+    pub target: Option<EnvelopeId>,
+    /// JSON.
+    pub settings: String,
+    pub return_url: Option<String>,
+    pub start_step: String,
+    pub current_step: String,
+    pub started_at: OffsetDateTime,
+    pub last_active_at: OffsetDateTime,
+}
+
+impl ConsoleVisit {
+    /// When it ends unless somebody does something in it.
+    pub fn ends_at(&self) -> OffsetDateTime {
+        (self.last_active_at + VISIT_IDLE).min(self.started_at + VISIT_LIMIT)
+    }
+
+    /// The record of its end by time.
+    pub fn timed_out(&self) -> ConsoleAccess {
+        let kinds = ["sender", "edit", "correct", "console"];
+        ConsoleAccess {
+            owner: None,
+            client: Some(self.client),
+            visit_kind: kinds.into_iter().find(|kind| *kind == self.kind),
+            envelope: self.target,
+            affected_ids: vec![],
+            version: None,
+            request_id: None,
+            at: self.ends_at(),
+            kind: "sessionEnd",
+            outcome: "success",
+            actor: Some(self.issuer),
+            account: Some(self.account),
+        }
+    }
+}
+
+/// Without a change that long, a visit is over.
+pub const VISIT_IDLE: time::Duration = time::Duration::minutes(30);
+/// For so long after its end a visit's holder can ask for the way back.
+pub const VISIT_EXIT: time::Duration = time::Duration::minutes(5);
+/// No visit lasts longer, whatever happens in it.
+pub const VISIT_LIMIT: time::Duration = time::Duration::hours(2);
+
+pub struct ReceiptKey {
+    pub actor: UserId,
+    pub account: AccountId,
+    pub scope: String,
+    pub request: String,
+}
+pub struct ConsoleUpload {
+    pub envelope: Option<EnvelopeId>,
+    pub meta: BlobMeta,
+    pub name: String,
+    pub extension: String,
+    pub expires: OffsetDateTime,
+}
+pub struct ConsoleReceipt {
+    pub digest: Vec<u8>,
+    pub kind: String,
+    pub id: String,
+    pub revision: Option<String>,
+}
+pub struct ConsoleAccess {
+    pub owner: Option<UserId>,
+    pub client: Option<IntegrationKeyId>,
+    pub visit_kind: Option<&'static str>,
+    pub envelope: Option<EnvelopeId>,
+    pub affected_ids: Vec<String>,
+    pub version: Option<u64>,
+    pub request_id: Option<String>,
+    pub at: OffsetDateTime,
+    pub kind: &'static str,
+    pub outcome: &'static str,
+    pub actor: Option<UserId>,
+    pub account: Option<AccountId>,
+}
+
+impl ConsoleAccess {
+    fn affected_json(&self) -> Result<String, StoreError> {
+        serde_json::to_string(&self.affected_ids)
+            .map_err(|_| StoreError::Db("invalid affected IDs".into()))
     }
 }

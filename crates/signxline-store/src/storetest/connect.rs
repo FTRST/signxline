@@ -654,16 +654,20 @@ pub(super) async fn converted_document_keeps_its_source(store: Arc<dyn Store>) {
     };
     let mut tx = store.begin().await.unwrap();
     assert!(
-        !tx.store_converted_document(a, &c.team.other(), e, &pdf)
+        !tx.store_converted_document(a, &c.team.other(), e, &pdf, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     assert!(
-        !tx.store_converted_document(AccountId::new(), &v, e, &pdf)
+        !tx.store_converted_document(AccountId::new(), &v, e, &pdf, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
-    assert!(tx.store_converted_document(a, &v, e, &pdf).await.unwrap());
+    assert!(
+        tx.store_converted_document(a, &v, e, &pdf, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     let converted = DocumentRow {
         source: Some(SourceDocument {
             blob_id: c.blob.id,
@@ -672,7 +676,9 @@ pub(super) async fn converted_document_keeps_its_source(store: Arc<dyn Store>) {
         ..pdf.clone()
     };
     assert_eq!(
-        tx.documents(a, &v, e).await.unwrap(),
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&converted)
     );
     let both = [(a, c.blob.id), (a, c.spare.id)];
@@ -681,9 +687,15 @@ pub(super) async fn converted_document_keeps_its_source(store: Arc<dyn Store>) {
     let again = blob_meta(&c.team.account);
     tx.insert_blob_meta(&again).await.unwrap();
     assert!(
-        !tx.store_converted_document(a, &v, e, &document(e, 1, 1, &again))
-            .await
-            .unwrap()
+        !tx.store_converted_document(
+            a,
+            &v,
+            e,
+            &document(e, 1, 1, &again),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
 
     // An envelope sent as it is created stores both at once.
@@ -697,15 +709,30 @@ pub(super) async fn converted_document_keeps_its_source(store: Arc<dyn Store>) {
         ..document(e, 2, 2, &pdf)
     };
     assert!(
-        !tx.insert_document(a, &v, e, &with_source(&original))
-            .await
-            .unwrap(),
+        !tx.insert_document(
+            a,
+            &v,
+            e,
+            &with_source(&original),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         "the source has no blob row"
     );
     tx.insert_blob_meta(&original).await.unwrap();
     let new = with_source(&original);
-    assert!(tx.insert_document(a, &v, e, &new).await.unwrap());
-    assert_eq!(tx.documents(a, &v, e).await.unwrap(), [converted, new]);
+    assert!(
+        tx.insert_document(a, &v, e, &new, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [converted, new]
+    );
 }
 
 /// The clean-up takes the ended Connect jobs along, and no other.

@@ -454,8 +454,14 @@ matching `code-examples-*` scenarios pass.
 
 ### 7.3 Sub-project 3: Accounts and identity
 
-Bring-your-own OIDC (zeroauthy as the reference IdP); users, groups,
-permission profiles, shared access; brands; signing groups; SMS delivery
+Plan 3.2 adds users, invitations, groups, permission profiles and shared
+access through authorizations. See the [spec](../specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](../plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
+
+Plan 3.1 adds bring-your-own OIDC, with zeroauthy as the reference IdP. See the
+[spec](../specs/2026-12-29-signxline-plan-3.1-byo-oidc-design.md) and
+[plan](../plans/2026-12-29-signxline-plan-3.1-byo-oidc.md).
+
+Other work includes brands; signing groups; SMS delivery
 and SMS/phone authentication; account settings, password rules, custom
 fields and tab settings; envelope-level audit events API (`audit_events`
 itself moved to Plan 1.3; sub-project 1 design, §17). Done when the

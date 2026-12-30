@@ -10,6 +10,7 @@
 //! rows, and the rate limits. It depends on `signxline-core` and `signxline-store`, never
 //! on `apps/signxline` or `signxline-pdf`.
 
+pub mod activate;
 mod authorize;
 pub mod bearer;
 pub mod cleanup;
@@ -18,6 +19,7 @@ pub mod clock;
 mod code;
 pub mod code_grant;
 mod consent;
+pub mod console;
 mod csrf;
 pub mod error;
 pub mod host;
@@ -25,6 +27,7 @@ pub mod jwt_grant;
 pub mod limits;
 mod login;
 mod logout;
+pub mod oidc;
 mod pages;
 pub mod password;
 pub mod random;

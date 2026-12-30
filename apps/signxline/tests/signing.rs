@@ -49,12 +49,17 @@ async fn the_clean_up_covers_signing() {
     store.fail_job(job.id, &lease, "died", true).await.unwrap();
 
     let now = OffsetDateTime::now_utc();
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     let mut tx = store.begin().await.unwrap();
-    let rows = tx.recipients(e.account, &anyone, envelope).await.unwrap();
+    let rows = tx
+        .recipients(
+            e.account,
+            &anyone,
+            envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     for (hash, left) in [([1; 32], -1), ([2; 32], 1)] {
         let link = SigningLinkRow {
             token_hash: hash,
@@ -103,13 +108,18 @@ async fn a_worker_finds_a_lost_lock() {
     let made = e.call(Method::POST, "/envelopes", envelope).await;
     let envelope = made["envelopeId"].as_str().unwrap().parse().unwrap();
     let store = &e.app.store;
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     let then = OffsetDateTime::now_utc() - time::Duration::minutes(2);
     let mut tx = store.begin().await.unwrap();
-    let rows = tx.recipients(e.account, &anyone, envelope).await.unwrap();
+    let rows = tx
+        .recipients(
+            e.account,
+            &anyone,
+            envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let link = SigningLinkRow {
         token_hash: [1; 32],
         guid: rows[0].recipient_id_guid,
@@ -140,7 +150,15 @@ async fn a_worker_finds_a_lost_lock() {
     let mut told = 0;
     for _ in 0..100 {
         let mut tx = store.begin().await.unwrap();
-        let trail = tx.audit_events(e.account, &anyone, envelope).await.unwrap();
+        let trail = tx
+            .audit_events(
+                e.account,
+                &anyone,
+                envelope,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap();
         let locked = trail
             .iter()
             .filter(|r| r.record.action == "recipient_locked");
@@ -180,11 +198,16 @@ async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
     store.complete_job(job.id, &lease).await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
-    let rows = tx.recipients(e.account, &anyone, envelope).await.unwrap();
+    let anyone = Viewer::new(UserId::new(), true);
+    let rows = tx
+        .recipients(
+            e.account,
+            &anyone,
+            envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let mail = MailRow {
         notice: None,
         carries_warning: false,
@@ -211,10 +234,7 @@ async fn until_failed(e: &Rest, pool: WorkerPool, envelope: EnvelopeId, mail: Uu
     let stop = CancellationToken::new();
     let run = tokio::spawn(pool.run(stop.clone()));
     let store = &e.app.store;
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     for _ in 0..200 {
         let mut tx = store.begin().await.unwrap();
         let row = tx.mail(mail).await.unwrap().unwrap();
@@ -227,7 +247,15 @@ async fn until_failed(e: &Rest, pool: WorkerPool, envelope: EnvelopeId, mail: Uu
     stop.cancel();
     run.await.unwrap();
     let mut tx = store.begin().await.unwrap();
-    let trail = tx.audit_events(e.account, &anyone, envelope).await.unwrap();
+    let trail = tx
+        .audit_events(
+            e.account,
+            &anyone,
+            envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let actions = trail.into_iter().map(|r| r.record.action);
     actions.filter(|a| a.starts_with("mail_")).collect()
 }

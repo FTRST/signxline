@@ -97,7 +97,8 @@ pub(crate) async fn authorize(
     let expires_at = now
         .checked_add(REQUEST_LIFETIME)
         .ok_or(PageError::ServerError)?;
-    let request_id = random::token();
+    let pre = random::token();
+    let request_id = crate::oidc::request_id(&state, pre.expose());
     let pending = Pending {
         id_hash: random::hash(request_id.expose()),
         key: &key,
@@ -110,7 +111,7 @@ pub(crate) async fn authorize(
     } else {
         CookieKind::Session.read(&headers, state.dev_http)
     };
-    let pre = random::token();
+
     let set_pre = CookieKind::PreLogin
         .set(state.dev_http, &pre)
         .map_err(|e| server_error("cookie", &e))?;
@@ -123,6 +124,7 @@ pub(crate) async fn authorize(
         Binding::PreLogin => {
             let csrf = csrf::token(&state.keyring, pre.expose());
             let page = LoginPage {
+                oidc: state.oidc.as_deref(),
                 key_name: &key.name,
                 request_id: request_id.expose(),
                 csrf: csrf.expose(),
@@ -174,21 +176,24 @@ pub(crate) async fn continue_request(
             request_id,
             csrf: csrf.expose(),
             failed: false,
-            redirect_uri: &flow.request.redirect_uri,
+            redirect_uri: flow.redirect_uri(),
         }
         .render();
     }
-    let covered = match &flow.consent {
-        Some(consent) => flow.request.scopes.is_subset(&consent.scopes),
+    let Some(client) = &flow.client else {
+        return crate::console::issue(state, request_hash, &flow.session).await;
+    };
+    let covered = match &client.consent {
+        Some(consent) => client.request.scopes.is_subset(&consent.scopes),
         None => false,
     };
     if !covered {
         return ConsentPage {
-            key_name: &flow.key.name,
-            scopes: &flow.request.scopes,
+            key_name: &client.key.name,
+            scopes: &client.request.scopes,
             request_id,
             csrf: csrf.expose(),
-            redirect_uri: &flow.request.redirect_uri,
+            redirect_uri: flow.redirect_uri(),
         }
         .render();
     }
@@ -202,10 +207,22 @@ pub(crate) async fn continue_request(
 /// `Debug`: it holds the sealed TOTP secret and the client's `state`.
 pub(crate) struct Flow {
     pub session: LoginSession,
-    pub request: AuthRequest,
-    pub key: IntegrationKey,
+    pub client: Option<ClientFlow>,
     /// The user's sealed TOTP secret; `None` when TOTP is off.
     pub totp: Option<SealedSecret>,
+}
+
+impl Flow {
+    pub fn redirect_uri(&self) -> &str {
+        self.client
+            .as_ref()
+            .map_or(crate::console::HOME, |c| &c.request.redirect_uri)
+    }
+}
+
+pub(crate) struct ClientFlow {
+    pub request: AuthRequest,
+    pub key: IntegrationKey,
     /// The user's consent for the key, if any.
     pub consent: Option<Consent>,
 }
@@ -269,30 +286,40 @@ pub(crate) async fn load_flow(
         tx.commit().await?;
         return Ok(Err(FlowError::Inactive));
     }
-    let Some(request) = tx.get_auth_request(request_hash, session_hash, now).await? else {
-        tx.rollback().await?;
-        return Ok(Err(FlowError::NoRequest));
-    };
-    let key = tx
-        .get_integration_key(request.integration_key_id)
-        .await?
-        .filter(|key| redirect_uri_registered(&key.redirect_uris, &request.redirect_uri));
-    let Some(key) = key else {
-        tx.rollback().await?;
-        return Ok(Err(FlowError::BadKey));
+    let client = if tx.console_pending(request_hash, session_hash, now).await? {
+        None
+    } else {
+        let Some(request) = tx.get_auth_request(request_hash, session_hash, now).await? else {
+            tx.rollback().await?;
+            return Ok(Err(FlowError::NoRequest));
+        };
+        let key = tx
+            .get_integration_key(request.integration_key_id)
+            .await?
+            .filter(|key| {
+                !key.disabled && redirect_uri_registered(&key.redirect_uris, &request.redirect_uri)
+            });
+        let Some(key) = key else {
+            tx.rollback().await?;
+            return Ok(Err(FlowError::BadKey));
+        };
+        let consent = tx.get_consent(session.user_id, key.id).await?;
+        Some(ClientFlow {
+            request,
+            key,
+            consent,
+        })
     };
     let totp = tx
         .get_totp(session.user_id)
         .await?
         .map(|(sealed, _)| sealed);
-    let consent = tx.get_consent(session.user_id, key.id).await?;
+
     tx.rollback().await?;
     Ok(Ok(Flow {
         session,
-        request,
-        key,
+        client,
         totp,
-        consent,
     }))
 }
 
@@ -549,6 +576,7 @@ async fn store_request<'s>(
         None => (random::hash(pre.expose()), Binding::PreLogin),
     };
     tx.insert_auth_request(&AuthRequest {
+        force_login_at: pending.request.force_login.then_some(now),
         id_hash: pending.id_hash,
         session_hash,
         integration_key_id: pending.key.id,
@@ -571,6 +599,7 @@ async fn read_client(
 ) -> Result<(Option<IntegrationKey>, Vec<(Uuid, [u8; 32])>), StoreError> {
     let mut tx = store.begin().await?;
     let key = tx.get_integration_key(id).await?;
+    let key = key.filter(|k| !k.disabled);
     let secrets = if key.is_some() {
         tx.client_secret_hashes(id).await?
     } else {

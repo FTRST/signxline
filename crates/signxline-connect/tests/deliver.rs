@@ -146,6 +146,7 @@ impl Env {
     async fn envelope(&self) -> EnvelopeId {
         let id = EnvelopeId::new();
         let row = EnvelopeRow {
+            kind: signxline_store::EnvelopeKind::Envelope,
             id,
             account_id: self.account.id,
             sender_user_id: self.sender,
@@ -168,10 +169,7 @@ impl Env {
             transform_pdf_fields: false,
         };
         let account = self.account.id;
-        let viewer = Viewer {
-            user: self.sender,
-            admin: false,
-        };
+        let viewer = Viewer::new(self.sender, false);
         let put = self.blobs.put(&self.account, "application/pdf", PDF).await;
         let meta = put.unwrap();
         let document = DocumentRow {
@@ -184,11 +182,20 @@ impl Env {
             size: meta.size,
             sha256: meta.sha256,
             source: None,
+            reflow: None,
         };
         let mut tx = self.store.begin().await.unwrap();
         tx.insert_envelope(account, &row).await.unwrap();
         tx.insert_blob_meta(&meta).await.unwrap();
-        let written = tx.insert_document(account, &viewer, id, &document).await;
+        let written = tx
+            .insert_document(
+                account,
+                &viewer,
+                id,
+                &document,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await;
         assert!(written.unwrap());
         tx.commit().await.unwrap();
         id
@@ -289,7 +296,7 @@ impl Env {
 
     /// Runs the jobs that are due, and those they lead to.
     async fn drain(&self) {
-        let lease = Duration::from_secs(60);
+        let lease = Duration::from_secs(3600);
         loop {
             let kinds = [CONNECT_DELIVER_KIND];
             let jobs = self.store.claim_jobs("w", &kinds, 10, lease).await.unwrap();

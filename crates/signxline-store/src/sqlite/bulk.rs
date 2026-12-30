@@ -76,17 +76,28 @@ impl BulkTx for SqliteTx {
         .await?;
         Ok(())
     }
+    async fn copy_account(&mut self, child: EnvelopeId) -> Result<Option<AccountId>, StoreError> {
+        let account: Option<String> = sqlx::query_scalar(
+            "SELECT account_id FROM bulk_copy WHERE child_id=?1 AND state='queued'",
+        )
+        .bind(child.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        account.as_deref().map(id).transpose()
+    }
     async fn hold_copy(
         &mut self,
+        lock: &crate::RightsLock,
         child: EnvelopeId,
     ) -> Result<Option<(BulkBatch, BulkCopy)>, StoreError> {
+        self.locks.check(lock)?;
         let row = sqlx::query(
             "SELECT b.*, c.child_id, c.state, c.copy, c.error_code, c.settled_at
              FROM bulk_copy c
              JOIN bulk_batch b ON b.id=c.batch_id
-             WHERE c.child_id=?1 AND c.state='queued'",
+             WHERE c.child_id=?1 AND c.account_id=?2 AND b.account_id=c.account_id AND c.state='queued'",
         )
-        .bind(child.to_string())
+        .bind(child.to_string()).bind(lock.account().to_string())
         .fetch_optional(&mut *self.tx)
         .await?;
         row.as_ref()
@@ -177,6 +188,22 @@ impl BulkTx for SqliteTx {
         .fetch_optional(&mut *self.tx)
         .await?
         .is_some())
+    }
+    async fn bulk_origin(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT CASE
+               WHEN EXISTS (SELECT 1 FROM bulk_copy WHERE account_id=?1 AND child_id=?2) THEN 'copy'
+               WHEN EXISTS (SELECT 1 FROM bulk_batch WHERE account_id=?1 AND source_id=?2) THEN 'source'
+             END",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?)
     }
     async fn bulk_queued(&mut self, account: AccountId) -> Result<i64, StoreError> {
         Ok(sqlx::query_scalar(

@@ -66,6 +66,7 @@ pub(crate) struct Input {
     kept: Vec<Vec<u8>>,
     fresh: Fresh,
     head: AuditEventRow,
+    delegated: Vec<String>,
     sender: User,
     documents: Vec<Source>,
     adoptions: Vec<(Uuid, u32, bool, BlobMeta)>,
@@ -77,9 +78,42 @@ async fn owner(tx: &mut dyn Tx, id: EnvelopeId) -> Result<Account> {
     tx.get_account(account).await?.context("unknown account")
 }
 
+pub(crate) async fn progress(
+    tx: &mut dyn Tx,
+    fresh: &Fresh,
+) -> Result<&'static str, crate::ApiError> {
+    let row = &fresh.envelope;
+    if row.status == EnvelopeStatus::Completed {
+        return Ok("completed");
+    }
+    if fresh.failed() {
+        return Ok("operator");
+    }
+    if !fresh.state().all_acted() {
+        return Ok("none");
+    }
+    Ok(
+        match tx
+            .keyed_job(&format!("complete:{}:{}", row.id, row.version))
+            .await
+            .map_err(crate::envelopes::store_error)?
+        {
+            Some((status, _)) if status == "failed" => "operator",
+            Some((status, attempts)) if attempts > 1 || (status == "queued" && attempts > 0) => {
+                "retrying"
+            }
+            _ => "pending",
+        },
+    )
+}
+
 async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>, trial: bool) -> Result<Option<Input>> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
-    ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
+    ensure!(
+        tx.lock_envelope(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+            .await?,
+        "missing envelope"
+    );
     let fresh = Fresh::read(tx, t).await?;
     if fresh.failed() || (!trial && !fresh.state().all_acted()) {
         return Ok(None);
@@ -103,11 +137,19 @@ pub(crate) async fn inputs(
         .get_user(fresh.envelope.sender_user_id)
         .await?
         .context("missing sender")?;
-    let events = tx.audit_events(a, &v, id).await?;
+    let events = tx
+        .audit_events(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await?;
     crate::audit::check_chain(id, &events)?;
+    let mut delegated = vec![];
     let mut views = BTreeMap::new();
     for event in &events {
         let record = &event.record;
+        if record.details.contains_key("principal_id")
+            && let signxline_core::audit::Actor::User { name, .. } = &record.actor
+        {
+            delegated.push(cert::delegated_event(record.at, &record.action, name));
+        }
         if record.action == "view_created"
             && let Some(r) = record.details.get("recipient_id")
             // Whoever has acted can still open a view to read. It says nothing
@@ -131,7 +173,15 @@ pub(crate) async fn inputs(
         .into_iter()
         .next_back()
         .context("empty audit chain")?;
-    fresh.tabs = tx.tabs(a, &v, id, &Default::default()).await?;
+    fresh.tabs = tx
+        .tabs(
+            a,
+            &v,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
+        .await?;
     fresh.tabs.retain(|tab| {
         trial
             || fresh
@@ -149,7 +199,9 @@ pub(crate) async fn inputs(
         }),
         "tab without a document"
     );
-    let prep = tx.document_preps(a, &v, id).await?;
+    let prep = tx
+        .document_preps(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await?;
     ensure!(!fresh.documents.is_empty(), "no documents");
     let mut documents = Vec::new();
     for d in &fresh.documents {
@@ -162,7 +214,15 @@ pub(crate) async fn inputs(
             .get_blob_meta(a, blob)
             .await?
             .context("missing working copy")?;
-        let pages = tx.pages(a, &v, id, d.document_id).await?;
+        let pages = tx
+            .pages(
+                a,
+                &v,
+                id,
+                d.document_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await?;
         ensure!(
             fresh.envelope.status == EnvelopeStatus::Created || !pages.is_empty(),
             "document {} has no pages",
@@ -222,6 +282,7 @@ pub(crate) async fn inputs(
         kept.push(tx.font(&hash).await?.context("missing saved font")?);
     }
     Ok(Input {
+        delegated,
         laid,
         kept,
         fresh,
@@ -272,15 +333,23 @@ pub async fn complete(
             let files = build.files(&input, &projected, &mut blobs).await?;
             let mut tx = state.store.begin().await?;
             let (a, v) = (t.account().id, t.viewer());
-            ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
+            ensure!(
+                tx.lock_envelope(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+                    .await?,
+                "missing envelope"
+            );
             let row = tx
-                .get_envelope(a, id, &v)
+                .get_envelope(a, id, &v, signxline_store::EnvelopeKind::Envelope)
                 .await?
                 .context("missing envelope")?;
             if row.version != input.fresh.envelope.version
                 || tx.workflow(a, id).await? != input.fresh.workflow
                 || tx.load_steps(a, id).await? != input.fresh.steps
-                || tx.last_audit_event(a, &v, id).await?.as_ref() != Some(&input.head)
+                || tx
+                    .last_audit_event(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+                    .await?
+                    .as_ref()
+                    != Some(&input.head)
             {
                 tx.rollback().await?;
                 return Ok(None);
@@ -305,12 +374,16 @@ pub async fn complete(
                 crate::write::set_phase(p, &input.fresh.steps, &change.state)?;
             }
             ensure!(
-                tx.update_with_policy(a, &v, &after, row.version, policy.as_ref())
+                tx.update_versioned(a, &v, &after, row.version, policy.as_ref(), Some(t.now))
                     .await?,
                 "lost envelope"
             );
             for r in recipients(&input.fresh, &change.state)? {
-                ensure!(tx.update_recipient(a, &v, id, &r).await?, "lost recipient");
+                ensure!(
+                    tx.update_recipient(a, &v, id, &r, signxline_store::EnvelopeKind::Envelope)
+                        .await?,
+                    "lost recipient"
+                );
             }
             for meta in &blobs {
                 tx.insert_blob_meta(meta).await?
@@ -318,7 +391,11 @@ pub async fn complete(
             tx.insert_sealed_files(&files).await?;
             let sealed = event(&t, &completed, "files_sealed", hashes(&files))?;
             for e in [&completed, &sealed] {
-                ensure!(tx.append_audit_event(a, &v, e).await?, "audit write failed")
+                ensure!(
+                    tx.append_audit_event(a, &v, e, signxline_store::EnvelopeKind::Envelope)
+                        .await?,
+                    "audit write failed"
+                )
             }
             queue(&mut *tx, &t, &input).await?;
             crate::connect::enqueue(
@@ -395,10 +472,24 @@ pub async fn verify(store: &dyn Store, blobs: &Blobs, id: EnvelopeId) -> Result<
     let mut tx = store.begin().await?;
     let account = owner(&mut *tx, id).await?;
     let viewer = Writer::system(account.clone()).viewer();
-    let events = tx.audit_events(account.id, &viewer, id).await?;
+    let events = tx
+        .audit_events(
+            account.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await?;
     crate::audit::check_chain(id, &events)?;
     let files = tx.sealed_files(id).await?;
-    let docs = tx.documents(account.id, &viewer, id).await?;
+    let docs = tx
+        .documents(
+            account.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await?;
     let sealed = events
         .windows(2)
         .find(|pair| {
@@ -453,6 +544,12 @@ pub fn download_token(ring: &KeyRing, account: &Account, id: Uuid) -> Result<Str
         .encode(hmac::sign(&key, format!("signxline/download/{id}").as_bytes()).as_ref()))
 }
 
+/// Whether they get the completed files by mail. A guest who signed in person
+/// may have given no address.
+pub(crate) fn gets_copy(r: &RecipientRow) -> bool {
+    r.client_user_id.is_none() && !r.email.is_empty()
+}
+
 async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
     let sender = (
         MailTarget::Sender(t.envelope_id),
@@ -465,8 +562,7 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
         .fresh
         .recipients
         .iter()
-        // A guest who signed in person may have given no address.
-        .filter(|r| r.client_user_id.is_none() && !r.email.is_empty())
+        .filter(|r| gets_copy(r))
         .map(|r| {
             (
                 MailTarget::Recipient(r.recipient_id_guid),
@@ -554,6 +650,7 @@ async fn prepare(
         documents: vec![],
         recipients: vec![],
     };
+    facts.times.extend_from_slice(&input.delegated);
     let mut images = Images::new();
     for (id, r, _, meta) in &input.adoptions {
         images.insert((*r, *id), t.state.blobs.get(t.account(), meta).await?);
@@ -1230,6 +1327,7 @@ pub(crate) async fn keep_values(
             t.account().id,
             &t.viewer(),
             t.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
             &Default::default(),
         )
         .await
@@ -1252,9 +1350,15 @@ pub(crate) async fn keep_values(
         if let std::collections::btree_map::Entry::Vacant(entry) = pages.entry(doc) {
             entry.insert(areas(
                 &all,
-                &tx.pages(t.account().id, &t.viewer(), t.envelope_id, doc)
-                    .await
-                    .map_err(store_error)?,
+                &tx.pages(
+                    t.account().id,
+                    &t.viewer(),
+                    t.envelope_id,
+                    doc,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
+                .await
+                .map_err(store_error)?,
             ));
         }
         let items = layout_values(
@@ -1305,6 +1409,9 @@ fn file_error(e: RenderError, document: u32) -> anyhow::Error {
         | RenderFailure::Aborted => ApiError::PdfValidationFailed {
             document_id: document,
         },
+        // A send slot asked for with no account is a fault of the server: a
+        // `503` would invite a retry that can never succeed.
+        RenderFailure::NoAccount => ApiError::Internal,
         _ => ApiError::Busy,
     }
     .into()
@@ -1365,7 +1472,7 @@ async fn charge(
 ) -> Result<(), ApiError> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     let mut prep = tx
-        .envelope_prep(a, &v, id)
+        .envelope_prep(a, &v, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -1374,7 +1481,13 @@ async fn charge(
     };
     let mut budget = Budget { left: left as u64 };
     let all = tx
-        .tabs(a, &v, id, &Default::default())
+        .tabs(
+            a,
+            &v,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
         .await
         .map_err(store_error)?;
     let mut used = std::collections::BTreeSet::new();
@@ -1421,7 +1534,13 @@ pub(crate) async fn save_budget(
     prep: &signxline_store::EnvelopePrepRow,
 ) -> Result<(), ApiError> {
     if !tx
-        .set_envelope_prep(t.account().id, &t.viewer(), t.envelope_id, prep)
+        .set_envelope_prep(
+            t.account().id,
+            &t.viewer(),
+            t.envelope_id,
+            prep,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
     {
@@ -1493,17 +1612,33 @@ async fn trial_input(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(Input, TrialKey
     Ok((input, key))
 }
 
+impl TrialBudget {
+    /// The preparation state the trial computed, with its budget.
+    pub(crate) fn row(&self) -> &signxline_store::EnvelopePrepRow {
+        &self.prep
+    }
+}
+
+/// Whether `tx` holds the state the trial ran on, with the trial's budget
+/// already written in the preparation state: the caller writes that state
+/// once, with the budget (spec §4 of #73). `before` is the budget the caller
+/// read, which it replaced with the trial's. The stored budget must be the
+/// trial's, and the key with `before` as its budget must equal the trial's
+/// key in full, the budget the trial read included (its correction for laid
+/// values depends on it). A `false` writes nothing: the caller puts `before`
+/// back before it runs the trial again, or gives up.
 pub(crate) async fn accept_trial(
     tx: &mut dyn Tx,
     t: &Target<'_>,
     budget: &TrialBudget,
+    before: Option<i64>,
 ) -> Result<bool, ApiError> {
-    let (_, key) = trial_input(tx, t).await?;
-    if key != budget.key {
+    let (_, mut key) = trial_input(tx, t).await?;
+    if key.prep.completion_budget != budget.prep.completion_budget {
         return Ok(false);
     }
-    save_budget(tx, t, &budget.prep).await?;
-    Ok(true)
+    key.prep.completion_budget = before;
+    Ok(key == budget.key)
 }
 
 pub(crate) async fn trial(
@@ -1518,8 +1653,9 @@ pub(crate) async fn trial(
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
     let base = trial_weight(bytes, input.fresh.tabs.len());
-    let workers = t.state.renderer.send_workers().min(input.documents.len());
+    let workers = trial_workers(t.state.renderer.send_workers(), input.documents.len());
     let (width, weight) = trial_reservation(base, workers);
+    let account = t.account().id;
     // The transaction is over, so that waiting here holds nothing up.
     let work = async {
         let _room = TRIALS
@@ -1539,7 +1675,11 @@ pub(crate) async fn trial(
             }
             least.ok_or(ApiError::Internal)
         };
-        crate::render::TRIAL_WIDTH.scope(width, each).await
+        // The trial's children are polled in this task (`trial_documents`),
+        // so each takes its send slot within the account's share.
+        crate::render::TRIAL_WIDTH
+            .scope(width, crate::render::for_account(account, each))
+            .await
     };
     let mut prep = if let Some(end) = deadline {
         let end = end + trial_time(pages) * outcomes.len() as u32;
@@ -1617,6 +1757,13 @@ impl Outcome {
     }
 }
 
+/// How many documents a trial runs at once: no more than one account's share
+/// of the send slots (`send_workers.div_ceil(2)`, #73 §1), the send slots
+/// themselves and the documents, so that [`trial_time`] holds.
+fn trial_workers(send_workers: usize, documents: usize) -> usize {
+    send_workers.div_ceil(2).min(send_workers).min(documents)
+}
+
 /// What the trial adds to the time of a send. Every page is drawn several
 /// times, including in the combined file even when documents run together.
 fn trial_time(pages: usize) -> std::time::Duration {
@@ -1645,6 +1792,83 @@ fn trial_reservation(base: u32, workers: usize) -> (usize, u32) {
         .saturating_sub(1)
         .min(((TRIAL_MIB - base) / FRAME_MIB) as usize);
     (1 + extra, base + FRAME_MIB * extra as u32)
+}
+
+/// What a field of this type gets from the person or the day.
+fn own_value(kind: TabType, r: &RecipientRow, printed: &str) -> String {
+    let mut words = r.name.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    match kind {
+        TabType::FullName => r.name.clone(),
+        TabType::FirstName => first.into(),
+        TabType::LastName => words.next_back().unwrap_or_default().into(),
+        TabType::EmailAddress => r.email.clone(),
+        _ => printed.to_owned(),
+    }
+}
+
+/// Layout reads only the selected item. Copy the other properties once.
+fn choices(tab: &TabRow) -> impl Iterator<Item = TabRow> + '_ {
+    let mut base = tab.clone();
+    base.props.list_items.clear();
+    tab.props.list_items.iter().map(move |item| {
+        let mut sample = base.clone();
+        sample.value = item.value.clone();
+        let mut selected = item.clone();
+        selected.selected = true;
+        sample.props.list_items.push(selected);
+        sample
+    })
+}
+
+/// The fields whose text, as far as it is known before the signing, doesn't
+/// fit even in the smallest size.
+pub(crate) fn unfit(
+    fonts: &Fonts,
+    tabs: &[TabRow],
+    pages: &BTreeMap<u32, Vec<PageRow>>,
+    people: &[RecipientRow],
+    dates: &signxline_store::DateSettings,
+    now: OffsetDateTime,
+) -> Result<Vec<signxline_core::TabId>, ApiError> {
+    let printed = date(dates, now).map_err(|_| ApiError::Internal)?;
+    let places: Areas = pages.values().flat_map(|p| areas(tabs, p)).collect();
+    let mut found = Vec::new();
+    for tab in tabs {
+        let Some(doc) = tab.document_id else { continue };
+        // One off its pages is for the preparation to refuse.
+        if !places.contains_key(&tab.tab_id.0) {
+            continue;
+        }
+        let samples: Vec<TabRow> = match tab.tab_type {
+            TabKind::Radio
+            | TabKind::Tab(
+                TabType::SignHere | TabType::InitialHere | TabType::Checkbox | TabType::RadioGroup,
+            ) => continue,
+            TabKind::Tab(TabType::List) => choices(tab).collect(),
+            TabKind::Tab(
+                kind @ (TabType::FullName
+                | TabType::FirstName
+                | TabType::LastName
+                | TabType::EmailAddress
+                | TabType::DateSigned),
+            ) => {
+                let person = people.iter().find(|r| r.recipient_id == tab.recipient_id);
+                let mut sample = tab.clone();
+                sample.value = own_value(kind, person.ok_or(ApiError::Internal)?, &printed);
+                vec![sample]
+            }
+            TabKind::Tab(_) => vec![tab.clone()],
+        };
+        let fits = |sample: &TabRow| {
+            let rows = std::slice::from_ref(sample);
+            layout_values(rows, doc, &places, &Images::new(), fonts, &[]).is_ok()
+        };
+        if !samples.iter().all(fits) {
+            found.push(tab.tab_id);
+        }
+    }
+    Ok(found)
 }
 
 async fn run_trial(
@@ -1767,15 +1991,7 @@ async fn run_trial(
                 | TabType::EmailAddress
                 | TabType::DateSigned),
             ) => {
-                let mut words = r.name.split_whitespace();
-                let first = words.next().unwrap_or_default();
-                tab.value = match kind {
-                    TabType::FullName => r.name.clone(),
-                    TabType::FirstName => first.into(),
-                    TabType::LastName => words.next_back().unwrap_or_default().into(),
-                    TabType::EmailAddress => r.email.clone(),
-                    _ => printed.clone(),
-                };
+                tab.value = own_value(kind, r, &printed);
                 check(tab).map_err(|_| {
                     // Only echo identifiers. Free-form labels may contain
                     // private text, and the value itself is never returned.
@@ -1796,12 +2012,7 @@ async fn run_trial(
                 })?;
             }
             TabKind::Tab(TabType::List) => {
-                for item in &tab.props.list_items {
-                    let mut sample = tab.clone();
-                    sample.value = item.value.clone();
-                    for i in &mut sample.props.list_items {
-                        i.selected = i.value == item.value;
-                    }
+                for sample in choices(tab) {
                     check(&sample).map_err(|_| invalid(doc))?;
                 }
                 for item in &mut tab.props.list_items {
@@ -1925,6 +2136,37 @@ fn trials_share_the_memory() {
     assert_eq!(trial_weight(200_000, 10), 2);
     assert_eq!(trial_weight(25 << 20, 80), 111);
     assert_eq!(trial_weight(u64::MAX, usize::MAX), TRIAL_MIB);
+}
+
+#[test]
+fn file_error_no_account_is_internal() {
+    let error = |failure| {
+        file_error(RenderError { at: 0, failure }, 3)
+            .downcast::<ApiError>()
+            .expect("an API error")
+    };
+    assert!(matches!(
+        error(RenderFailure::NoAccount),
+        ApiError::Internal
+    ));
+    // The other mappings stay as they were.
+    assert!(matches!(error(RenderFailure::Busy), ApiError::Busy));
+    assert!(matches!(error(RenderFailure::Unavailable), ApiError::Busy));
+    assert!(matches!(
+        error(RenderFailure::Cpu),
+        ApiError::PdfValidationFailed { document_id: 3 }
+    ));
+}
+
+#[test]
+fn trial_width_is_at_most_the_share() {
+    // One account's share of the send slots, rounded up (#73, §1).
+    assert_eq!(trial_workers(2, 3), 1);
+    assert_eq!(trial_workers(1, 3), 1);
+    assert_eq!(trial_workers(4, 3), 2);
+    assert_eq!(trial_workers(5, 10), 3);
+    assert_eq!(trial_workers(4, 1), 1);
+    assert_eq!(trial_workers(0, 3), 0);
 }
 
 #[test]

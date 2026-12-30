@@ -1,0 +1,8 @@
+{
+  "name": "signxline-e2e-test",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22.12" },
+  "scripts": { "test": "node --test" }
+}

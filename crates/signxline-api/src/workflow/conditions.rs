@@ -112,6 +112,23 @@ struct Rule {
     conditions: Vec<Condition>,
 }
 
+/// If all of `when` hold, `signer` acts in the place of the person `slot`.
+#[derive(Serialize)]
+pub(crate) struct Branch<'a> {
+    slot: String,
+    signer: String,
+    when: Vec<Premise<'a>>,
+}
+
+#[derive(Serialize)]
+struct Premise<'a> {
+    person: String,
+    field: &'a str,
+    operator: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
+}
+
 /// Who may sign.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Choice {
@@ -393,6 +410,34 @@ impl Routing {
         let value = serde_json::to_value(self).map_err(|_| ApiError::Internal)?;
         step.rule[RULE] = value;
         Ok(())
+    }
+
+    /// Who signs after which answers, for display.
+    pub(crate) fn branches(&self) -> Vec<Branch<'_>> {
+        let of = |rule: &'_ Rule, c: &'_ Condition| {
+            let mut all = rule.options.iter();
+            all.find(|o| o.label == c.label).map(|o| o.name.clone())
+        };
+        let mut all = Vec::new();
+        for rule in &self.rules {
+            for c in &rule.conditions {
+                all.push(Branch {
+                    slot: self.slot.to_string(),
+                    signer: of(rule, c).unwrap_or_else(|| c.label.clone()),
+                    when: c
+                        .filters
+                        .iter()
+                        .map(|f| Premise {
+                            person: f.recipient.to_string(),
+                            field: &f.label,
+                            operator: &f.operator,
+                            value: f.value.as_deref(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        all
     }
 
     /// Whether a client asks for these same rules again.

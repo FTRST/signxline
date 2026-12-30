@@ -1,0 +1,907 @@
+//! Reading an HTML source into the resolved document (Plan 2.4, spec §4).
+//! What was read is shown through `html()`, the reflowed form.
+use signxline_templates::*;
+
+fn settings() -> HtmlSettings {
+    HtmlSettings {
+        title: "Doc".into(),
+        language: "en".into(),
+        page: Page {
+            size: PageSize::Letter,
+            margin: 72.,
+            font: Font::Serif,
+            font_size: 11.,
+        },
+        remove_empty_tags: Vec::new(),
+    }
+}
+
+fn signer(id: &str, role: &str) -> HtmlRecipient {
+    HtmlRecipient {
+        id: id.into(),
+        role_name: Some(role.into()),
+        signer: true,
+        names: None,
+        roles: None,
+    }
+}
+
+fn read(source: &str) -> Result<HtmlDocument, Problems> {
+    read_html(source, &settings(), &[signer("1", "Signer")], &[])
+}
+
+/// The body of the reflowed HTML of what was read.
+fn shown(source: &str) -> String {
+    let doc = read(source).unwrap_or_else(|e| panic!("{source}: {e:?}"));
+    let out = html(&doc.filled).unwrap();
+    out.strip_prefix("<div lang=\"en\">")
+        .and_then(|s| s.strip_suffix("</div>"))
+        .unwrap_or(&out)
+        .to_owned()
+}
+
+/// The problems' places, codes and texts, joined for `contains`.
+fn problems(r: Result<HtmlDocument, Problems>) -> String {
+    match r {
+        Ok(d) => panic!("read, {} blocks", d.filled.body.len()),
+        Err(p) => p
+            .first
+            .iter()
+            .map(|p| format!("{} {} {}", p.place, p.code.as_str(), p.text))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+fn refused(source: &str, text: &str) {
+    let p = problems(read(source));
+    assert!(p.contains(text), "{source}: {p}");
+}
+
+#[test]
+fn kept_tags() {
+    for t in [
+        "p",
+        "div",
+        "blockquote",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "main",
+        "nav",
+        "aside",
+        "figure",
+        "figcaption",
+        "address",
+        "center",
+        "dl",
+        "dt",
+        "dd",
+    ] {
+        assert_eq!(shown(&format!("<{t}>x</{t}>")), "<p>x</p>", "{t}");
+    }
+    assert_eq!(shown("<pre>a  b\nc</pre>"), "<p>a  b<br>c</p>");
+    for (t, h) in [
+        ("h1", 1),
+        ("h2", 2),
+        ("h3", 3),
+        ("h4", 3),
+        ("h5", 3),
+        ("h6", 3),
+    ] {
+        assert_eq!(shown(&format!("<{t}>x</{t}>")), format!("<h{h}>x</h{h}>"));
+    }
+    for t in ["b", "strong"] {
+        assert_eq!(shown(&format!("<{t}>x</{t}>")), "<p><b>x</b></p>");
+    }
+    for t in ["i", "em"] {
+        assert_eq!(shown(&format!("<{t}>x</{t}>")), "<p><i>x</i></p>");
+    }
+    assert_eq!(shown("<u>x</u>"), "<p><u>x</u></p>");
+    for t in [
+        "span", "a", "abbr", "acronym", "bdi", "big", "cite", "code", "data", "dfn", "font", "ins",
+        "kbd", "label", "mark", "q", "samp", "small", "time", "tt", "var",
+    ] {
+        assert_eq!(
+            shown(&format!("<p>a<{t}>x</{t}>b</p>")),
+            "<p>axb</p>",
+            "{t}"
+        );
+    }
+    assert_eq!(shown("<a href=\"https://x\">link</a>"), "<p>link</p>");
+    assert_eq!(shown("a<br>b<hr>c"), "<p>a<br>b</p><hr><p>c</p>");
+    assert_eq!(shown("a<wbr>b"), "<p>ab</p>");
+    for t in ["ul", "menu", "dir"] {
+        assert_eq!(
+            shown(&format!(
+                "<{t}><li>x</li><li>y<ol><li>z</li></ol></li></{t}>"
+            )),
+            "<ul><li><p>x</p></li><li><p>y</p><ol><li><p>z</p></li></ol></li></ul>",
+            "{t}"
+        );
+    }
+    assert_eq!(
+        shown("<ol start=\"3\" type=\"a\"><li>x</li></ol>"),
+        "<ol start=\"3\" type=\"a\"><li><p>x</p></li></ol>"
+    );
+    assert_eq!(
+        shown(
+            "<table><caption>Cap</caption><colgroup><col></colgroup><thead><tr><th>h</th></tr></thead>\
+             <tbody><tr><td colspan=\"1\">c</td></tr></tbody><tfoot><tr><td>f</td></tr></tfoot></table>"
+        ),
+        "<p>Cap</p><table><tr><th><p>h</p></th></tr><tr><td><p>c</p></td></tr><tr><td><p>f</p></td></tr></table>"
+    );
+}
+
+#[test]
+fn text_as_a_browser_shows_it() {
+    assert_eq!(shown("<p>  a \n\t b  </p>"), "<p>a b</p>");
+    assert_eq!(shown("<p>a <b> b </b> c</p>"), "<p>a <b>b </b>c</p>");
+    assert_eq!(shown("a<div>b</div>c"), "<p>a</p><p>b</p><p>c</p>");
+    assert_eq!(shown("<b><i>x</i></b>"), "<p><b><i>x</i></b></p>");
+    assert_eq!(shown("<p>&lt;b&gt; &amp;</p>"), "<p>&lt;b&gt; &amp;</p>");
+    assert_eq!(shown("<h1>a<p>b</p></h1>"), "<h1>a<br>b</h1>");
+    // An empty list item or cell keeps its place.
+    assert_eq!(shown("<ul><li></li></ul>"), "<ul><li><p></p></li></ul>");
+    // A short row gets an empty cell.
+    assert_eq!(
+        shown("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>"),
+        "<table><tr><td><p>a</p></td><td><p>b</p></td></tr><tr><td><p>c</p></td><td><p></p></td></tr></table>"
+    );
+    let doc = read("<html lang=\"fr\"><p>x</p></html>").unwrap();
+    assert_eq!(doc.filled.language, "fr");
+    assert_eq!(doc.filled.title, "Doc");
+    let doc = read("<html lang=\"not a tag\"><p>x</p></html>").unwrap();
+    assert_eq!(doc.filled.language, "en");
+}
+
+#[test]
+fn refused_tags_named() {
+    for t in ["sub", "sup", "s", "strike", "del", "details", "summary"] {
+        refused(&format!("<p>a<{t}>x</{t}></p>"), &format!("<{t}>"));
+    }
+    for t in [
+        "textarea", "button", "form", "fieldset", "legend", "datalist", "output", "meter",
+        "progress", "map", "ruby", "script", "iframe", "object", "video", "audio", "canvas",
+        "template", "noscript", "marquee",
+    ] {
+        refused(&format!("<p>a<{t}>x</{t}></p>"), &format!("<{t}>"));
+    }
+    for t in ["input", "img", "area", "embed", "keygen"] {
+        refused(&format!("<p>a<{t}></p>"), &format!("<{t}>"));
+    }
+    refused("<select><option>x</option></select>", "<select>");
+    refused("<p><svg><circle/></svg></p>", "<svg>");
+    refused("<p><math><mi>x</mi></math></p>", "<math>");
+    refused("<p>a<x-custom>b</x-custom></p>", "<x-custom>");
+    // The place names the element.
+    refused(
+        "<div><p>a</p><p>b<sup>2</sup></p></div>",
+        "/html[1]/body[1]/div[1]/p[2]/sup[1]",
+    );
+}
+
+#[test]
+fn merged_cells_and_hidden_text_refused() {
+    refused(
+        "<table><tr><td colspan=\"2\">x</td></tr></table>",
+        "colspan other than 1",
+    );
+    refused(
+        "<table><tr><td rowspan=\"3\">x</td></tr></table>",
+        "rowspan other than 1",
+    );
+    for style in [
+        "display:none",
+        "DISPLAY : NONE !important",
+        "display:none ! important",
+        "visibility:hidden!IMPORTANT",
+        "display:/* x */none",
+        "visibility: hidden",
+        "visibility: collapse",
+        "opacity: 0",
+        "font-size: 0px",
+        "content-visibility: hidden",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">x</p>"),
+            "would show text the sender hid",
+        );
+    }
+    for style in [
+        "text-decoration: line-through",
+        "TEXT-DECORATION: underline line-through red",
+        "text-decoration-line: line-through !important",
+        "vertical-align: sub",
+        "vertical-align: SUPER",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">x</p>"),
+            "would change what the text says",
+        );
+    }
+    refused("<p style=\"displ\\61y: none\">x</p>", "escapes");
+    refused("<p hidden>x</p>", "hidden");
+    // Other declarations are dropped, the text kept, and listed.
+    let doc = read("<p style=\"color: red; font-size: 12pt\">x</p>").unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>x</p></div>"
+    );
+    assert!(doc.ignored.contains("style color"), "{:?}", doc.ignored);
+    // The log gets names of a fixed list only, never the sender's text.
+    let doc = read(
+        "<p style=\"secret-x: 1; text-decoration: underline; vertical-align: top\" \
+         class=\"c\" token-abc=\"1\">x</p>",
+    )
+    .unwrap();
+    let ignored: Vec<_> = doc.ignored.iter().map(String::as_str).collect();
+    assert_eq!(
+        ignored,
+        [
+            "class",
+            "other attributes",
+            "style other",
+            "style text-decoration",
+            "style vertical-align"
+        ]
+    );
+}
+
+#[test]
+fn ignored_and_listed() {
+    let doc = read(
+        "<html><head><title>T</title><meta charset=\"utf-8\"><style>p{display:none}</style>\
+         <link rel=\"stylesheet\" href=\"x.css\"></head><body><p class=\"c\" id=\"i\" data-x=\"1\">x</p></body></html>",
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>x</p></div>"
+    );
+    for i in [
+        "<style>", "<title>", "<meta>", "<link>", "class", "id", "data-*",
+    ] {
+        assert!(doc.ignored.contains(i), "{i}: {:?}", doc.ignored);
+    }
+}
+
+#[test]
+fn lists_and_ordering() {
+    refused("<ol reversed><li>x</li></ol>", "reversed");
+    refused("<ol type=\"x\"><li>x</li></ol>", "type \"x\"");
+    refused("<ol start=\"0\"><li>x</li></ol>", "start");
+    refused("<ol start=\"-2\"><li>x</li></ol>", "start");
+    refused(
+        "<ol type=\"i\" start=\"3999\"><li>x</li><li>y</li></ol>",
+        "Roman",
+    );
+    shown("<ol type=\"i\" start=\"3999\"><li>x</li></ol>");
+    refused("<ul>text<li>x</li></ul>", "directly in a list");
+    // Headings, rules and tables stand only at the top, as laid out.
+    refused("<ul><li><h1>x</h1></li></ul>", "can't be inside a list");
+    refused("<ul><li>a<hr>b</li></ul>", "can't be inside a list");
+    refused(
+        "<table><tr><td><table><tr><td>x</td></tr></table></td></tr></table>",
+        "inside a table cell",
+    );
+    refused(
+        "<table><tr><td><h2>x</h2></td></tr></table>",
+        "inside a table cell",
+    );
+    refused("<h1>a<ul><li>b</li></ul></h1>", "inside a heading");
+}
+
+#[test]
+fn remove_empty_tags() {
+    let source = "<p>a</p><p> </p><div><span></span></div>\
+                  <table><tr><td></td><td>x</td></tr></table><ul><li></li><li>y</li></ul>";
+    assert_eq!(
+        shown(source),
+        "<p>a</p><table><tr><td><p></p></td><td><p>x</p></td></tr></table>\
+         <ul><li><p></p></li><li><p>y</p></li></ul>"
+    );
+    let mut s = settings();
+    s.remove_empty_tags = vec!["td".into(), "li".into()];
+    let doc = read_html(source, &s, &[signer("1", "Signer")], &[]).unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>a</p><table><tr><td><p>x</p></td></tr></table><ul><li><p>y</p></li></ul></div>"
+    );
+    // A field is content: its cell stays.
+    let doc = read_html(
+        "<table><tr><td><input data-ds-type=\"text\"></td></tr></table>",
+        &s,
+        &[signer("1", "Signer")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(doc.tabs.len(), 1);
+    s.remove_empty_tags = vec!["span".into()];
+    let p = problems(read_html("<p>a</p>", &s, &[], &[]));
+    assert!(p.contains("removeEmptyTags/0"), "{p}");
+}
+
+#[test]
+fn field_elements() {
+    let two = [signer("1", "Buyer"), signer("2", "Seller")];
+    let doc = read_html(
+        "<p>Item: <input data-ds-type=\"text\" name=\"item\" data-ds-recipient-id=\"1\" title=\"The item\" \
+         value=\"Chair\" readonly maxlength=\"20\" required=\"false\" width=\"120\"></p>\
+         <p><span data-ds-type=\"checkbox\" data-ds-role=\"Seller\" checked></span></p>\
+         <ds-signature data-ds-role=\"Seller\"/> after",
+        &settings(),
+        &two,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>Item: <span data-ds-type=\"text\" data-ds-role=\"Buyer\" data-tab-label=\"item\">The item</span></p>\
+         <p><span data-ds-type=\"checkbox\" data-ds-role=\"Seller\" data-tab-label=\"checkbox_1\"></span></p>\
+         <p><span data-ds-type=\"sign\" data-ds-role=\"Seller\" data-tab-label=\"sign_1\"></span> after</p></div>"
+    );
+    let t = &doc.tabs[0];
+    assert_eq!(
+        (t.spot.as_str(), t.kind, t.recipient_id.as_str()),
+        ("item", SpotKind::Text, "1")
+    );
+    assert_eq!(t.marker, None);
+    let i = &t.input;
+    assert_eq!(i.tab_label.as_deref(), Some("item"));
+    assert_eq!(i.tooltip.as_deref(), Some("The item"));
+    assert_eq!(i.value.as_deref(), Some("Chair"));
+    assert_eq!(i.locked.as_deref(), Some("true"));
+    assert_eq!(i.max_length.as_deref(), Some("20"));
+    assert_eq!(i.required.as_deref(), Some("false"));
+    assert_eq!(doc.tabs[1].input.selected.as_deref(), Some("true"));
+    let Block::Paragraph { content, .. } = &doc.filled.body[0] else {
+        panic!()
+    };
+    let FilledInline::Spot { attrs } = &content[1] else {
+        panic!()
+    };
+    assert_eq!((attrs.width, attrs.required), (Some(120), Some(false)));
+    // The roles are the recipients with fields, in order of first field.
+    let roles: Vec<_> = doc
+        .filled
+        .roles
+        .iter()
+        .map(|r| (&*r.id, &*r.name))
+        .collect();
+    assert_eq!(roles, [("1", "Buyer"), ("2", "Seller")]);
+    // Every kind of the ten.
+    for k in [
+        "sign", "initial", "date", "name", "title", "company", "email", "text", "number",
+        "checkbox",
+    ] {
+        let doc = read(&format!("<span data-ds-type=\"{k}\"></span>")).unwrap();
+        assert_eq!(doc.tabs[0].kind.name(), k);
+    }
+    refused(
+        "<span data-ds-type=\"radioGroup\"></span>",
+        "\"radioGroup\"",
+    );
+    refused("<span data-ds-type=\"list\"></span>", "\"list\"");
+    refused("<span data-ds-type=\"note\"></span>", "\"note\"");
+    refused(
+        "<ds-signature data-ds-type=\"text\"></ds-signature>",
+        "contradicts",
+    );
+}
+
+#[test]
+fn field_recipients() {
+    let two = [signer("1", "Buyer"), signer("2", "Seller")];
+    let read2 = |s: &str| read_html(s, &settings(), &two, &[]);
+    // Neither attribute: the only signer.
+    assert_eq!(
+        read("<ds-signature></ds-signature>").unwrap().tabs[0].recipient_id,
+        "1"
+    );
+    let p = problems(read2("<ds-signature></ds-signature>"));
+    assert!(
+        p.contains("/ds-signature[1]") && p.contains("exactly one signer"),
+        "{p}"
+    );
+    let p = problems(read2(
+        "<ds-signature data-ds-role=\"Buyer\" data-ds-recipient-id=\"1\"></ds-signature>",
+    ));
+    assert!(p.contains("not both"), "{p}");
+    assert!(
+        problems(read2(
+            "<ds-signature data-ds-role=\"Nobody\"></ds-signature>"
+        ))
+        .contains("\"Nobody\"")
+    );
+    assert!(
+        problems(read2(
+            "<ds-signature data-ds-recipient-id=\"9\"></ds-signature>"
+        ))
+        .contains("\"9\"")
+    );
+    let same = [signer("1", "Buyer"), signer("2", "Buyer")];
+    let p = problems(read_html(
+        "<ds-signature data-ds-role=\"Buyer\"></ds-signature>",
+        &settings(),
+        &same,
+        &[],
+    ));
+    assert!(p.contains("Several recipients"), "{p}");
+    let cc = HtmlRecipient {
+        id: "3".into(),
+        role_name: Some("Copy".into()),
+        signer: false,
+        names: None,
+        roles: None,
+    };
+    let p = problems(read_html(
+        "<ds-signature data-ds-role=\"Copy\"></ds-signature>",
+        &settings(),
+        &[signer("1", "Buyer"), cc.clone()],
+        &[],
+    ));
+    assert!(p.contains("doesn't sign"), "{p}");
+    // A copy recipient doesn't count as a signer.
+    let doc = read_html(
+        "<ds-signature></ds-signature>",
+        &settings(),
+        &[cc, signer("1", "B")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(doc.tabs[0].recipient_id, "1");
+}
+
+#[test]
+fn field_attributes() {
+    for a in [
+        "disabled",
+        "pattern=\"x\"",
+        "data-ds-conditional-parent=\"a\"",
+        "data-ds-conditional-value=\"b\"",
+        "data-ds-shared=\"true\"",
+        "data-ds-shared-require-initial=\"true\"",
+    ] {
+        let name = a.split('=').next().unwrap();
+        refused(
+            &format!("<input data-ds-type=\"text\" {a}>"),
+            &format!("attribute {name}"),
+        );
+    }
+    refused(
+        &format!("<input data-ds-type=\"text\" name=\"{}\">", "n".repeat(61)),
+        "name must be",
+    );
+    shown(&format!(
+        "<input data-ds-type=\"text\" name=\"{}\">",
+        "n".repeat(60)
+    ));
+    refused("<input data-ds-type=\"text\" name=\"\">", "name must be");
+    refused(
+        &format!(
+            "<input data-ds-type=\"text\" title=\"{}\">",
+            "t".repeat(201)
+        ),
+        "title must be",
+    );
+    refused("<input data-ds-type=\"text\" width=\"23\">", "width");
+    refused("<input data-ds-type=\"text\" width=\"401\">", "width");
+    shown("<input data-ds-type=\"text\" width=\"24\"><input data-ds-type=\"text\" width=\"400\">");
+    refused(
+        "<input data-ds-type=\"text\" required=\"maybe\">",
+        "required",
+    );
+    refused(
+        "<input data-ds-type=\"text\" style=\"display:none\">",
+        "sender hid",
+    );
+    // Generated labels skip the names in use.
+    let doc =
+        read("<input data-ds-type=\"text\" name=\"text_1\"><input data-ds-type=\"text\">").unwrap();
+    let labels: Vec<_> = doc.tabs.iter().map(|t| t.spot.as_str()).collect();
+    assert_eq!(labels, ["text_1", "text_2"]);
+    refused(
+        "<input data-ds-type=\"text\" name=\"a\"><input data-ds-type=\"date\" name=\"a\">",
+        "Two fields",
+    );
+    // A field can't be in a header row, which repeats on each page.
+    refused(
+        "<table><tr><th><input data-ds-type=\"text\"></th></tr><tr><td>x</td></tr></table>",
+        "header rows",
+    );
+    shown(
+        "<table><tr><th>h</th></tr><tr><th><input data-ds-type=\"text\"></th><td>x</td></tr></table>",
+    );
+}
+
+fn tab(label: &str, anchor: bool) -> MarkerTab {
+    MarkerTab {
+        kind: SpotKind::Text,
+        recipient_id: "1".into(),
+        tab_label: label.into(),
+        anchor,
+        label: Some("Label".into()),
+        required: Some(true),
+        width: Some(100),
+    }
+}
+
+#[test]
+fn markers() {
+    let s = settings();
+    let one = [signer("1", "Signer")];
+    let doc = read_html(
+        "<p>Name: <b>{{\"tabLabel\": \"A\"}}</b> and {{ \"tabLabel\":\"B\" }}. Not {{this}}.</p>",
+        &s,
+        &one,
+        &[tab("A", false), tab("B", true)],
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>Name: <span data-ds-type=\"text\" data-ds-role=\"Signer\" data-tab-label=\"A\">Label</span> and \
+         <span data-ds-type=\"text\" data-ds-role=\"Signer\" data-tab-label=\"B\">Label</span>. Not {{this}}.</p></div>"
+    );
+    let placed: Vec<_> = doc
+        .tabs
+        .iter()
+        .map(|t| (t.spot.as_str(), t.marker))
+        .collect();
+    assert_eq!(placed, [("A", Some(0)), ("B", Some(1))]);
+    // A tab without a marker; with an anchorString the message says why.
+    let p = problems(read_html("<p>x</p>", &s, &one, &[tab("A", false)]));
+    assert!(
+        p.contains("tabs/0 missing") && p.contains("\"A\"") && !p.contains("anchorString"),
+        "{p}"
+    );
+    let p = problems(read_html("<p>x</p>", &s, &one, &[tab("A", true)]));
+    assert!(p.contains("anchorString"), "{p}");
+    let p = problems(read_html("<p>{{\"tabLabel\": \"Z\"}}</p>", &s, &one, &[]));
+    assert!(p.contains("\"Z\"") && p.contains("reference"), "{p}");
+    let p = problems(read_html(
+        "<p>{{\"tabLabel\": \"A\"}}</p>",
+        &s,
+        &one,
+        &[tab("A", false), tab("A", false)],
+    ));
+    assert!(p.contains("Several tabs"), "{p}");
+    let p = problems(read_html(
+        "<p>{{\"tabLabel\": \"A\"}}{{\"tabLabel\": \"A\"}}</p>",
+        &s,
+        &one,
+        &[tab("A", false)],
+    ));
+    assert!(p.contains("more than one marker"), "{p}");
+    let p = problems(read_html(
+        "<p>{{\"tabLabel\": \"A\"</p>",
+        &s,
+        &one,
+        &[tab("A", false)],
+    ));
+    assert!(p.contains("isn't closed"), "{p}");
+    let p = problems(read_html("<p>{{\"tabLabel\": 3}}</p>", &s, &one, &[]));
+    assert!(p.contains("must be"), "{p}");
+    // A generated label doesn't take a marker tab's label.
+    let doc = read_html(
+        "<input data-ds-type=\"text\">{{\"tabLabel\": \"text_1\"}}",
+        &s,
+        &one,
+        &[tab("text_1", false)],
+    )
+    .unwrap();
+    let labels: Vec<_> = doc.tabs.iter().map(|t| t.spot.as_str()).collect();
+    assert_eq!(labels, ["text_2", "text_1"]);
+}
+
+#[test]
+fn limits_just_under_and_over() {
+    // The source: 2 MiB.
+    let fill = |n: usize| format!("<p>{}</p>", "a".repeat(n - 7));
+    shown(&fill(2 * 1024 * 1024));
+    refused(&fill(2 * 1024 * 1024 + 1), "2 MiB");
+    // Nodes: html, head, body and the text, then the breaks.
+    shown(&format!("x{}", "<br>".repeat(20_000 - 4)));
+    refused(&format!("x{}", "<br>".repeat(20_000 - 3)), "20,000 nodes");
+    // Depth: html and body, then the spans.
+    let nest = |n: usize| format!("{}x{}", "<span>".repeat(n), "</span>".repeat(n));
+    shown(&nest(30));
+    refused(&nest(31), "32 deep");
+    // Lists inside lists.
+    let lists = |n: usize| format!("{}x{}", "<ul><li>".repeat(n), "</li></ul>".repeat(n));
+    shown(&lists(6));
+    refused(&lists(7), "six levels");
+    // Fields.
+    shown(&"<input data-ds-type=\"text\">".repeat(1000));
+    refused(
+        &"<input data-ds-type=\"text\">".repeat(1001),
+        "1,000 fields",
+    );
+    // Nothing to show.
+    refused("<!-- x -->", "no text");
+    refused("<p>  </p>", "no text");
+}
+
+#[test]
+fn read_documents_lay_out() {
+    // What the reader makes is what the layout takes.
+    let doc = read(
+        "<h1>T</h1><p>a <b>b</b><br>c <input data-ds-type=\"text\"></p><hr>\
+         <ol type=\"I\"><li>x<ul><li>y</li></ul></li><li></li></ol>\
+         <table><caption>c</caption><tr><th>h</th><th>i</th></tr><tr><td>1</td></tr></table>\
+         <pre>p\nq</pre><ds-signature></ds-signature>",
+    )
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(r.spots.len(), 2);
+}
+
+#[test]
+fn large_sources_stop_the_parser_early() {
+    // The parser spends time in proportion to the depth on each tag, and
+    // sets no limit: the reader stops it, and never recurses down a source.
+    let n = 2 * 1024 * 1024 / 11;
+    refused(
+        &format!("{}x{}", "<div>".repeat(n), "</div>".repeat(n)),
+        "32 deep",
+    );
+    refused(
+        &format!("{}x", "<b>".repeat(2 * 1024 * 1024 / 3 - 1)),
+        "32 deep",
+    );
+    let source = format!(
+        "<div>{}x{}</div>",
+        "<span>".repeat(40),
+        "</span>".repeat(40)
+    );
+    refused(&source, "32 deep");
+    // Tags moved out of a table, each before it.
+    refused(
+        &format!("<table>{}</table>", "<i></i>".repeat(30_000)),
+        "20,000 nodes",
+    );
+}
+
+/// Review round 5: a field is never lost without a word. One on a tag the
+/// reader passes over or on a list's or table's own tags is refused by
+/// name; removing empty tags keeps a field.
+#[test]
+fn fields_never_vanish() {
+    refused(
+        "<ul><li data-ds-type=\"sign\">x</li></ul>",
+        "can't be on <li>",
+    );
+    refused(
+        "<table><tr><td data-ds-type=\"sign\">x</td></tr></table>",
+        "can't be on <td>",
+    );
+    refused(
+        "<table><tr><th data-ds-type=\"text\">x</th><td>y</td></tr></table>",
+        "can't be on <th>",
+    );
+    refused(
+        "<table><tr data-ds-type=\"sign\"><td>x</td></tr></table>",
+        "can't be on <tr>",
+    );
+    refused(
+        "<table><tbody data-ds-type=\"sign\"><tr><td>x</td></tr></tbody></table>",
+        "can't be on <tbody>",
+    );
+    refused(
+        "<table><caption data-ds-type=\"sign\">c</caption><tr><td>x</td></tr></table>",
+        "can't be on <caption>",
+    );
+    refused(
+        "<table><colgroup data-ds-type=\"sign\"></colgroup><tr><td>x</td></tr></table>",
+        "can't be on <colgroup>",
+    );
+    refused(
+        "<ul><style data-ds-type=\"sign\"></style><li>x</li></ul>",
+        "can't be on <style>",
+    );
+    // The field on a cell's own span stays.
+    let doc = read("<table><tr><td><span data-ds-type=\"sign\"></span></td></tr></table>").unwrap();
+    assert_eq!(doc.tabs.len(), 1);
+    let mut s = settings();
+    s.remove_empty_tags = vec!["div".into(), "p".into()];
+    let doc = read_html(
+        "<p>a</p><div data-ds-type=\"sign\"></div><p data-ds-type=\"text\" name=\"t\"></p>",
+        &s,
+        &[signer("1", "Signer")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(doc.tabs.len(), 2);
+    let out = html(&doc.filled).unwrap();
+    assert!(out.contains("data-tab-label=\"t\""), "{out}");
+    assert!(out.contains("data-tab-label=\"sign_1\""), "{out}");
+}
+
+/// Review round 5: what would renumber a list, hide text in a shorthand or
+/// break a limit of the layout is refused by name, not as a layout failure.
+#[test]
+fn layout_limits_named() {
+    refused(
+        "<ol><li value=\"5\">a</li></ol>",
+        "value isn't offered on <li>",
+    );
+    refused(
+        "<ul><li type=\"square\">a</li></ul>",
+        "type isn't offered on <li>",
+    );
+    refused("<p style=\"font: 0 serif\">a</p>", "font: 0 serif");
+    refused(
+        "<p style=\"font: italic 0px/1.2 serif\">a</p>",
+        "would show text",
+    );
+    assert_eq!(
+        shown("<p style=\"font: italic 12px/1.2 serif\">a</p>"),
+        "<p>a</p>"
+    );
+    // A name: 60 characters, and 64 bytes as the layout's field IDs.
+    let field = |name: &str| format!("<p><input data-ds-type=\"text\" name=\"{name}\"></p>");
+    shown(&field(&"\u{3042}".repeat(21)));
+    refused(&field(&"\u{3042}".repeat(22)), "64 bytes");
+    shown(&field(&"a".repeat(60)));
+    refused(&field(&"a".repeat(61)), "1 to 60");
+    let titled = |title: &str| format!("<p><input data-ds-type=\"text\" title=\"{title}\"></p>");
+    shown(&titled(&"t".repeat(200)));
+    refused(&titled(&"t".repeat(201)), "title must be");
+    refused(&titled("a\u{202e}b"), "direction characters");
+    // Tables: 12 columns.
+    let table = |n: usize| format!("<table><tr>{}</tr></table>", "<td>x</td>".repeat(n));
+    shown(&table(12));
+    refused(&table(13), "12 columns");
+    // A marker's tabLabel: 64 bytes.
+    let marked = |label: &str| {
+        read_html(
+            &format!("<p>{{{{\"tabLabel\": \"{label}\"}}}}</p>"),
+            &settings(),
+            &[signer("1", "Signer")],
+            &[tab(label, false)],
+        )
+    };
+    marked(&"m".repeat(64)).unwrap();
+    assert!(problems(marked(&"m".repeat(65))).contains("64 bytes"));
+}
+
+/// PR #124 review, finding 2: an `<li>` (or a table's part) in a heading is
+/// a line of it, never lost.
+#[test]
+fn heading_keeps_every_line() {
+    let out = shown("<h1>Pay $100<li>unless cancelled</li>Today</h1>");
+    assert_eq!(
+        out, "<h1>Pay $100<br>unless cancelled<br>Today</h1>",
+        "{out}"
+    );
+    let out = shown("<h1>Only<li>items</li></h1><p>x</p>");
+    assert_eq!(out, "<h1>Only<br>items</h1><p>x</p>", "{out}");
+    let out = shown("<h2><li>first</li><li>second</li></h2>");
+    assert_eq!(out, "<h2>first<br>second</h2>", "{out}");
+}
+
+/// PR #124 review, finding 3: a field attribute doesn't make a refused tag
+/// acceptable; form controls stay possible as fields.
+#[test]
+fn refused_tags_stay_refused_as_fields() {
+    for tag in [
+        "del", "s", "strike", "sup", "sub", "details", "summary", "img", "ruby",
+    ] {
+        refused(
+            &format!("<p>Pay <{tag} data-ds-type=\"checkbox\">$100</{tag}></p>"),
+            &format!("<{tag}>"),
+        );
+    }
+    refused(
+        "<p>Pay <foo data-ds-type=\"checkbox\">$100</foo></p>",
+        "isn't among the tags",
+    );
+    for tag in ["input", "select", "textarea", "button"] {
+        shown(&format!(
+            "<p>Pay <{tag} data-ds-type=\"checkbox\"></{tag}></p>"
+        ));
+    }
+    shown("<p>Sign <ds-signature></ds-signature></p>");
+}
+
+/// PR #124 review, finding 4: comments are read as CSS reads them, and a
+/// value that can't be read is refused where it could hide text.
+#[test]
+fn styles_read_as_css_reads_them() {
+    for style in [
+        "font-family:'/*';display:none",
+        "font-family:&quot;/*&quot;;display:none",
+        "background:url(/*);display:none",
+        "font-size:calc(0px)",
+        "font-size:var(--x)",
+        "font-size:tiny",
+        "opacity:calc(0)",
+        "font:calc(0px) serif",
+        "display:var(--d)",
+        "visibility:var(--v)",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "The style",
+        );
+    }
+    // A real comment is still dropped, and quoted text isn't a declaration.
+    shown("<p style=\"/* display:none */ color:red\">x</p>");
+    shown("<p style=\"font-family:'a;display:none'\">x</p>");
+    shown("<p style=\"font-size:small;opacity:0.5;font-size:12pt\">x</p>");
+}
+
+/// PR #124 review 2, finding 4: an unquoted `url(…)` takes its quotes as
+/// text, comments count inside brackets, a line break ends a string, and a
+/// style with a quote, comment or bracket never closed can't be read.
+#[test]
+fn styles_are_tokenized_as_css_tokenizes_them() {
+    for style in [
+        "background:url(a'b);display:none",
+        "background:URL( a\"b );display:none",
+        "color:rgb(/*'*/0,0,0);display:none",
+        "background:url('a)b');display:none",
+    ] {
+        refused(
+            &format!(
+                "<p style=\"{}\">Additional fee</p>",
+                style.replace('"', "&quot;")
+            ),
+            "The style display: none",
+        );
+    }
+    // A line break ends a string unclosed.
+    for style in [
+        "font-family:'x\n;display:none",
+        "font-family:'a\nb';color:red",
+        "font-family:&quot;x\r;display:none",
+        "font-family:'x",
+        "color:rgb(0,0,0",
+        "color:red;/* display:none",
+        "background:url(a",
+        "color:rgb(0,0,0];display:none",
+        "color:red)",
+        "grid-area:[a;display:none",
+        "x:{a;display:none",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "never closed",
+        );
+    }
+    // A function whose name ends in "url" isn't a URL, so its quote opens a
+    // string; `url("…")` is a function like any other.
+    refused(
+        "<p style=\"x:myurl(a'b);display:none\">x</p>",
+        "never closed",
+    );
+    // After `#` or `@`, `url` is a hash or an at-keyword: the bracket is an
+    // ordinary one and the quote in it opens a string (PR #124 review 3.2).
+    // The review's examples end in a string never closed, which is refused
+    // on its own; without that end, `display: none` is what is read.
+    for style in [
+        "color:#url(a')');display:none;a:'",
+        "color:@url(a')');display:none;a:'",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "never closed",
+        );
+    }
+    for style in [
+        "color:#url(a')');display:none",
+        "color:@url(a')');display:none",
+        "color:#URL(a')');display:none",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "The style display: none",
+        );
+    }
+    shown("<p style=\"background:url('a;b');color:red\">x</p>");
+    shown("<p style=\"background:url(a/*b*/c);color:red\">x</p>");
+    shown("<p style=\"font-family:'a)b';color:rgb(0,0,0)\">x</p>");
+}

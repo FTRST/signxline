@@ -192,7 +192,12 @@ async fn download_follows_a_replaced_document() {
         let mut tx = store.begin().await.unwrap();
         tx.insert_blob_meta(&meta).await.unwrap();
         let mut doc = tx
-            .documents(account.id, &viewer, id)
+            .documents(
+                account.id,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .remove(0);
@@ -200,12 +205,20 @@ async fn download_follows_a_replaced_document() {
         doc.size = meta.size;
         doc.sha256 = meta.sha256;
         let old = tx
-            .replace_document(account.id, &viewer, id, &doc)
+            .replace_document(
+                account.id,
+                &viewer,
+                id,
+                &doc,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .unwrap();
         tx.commit().await.unwrap();
-        api.blobs.delete(&old).await.unwrap();
+        for old in &old {
+            api.blobs.delete(old).await.unwrap();
+        }
     });
     let path = account_path(e.a.id, &format!("/envelopes/{id}/documents/1"));
     let (status, _, bytes) = e
@@ -324,7 +337,12 @@ async fn documents_put_still_logs_envelope_id_stamping() {
     assert_eq!(envelope["envelopeIdStamping"], "false", "{envelope}");
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();

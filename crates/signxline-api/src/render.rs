@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
+use signxline_core::AccountId;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::ImageRule;
 use signxline_core::tabs::anchor::{AnchorQueryKey, MatchBoxes};
@@ -36,6 +37,26 @@ pub fn downloading() -> bool {
     DOWNLOADING.try_with(|_| ()).is_ok()
 }
 
+tokio::task_local! {
+    /// The account whose work takes a send slot (spec of #73, §1): one
+    /// account holds at most `send_workers.div_ceil(2)` of them. Work
+    /// spawned on another task does not see it.
+    static SEND_ACCOUNT: AccountId;
+}
+
+/// Runs `work` for `account`, so that the send slots it asks for count
+/// against that account's share. `work` goes on the heap once, here: it can
+/// be a whole send or trial, and moving it by value through this wrapper's
+/// futures overflowed a test thread's stack in a debug build.
+pub fn for_account<F: Future>(account: AccountId, work: F) -> impl Future<Output = F::Output> {
+    SEND_ACCOUNT.scope(account, Box::pin(work))
+}
+
+/// The account of the work in hand, where [`for_account`] named one.
+pub fn send_account() -> Option<AccountId> {
+    SEND_ACCOUNT.try_with(|account| *account).ok()
+}
+
 /// All inputs for one file, including a trial at send time.
 pub struct FileJob {
     /// Mark every page of an unsigned own copy.
@@ -55,6 +76,58 @@ pub enum Part {
     },
     /// Already laid out, including the certificate’s own archival metadata.
     Certificate(Vec<u8>),
+}
+
+/// An HTML source to read and lay out in a worker (Plan 2.4 spec §4, §9):
+/// the source as sent, what the document says beside it, the envelope's
+/// recipients and the request's tabs placed by markers.
+pub struct HtmlJob {
+    pub source: Vec<u8>,
+    pub settings: signxline_templates::HtmlSettings,
+    pub recipients: Vec<signxline_templates::HtmlRecipient>,
+    pub tabs: Vec<signxline_templates::MarkerTab>,
+    pub made_at: time::OffsetDateTime,
+}
+
+/// The source's and the settings' sizes only.
+impl fmt::Debug for HtmlJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HtmlJob")
+            .field("source_len", &self.source.len())
+            .field("recipients", &self.recipients.len())
+            .field("tabs", &self.tabs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A read source: the resolved document and its tabs, and the PDF laid out
+/// from it with the place of every spot.
+#[derive(Debug)]
+pub struct HtmlLaid {
+    pub document: signxline_templates::HtmlDocument,
+    pub rendered: signxline_templates::Rendered,
+}
+
+/// What reading an HTML source gave: a document, or the sender's problems
+/// with it (a refusal of the request, never of the server).
+#[derive(Debug)]
+pub enum HtmlRead {
+    Laid(HtmlLaid),
+    Refused(signxline_templates::Problems),
+}
+
+/// A source past [`signxline_templates::MAX_SOURCE`]: refused before any
+/// worker starts.
+pub fn html_too_large(job: &HtmlJob) -> Option<signxline_templates::Problems> {
+    (job.source.len() > signxline_templates::MAX_SOURCE).then(|| {
+        let mut problems = signxline_templates::Problems::default();
+        problems.add(
+            "source",
+            signxline_templates::Code::Limit,
+            "The source exceeds 2 MiB.",
+        );
+        problems
+    })
 }
 
 /// Runs requests on documents, each in a fresh worker.
@@ -91,6 +164,15 @@ pub trait Renderer: Send + Sync {
     /// Rebuild in a fresh process. Compare the returned space with the first
     /// one before sealing this exact buffer.
     async fn verify_file(&self, _job: &FileJob, _bytes: &[u8]) -> Result<Space, RenderError> {
+        Err(RenderError {
+            at: 0,
+            failure: RenderFailure::Unavailable,
+        })
+    }
+
+    /// Reads an HTML source and lays it out, in a fresh worker. The caller
+    /// names the account with [`for_account`], as for a send.
+    async fn read_html(&self, _job: &HtmlJob) -> Result<HtmlRead, RenderError> {
         Err(RenderError {
             at: 0,
             failure: RenderFailure::Unavailable,
@@ -437,6 +519,11 @@ pub enum RenderFailure {
     Unavailable,
     /// No free slot in time.
     Busy,
+    /// A send slot was asked for with no account in scope
+    /// ([`for_account`]), so its share could not be counted. A fault of the
+    /// server, never of the document: refused, never served without the
+    /// limit.
+    NoAccount,
 }
 
 /// For a state whose work opens no document: every request fails.

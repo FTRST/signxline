@@ -347,6 +347,7 @@ async fn read_key(
 ) -> Result<(Option<IntegrationKey>, Vec<RsaPublicKey>), StoreError> {
     let mut tx = store.begin().await?;
     let key = tx.get_integration_key(id).await?;
+    let key = key.filter(|k| !k.disabled);
     let rsa_keys = if key.is_some() {
         tx.rsa_keys(id).await?
     } else {

@@ -163,8 +163,20 @@ pub struct LocalRenderer {
     pub entered: tokio::sync::Notify,
     pub resume: tokio::sync::Notify,
     pub failure: Mutex<Option<RenderFailure>>,
+    /// How many files it was asked for.
+    pub files: std::sync::atomic::AtomicUsize,
     /// Each file of one document waits here, if there is one.
     pub together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// The send slots it reports, if not 2.
+    pub send_slots: Mutex<Option<usize>>,
+    /// HTML reads never answer while set, as a child past its limits.
+    pub html_hangs: std::sync::atomic::AtomicBool,
+    /// HTML reads wait for a slot that never comes free while set.
+    pub html_waits: std::sync::atomic::AtomicBool,
+    /// How many HTML reads it was asked for.
+    pub html_reads: std::sync::atomic::AtomicUsize,
+    /// Changes each HTML read's reply after the wire, as a faulty worker.
+    pub html_tamper: Mutex<Option<fn(&mut signxline_api::render::HtmlLaid)>>,
     log: Log,
 }
 
@@ -200,6 +212,7 @@ impl Renderer for LocalRenderer {
         &self,
         j: &signxline_api::render::FileJob,
     ) -> Result<(Vec<u8>, signxline_api::render::Space), RenderError> {
+        self.files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.gate.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
@@ -254,11 +267,42 @@ impl Renderer for LocalRenderer {
     }
 
     fn send_workers(&self) -> usize {
-        2
+        self.send_slots.lock().unwrap().unwrap_or(2)
     }
 
     fn completion_enabled(&self) -> bool {
         true
+    }
+    /// The child's own reader, in this process ([`convert::read_html`]).
+    async fn read_html(
+        &self,
+        job: &signxline_api::render::HtmlJob,
+    ) -> Result<signxline_api::render::HtmlRead, RenderError> {
+        self.html_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(failure) = self.failure.lock().unwrap().take() {
+            return Err(RenderError { at: 0, failure });
+        }
+        if self.html_hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.html_waits.load(std::sync::atomic::Ordering::SeqCst) {
+            signxline_api::render::waiting_for_slot(std::future::pending::<()>()).await;
+        }
+        let fonts = signxline_fonts::Fonts::load(None).expect("the bundled fonts");
+        // The child sends the read document as JSON: cross the same wire,
+        // so a field the wire drops is dropped here too.
+        Ok(match convert::read_html(job, &fonts) {
+            signxline_api::render::HtmlRead::Laid(mut laid) => {
+                let json = serde_json::to_vec(&laid.document).expect("the read document as JSON");
+                laid.document = serde_json::from_slice(&json).expect("the read document back");
+                if let Some(tamper) = *self.html_tamper.lock().unwrap() {
+                    tamper(&mut laid);
+                }
+                signxline_api::render::HtmlRead::Laid(laid)
+            }
+            refused => refused,
+        })
     }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         signxline_pdf::Document::open(source.to_vec())

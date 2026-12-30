@@ -14,7 +14,7 @@ use signxline_store::BlobConfig;
 
 pub use crate::render::config::RenderConfig;
 pub use crate::seal::SealConfig;
-pub use signxline_api::ApiConfig;
+pub use signxline_api::{ApiConfig, ConsoleConfig};
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
 pub use signxline_mail::EmailConfig;
@@ -47,6 +47,9 @@ pub struct Config {
     /// [`check_render`] checks their ranges; `serve` runs it for every
     /// role, as the worker role starts children too: once at the CLI's
     /// start-up and again in `server::run`.
+    /// The page where senders work.
+    #[serde(default)]
+    pub console: ConsoleConfig,
     #[serde(default)]
     pub render: RenderConfig,
     /// How webhook messages are delivered (Plan 1.7 spec §9).
@@ -64,6 +67,11 @@ pub struct Config {
     /// §5). `serve` needs it ([`signing_config`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<signxline_oauth::oidc::OidcConfig>,
+    /// Public origin for invitation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_url: Option<url::Url>,
     /// The files made of a signed envelope (Plan 1.6 spec §5).
     /// [`App::fonts`](crate::App::fonts) reads it.
     #[serde(default)]
@@ -238,11 +246,14 @@ impl Default for Config {
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
             api: ApiConfig::default(),
+            console: ConsoleConfig::default(),
             render: RenderConfig::default(),
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
             email: None,
             signing: None,
+            oauth_url: None,
+            oidc: None,
             completion: CompletionConfig::default(),
             seal: SealConfig::default(),
         }
@@ -290,7 +301,17 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
     {
         *host = host.to_ascii_lowercase();
     }
+    check_oauth_url(&config)?;
     Ok(config)
+}
+
+fn check_oauth_url(config: &Config) -> Result<(), ConfigError> {
+    if let Some(url) = &config.oauth_url {
+        SigningConfig::new(url.clone())
+            .check(config.server.mode == Mode::Dev)
+            .map_err(|e| ConfigError::Invalid(e.to_string().replace("signing.url", "oauth_url")))?;
+    }
+    Ok(())
 }
 
 /// What `serve` with role `api` or `all` needs beyond what every command
@@ -302,7 +323,9 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 /// the ranges of `api` (`check_api`); `server.tls`, which only `dev`
 /// mode on a loopback address may leave out; and what the worker needs too
 /// ([`check_mail_config`]). One name may be in both host lists.
-pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
+pub fn check_serve_config(
+    config: &Config,
+) -> Result<Option<signxline_oauth::oidc::Oidc>, ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
     check_api(&config.api)?;
@@ -334,6 +357,12 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
                 .into(),
         ));
     }
+    if let Err(origin) = config.console.origins() {
+        return Err(ConfigError::Invalid(format!(
+            "console.frame_ancestors has {origin:?}; it takes exact origins, as \
+             https://app.example.com"
+        )));
+    }
     match config.server.mode {
         _ if config.server.tls.is_some() => {}
         Mode::Prod => {
@@ -352,13 +381,38 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
         }
         Mode::Dev => {}
     }
-    check_mail_config(config)
+    check_mail_config(config)?;
+    oidc_settings(config)
+}
+
+pub(crate) fn oidc_settings(
+    config: &Config,
+) -> Result<Option<signxline_oauth::oidc::Oidc>, ConfigError> {
+    let Some(section) = &config.oidc else {
+        return Ok(None);
+    };
+    let settings = section
+        .check(config.server.mode == Mode::Dev, config.oauth_url.as_ref())
+        .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    if !settings.callback.host_str().is_some_and(|host| {
+        config
+            .hosts
+            .oauth
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(host))
+    }) {
+        return Err(ConfigError::Invalid(
+            "oauth_url must name a host in hosts.oauth when oidc is configured".into(),
+        ));
+    }
+    Ok(Some(settings))
 }
 
 /// `email` and `signing`, which every role of `serve` needs: the API opens the
 /// links, and the worker writes them into the mails it sends.
 pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
     email_config(config)?;
+    check_oauth_url(config)?;
     signing_config(config)?;
     Ok(())
 }
@@ -623,4 +677,14 @@ fn short_form(host: &str) -> Option<&'static str> {
         "a host name holds only ASCII letters, digits, '-', '.', '_' and '~', \
          and an IPv6 address is written in its short form, as [::1]",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn invitation_origin_rejects_paths() {
+    let config = Config {
+        oauth_url: Some("https://localhost:9443/wrong".parse().unwrap()),
+        ..Default::default()
+    };
+    assert!(check_oauth_url(&config).is_err());
 }

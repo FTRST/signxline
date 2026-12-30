@@ -41,6 +41,49 @@ function pair({ signer, second }) {
 }
 
 const SCENARIOS = {
+  24: ({ session }, { profileName }) => read(example('createPermission').createPermission({ ...session, profileName })),
+  25: ({ session }, { profileId, groupId }) => read(example('permissionSetUserGroup').setPermission({
+    ...session, permissionProfileId: profileId, userGroupId: groupId,
+  })),
+  26: ({ session }, { profileId, profileName }) => read(example('permissionChangeSingleSetting').updatePermissionProfile({
+    ...session, selectedId: profileId, profileName,
+  })),
+  27: async ({ session }, { profileId }) => {
+    await example('deletePermission').deletePermission({ ...session, profileId });
+    return { data: {} };
+  },
+  28: async ({ session }, { step, email, userName, accessCode, userId, agentUserId }) => {
+    const shared = example('sharedAccess');
+    if (step === 'invite') return read(shared.createAgent({ ...session, email, userName, activation: accessCode }));
+    if (step === 'list') return read(shared.getEnvelopes({ ...session, userId }));
+    try {
+      await shared.createAuthorization({ ...session, userId, agentUserId });
+      return { data: {} };
+    } catch (error) {
+      const { status, body, data } = error.response ?? {};
+      const errorCode = (body ?? data)?.errorCode;
+      if (errorCode !== 'USER_NOT_FOUND') throw error;
+      return { data: { status, errorCode } };
+    }
+  },
+  22: async ({ session, signer, copy }, { startingView, returnUrl }) =>
+    made(await example('embeddedSending').sendEnvelopeUsingEmbeddedSending({
+      ...session, envelopeArgs: { ...signer, ...copy, startingView, dsReturnUrl: returnUrl, doc2File: DOCX, doc3File: PDF },
+    })),
+  23: async ({ session }, { startingView, returnUrl }) =>
+    made(await example('embeddedConsole').createEmbeddedConsoleView({ ...session, startingView, dsReturnUrl: returnUrl })),
+  // Not an example: signxline's own check of the SDK.
+  settings: async ({ session: { basePath, accessToken, accountId } }, { signDateFormat }) => {
+    const { AccountsApi, ApiClient } = require('docusign-esign');
+    const client = new ApiClient();
+    client.setBasePath(basePath);
+    client.addDefaultHeader('Authorization', `Bearer ${accessToken}`);
+    const accounts = new AccountsApi(client);
+    const before = await accounts.listSettings(accountId);
+    await accounts.updateSettings(accountId, { accountSettingsInformation: before });
+    await accounts.updateSettings(accountId, { accountSettingsInformation: { signDateFormat } });
+    return { data: { before, after: await accounts.listSettings(accountId) } };
+  },
   14: ({ session }, { signer, copy, second, copy2 }) =>
     read(example('bulkSendEnvelope').bulkSendEnvelopes({
       ...session, docFile: PDF, list1: { signer, cc: copy }, list2: { signer: second, cc: copy2 },

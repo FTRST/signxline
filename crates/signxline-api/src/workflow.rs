@@ -161,7 +161,7 @@ fn one_rule(
     )
 }
 
-fn delay(s: &StepRow) -> Option<&Value> {
+pub(crate) fn delay(s: &StepRow) -> Option<&Value> {
     s.rule.get("delay")
 }
 
@@ -187,12 +187,12 @@ fn utc(at: OffsetDateTime) -> Result<String, ApiError> {
     crate::model::date_time(at.to_offset(time::UtcOffset::UTC))
 }
 
-fn schedule(p: &WorkflowRow) -> Option<&Value> {
+pub(crate) fn schedule(p: &WorkflowRow) -> Option<&Value> {
     p.definition.get("scheduledSending")
 }
 
 /// Checked again whenever its clock starts: a planned date may have passed.
-fn deadline(rule: &Value, now: OffsetDateTime) -> Result<i64, ApiError> {
+pub(crate) fn deadline(rule: &Value, now: OffsetDateTime) -> Result<i64, ApiError> {
     end(rule, now, true)
 }
 
@@ -302,7 +302,10 @@ pub(crate) async fn bind(
     steps: &mut [StepRow],
 ) -> Result<(), ApiError> {
     let (a, v, id) = (target.account().id, target.viewer(), target.envelope_id);
-    let rows = tx.recipients(a, &v, id).await.map_err(store_error)?;
+    let rows = tx
+        .recipients(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .map_err(store_error)?;
     let slot = open_slot(steps)?;
     let mut nobody = rows
         .iter()
@@ -314,7 +317,15 @@ pub(crate) async fn bind(
     }
     for step in &mut *steps {
         if let Some(mut routing) = Routing::of(step)? {
-            let tabs = tx.tabs(a, &v, id, &Default::default()).await;
+            let tabs = tx
+                .tabs(
+                    a,
+                    &v,
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                    &Default::default(),
+                )
+                .await;
             routing.bind(step.routing_order, &rows, &tabs.map_err(store_error)?)?;
             routing.store(step)?;
             tx.save_steps(a, id, generation, steps)
@@ -326,7 +337,7 @@ pub(crate) async fn bind(
     Ok(())
 }
 
-fn initial_pause(p: &WorkflowRow) -> bool {
+pub(crate) fn initial_pause(p: &WorkflowRow) -> bool {
     p.definition["initialPause"] == true
 }
 
@@ -353,6 +364,7 @@ pub(crate) fn arm(p: &mut WorkflowRow, now: OffsetDateTime) -> Result<(), ApiErr
 
 pub(crate) fn disarm(p: &mut WorkflowRow) {
     p.phase = "draft".into();
+    p.current_step_id = None;
     p.armed_at = None;
     p.send_due = None;
     p.released_at = None;
@@ -543,7 +555,7 @@ fn schedule_value(p: &WorkflowRow, rule: &Value) -> Result<Value, ApiError> {
     Ok(v)
 }
 
-fn instant(ms: i64) -> Result<String, ApiError> {
+pub(crate) fn instant(ms: i64) -> Result<String, ApiError> {
     let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .map_err(|_| ApiError::Internal)?;
     crate::model::date_time(at)
@@ -884,6 +896,41 @@ pub fn delete_schedule(f: &Fresh) -> Result<Change<()>, ApiError> {
     let mut new = Edit::of(f);
     new.schedule = None;
     edit(f, new, ())
+}
+
+/// Whether a later release wrote something here that this one doesn't know.
+/// The console then changes nothing, as it can't tell what rests on it.
+pub(crate) fn unknown(f: &Fresh) -> bool {
+    let beyond = |v: &Value, known: &[&str]| {
+        v.as_object()
+            .is_none_or(|all| all.keys().any(|k| !known.contains(&k.as_str())))
+    };
+    f.workflow.as_ref().is_some_and(|p| {
+        beyond(
+            &p.definition,
+            &["version", "initialPause", "scheduledSending"],
+        ) || p.notification.as_ref().is_some_and(|n| {
+            let known = [
+                "version",
+                "generation",
+                "defaults",
+                "nothing",
+                "sent",
+                "delay",
+                "frequency",
+                "lifetime",
+                "warning",
+                "explicit",
+                "legacy",
+            ];
+            beyond(n, &known)
+        })
+    }) || f.steps.iter().any(|s| {
+        beyond(
+            &s.rule,
+            &["version", "delay", "routing", "skippedRecipientId"],
+        )
+    })
 }
 
 pub(crate) fn structure_frozen(f: &Fresh) -> bool {

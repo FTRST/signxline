@@ -456,6 +456,12 @@ fn integration_key_commands_roundtrip() {
     let err = fails(&s.cfg, &remove_secret);
     assert!(err.contains("has no secret with id"), "{err}");
 
+    for command in ["disable", "enable"] {
+        ok(&s.cfg, &["integration-key", command, "--key", &key]);
+    }
+    let unknown = IntegrationKeyId::new().to_string();
+    fails(&s.cfg, &["integration-key", "disable", "--key", &unknown]);
+
     // An RSA public key from a PEM file, added and removed.
     let (spki, pem) = public_key(0xa7);
     let pem_path = s.dir.path().join("app.pub");
@@ -1317,4 +1323,142 @@ fn version_prints_crate_version() {
         String::from_utf8(out.stdout).unwrap().trim_end(),
         format!("signxline {}", env!("CARGO_PKG_VERSION"))
     );
+}
+
+fn invitation_setup(origin: &str) -> (Setup, String) {
+    let s = setup();
+    let mut cfg = std::fs::read_to_string(&s.cfg).unwrap();
+    cfg.push_str("hosts:\n  oauth: [auth.example.org]\n");
+    cfg.push_str(origin);
+    std::fs::write(&s.cfg, cfg).unwrap();
+    let id = UserId::new().to_string();
+    let url = format!("sqlite://{}", s.dir.path().join("db.sqlite").display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO invitation(id,account_id,name,email,profile_id,added_at)
+            SELECT $1,account_id,'Guest','guest@example.org',id,$2 FROM permission_profile WHERE account_id=$3 AND builtin='sender'")
+            .bind(&id).bind(OffsetDateTime::UNIX_EPOCH).bind(&s.account).execute(&pool).await.unwrap();
+        pool.close().await;
+    });
+    (s, id)
+}
+
+#[test]
+fn works_without_mail() {
+    let (s, id) = invitation_setup("");
+    let args = ["user", "activate", "--account", &s.account, "--user", &id];
+    let first = ok(&s.cfg, &args);
+    let second = ok(&s.cfg, &args);
+    assert_ne!(first, second);
+    assert!(second.contains("://auth.example.org/oauth/activate#"));
+    s.store(async |store| {
+        let mut tx = store.begin().await.unwrap();
+        for (link, live) in [(first, false), (second, true)] {
+            let token = link.trim().split_once('#').unwrap().1;
+            assert_eq!(token.len(), 43);
+            assert_eq!(
+                tx.invitation(signxline_oauth::random::hash(token))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                live
+            );
+        }
+    });
+}
+
+#[test]
+fn invitation_port_from_config() {
+    let (s, id) = invitation_setup("oauth_url: https://auth.example.org:9443\n");
+    let link = ok(
+        &s.cfg,
+        &["user", "activate", "--account", &s.account, "--user", &id],
+    );
+    assert!(link.starts_with("https://auth.example.org:9443/oauth/activate#"));
+}
+
+#[test]
+fn unlink_ends_sessions() {
+    let s = setup();
+    let user: UserId = s.user.parse().unwrap();
+    let run = |verb: &str, id: &str, success: bool| {
+        let mut args = vec!["user", "identity", verb, "--user", id];
+        if verb == "link" {
+            args.extend(["--subject", "caseSensitive"]);
+        }
+        let out = signxline(&s.cfg).args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("caseSensitive"));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("list", &s.user, true);
+    let lasts = |after: time::Duration| {
+        let at = time::OffsetDateTime::now_utc() + after;
+        s.store(async |store| {
+            let mut tx = store.begin().await.unwrap();
+            let live = tx.take_identity_permit(user, at).await.unwrap();
+            tx.rollback().await.unwrap();
+            live
+        })
+    };
+    let hour = time::Duration::HOUR;
+    run("allow", &s.user, true);
+    assert!(lasts(hour * 24 * 14 - hour) && !lasts(hour * 24 * 14 + hour));
+    let days = [
+        "user", "identity", "allow", "--user", &s.user, "--days", "3",
+    ];
+    ok(&s.cfg, &days);
+    assert!(lasts(hour * 24 * 3 - hour) && !lasts(hour * 24 * 3 + hour));
+    run("link", &s.user, false);
+    run("unlink", &s.user, false);
+    assert!(ok(&s.cfg, &["user", "identity", "allow", "--all"]).contains('1'));
+    std::fs::write(
+        &s.cfg,
+        format!(
+            "{}oidc:\n  issuer: https://issuer.test/\n  client_secret_file: /missing\n",
+            std::fs::read_to_string(&s.cfg).unwrap()
+        ),
+    )
+    .unwrap();
+    for verb in ["list", "allow", "link", "unlink"] {
+        run(verb, &UserId::new().to_string(), false);
+    }
+    run("link", &s.user, true);
+    assert!(run("list", &s.user, true).contains("caseSensitive"));
+    let other = ok(
+        &s.cfg,
+        &[
+            "user",
+            "create",
+            "--email",
+            "other@example.test",
+            "--name",
+            "Other",
+        ],
+    );
+    run("link", other.trim(), false);
+    s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        tx.insert_login_session(&session(user, 1)).await.unwrap();
+        tx.permit_identity(user, OffsetDateTime::now_utc() + Duration::days(1))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    run("unlink", &s.user, true);
+    assert!(!run("list", &s.user, true).contains("caseSensitive"));
+    s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        assert!(
+            !tx.take_identity_permit(user, OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+        );
+        assert_eq!(tx.delete_user_sessions(user).await.unwrap(), 0);
+    });
 }

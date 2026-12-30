@@ -73,11 +73,7 @@ pub(crate) fn failed_id(raw: Option<&str>) -> Option<String> {
     raw.filter(|raw| !raw.is_empty()).map(shown_id)
 }
 
-/// The most recipients, documents or custom fields one request may name in an
-/// operation on an existing envelope; the most recipients and the most custom
-/// fields one envelope may have; and the most documents an operation on an
-/// existing envelope lets it have.
-pub const MAX_ITEMS: usize = 1000;
+pub use signxline_core::envelope::MAX_ITEMS;
 
 /// More than [`MAX_ITEMS`] items are `INVALID_REQUEST_PARAMETER` for the whole
 /// call: each is decided on the state the ones before it left while the write
@@ -244,6 +240,9 @@ pub struct DocumentInput {
     /// §7.3), stored per document on create.
     #[serde(default, deserialize_with = "opt_str_or_num")]
     pub assign_tabs_to_recipient_id: Option<String>,
+    /// An HTML source, or `source: "document"` (Plan 2.4 spec §3).
+    #[serde(default)]
+    pub html_definition: Option<crate::html_definition::DocumentDefinition>,
 }
 
 impl fmt::Debug for DocumentInput {
@@ -262,6 +261,7 @@ impl fmt::Debug for DocumentInput {
                 "assign_tabs_to_recipient_id",
                 &self.assign_tabs_to_recipient_id.as_ref().map(String::len),
             )
+            .field("html_definition", &self.html_definition)
             .finish()
     }
 }

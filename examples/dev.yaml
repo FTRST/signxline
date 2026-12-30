@@ -19,6 +19,8 @@ log:
 hosts:
   oauth: [localhost, 127.0.0.1]
   rest: [localhost, 127.0.0.1]
+# Public sign-in address for invitation links
+oauth_url: http://localhost:8080
 # The address recipients sign at; the links in the mails hold it. `serve` needs
 # it. Outside dev mode it must be https.
 signing:
@@ -36,12 +38,12 @@ signing:
 #   envelope_max_bytes: 104857600  # all documents of an envelope, 100 MiB
 #   draft_retention_days: 30       # a deleted draft is purged after this
 #   default_expiry_days: 120       # 1 to 3650 days from send, or 0 to disable
-#   send_budget_secs: 30           # preparing the documents of one send
+#   send_budget_secs: 30           # preparing the documents of one send; reading a call's HTML documents
 #   sweep_orphans: false           # delete stored objects this database does not know; see README
 # The PDF worker's slots and limits, shown with their defaults. On a system
 # other than Linux, `serve` also needs a setting this file leaves out; see README.
 # render:
-#   send_workers: 2                # children at once for sends and tabs added after a send
+#   send_workers: 2                # children at once for sends, tabs added after a send, HTML reads
 #   job_workers: 1                 # children at once for preparing drafts in the background
 #   image_workers: 2               # children at once for page images
 #   memory_mib: 2048               # address space of each child

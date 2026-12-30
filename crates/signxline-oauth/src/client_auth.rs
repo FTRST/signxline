@@ -215,6 +215,7 @@ async fn read_client(
 ) -> Result<(Option<IntegrationKey>, Vec<(Uuid, [u8; 32])>), StoreError> {
     let mut tx = store.begin().await?;
     let key = tx.get_integration_key(id).await?;
+    let key = key.filter(|k| !k.disabled);
     let secrets = if key.is_some() {
         tx.client_secret_hashes(id).await?
     } else {

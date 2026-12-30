@@ -78,6 +78,7 @@ pub(crate) enum PageError {
     /// The form's CSRF token or its cookie is missing or wrong, or the
     /// session may not post this form yet: `403`.
     Forbidden,
+    NoIdentity,
     /// The pending request or the login session is unknown, bound to
     /// another cookie, or expired: `400`.
     Expired,
@@ -96,7 +97,7 @@ impl PageError {
             PageError::BadRequest | PageError::Expired | PageError::TooManyCodes => {
                 StatusCode::BAD_REQUEST
             }
-            PageError::Forbidden => StatusCode::FORBIDDEN,
+            PageError::NoIdentity | PageError::Forbidden => StatusCode::FORBIDDEN,
             PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -105,6 +106,7 @@ impl PageError {
     fn title(self) -> &'static str {
         match self {
             PageError::BadRequest => "Request not valid",
+            PageError::NoIdentity => "Sign-in refused",
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
@@ -118,6 +120,7 @@ impl PageError {
             PageError::BadRequest => {
                 "This sign-in request cannot be used. Go back to the application and try again."
             }
+            PageError::NoIdentity => "This login has no user here. Ask an administrator for help.",
             PageError::Forbidden => {
                 "This form could not be checked. Go back to the application and start again."
             }
@@ -175,6 +178,7 @@ pub(crate) fn signed_out() -> Response {
 /// The login form of one pending request. Holds the request ID and the CSRF
 /// token, so it has no `Debug`.
 pub(crate) struct LoginPage<'a> {
+    pub oidc: Option<&'a crate::oidc::Oidc>,
     /// The integration key's name, shown to the user.
     pub key_name: &'a str,
     pub request_id: &'a str,
@@ -190,19 +194,31 @@ pub(crate) struct LoginPage<'a> {
 impl LoginPage<'_> {
     /// `200` with the form, posting to `/oauth/login`.
     pub fn render(&self) -> Response {
+        self.render_message(LOGIN_FAILED)
+    }
+    pub(crate) fn render_message(&self, message: &str) -> Response {
         let alert = if self.failed {
             format!(
                 "<p class=\"alert\" role=\"alert\">{}</p>\n",
-                escape(LOGIN_FAILED)
+                escape(message)
             )
         } else {
             String::new()
         };
-        let main = format!(
+        let mut main = format!(
             "<h1>Sign in</h1>\n\
              <p class=\"lead\">to continue to <strong>{key}</strong></p>\n\
-             {alert}\
-             <form method=\"post\" action=\"/oauth/login\">\n\
+             {alert}",
+            key = escape(self.key_name)
+        );
+        if let Some(provider) = self.oidc {
+            main.push_str(&format!(r#"<p><a class="provider" href="/oauth/oidc/start?request_id={}">Continue with {}</a></p>"#,escape(self.request_id),escape(&provider.name)));
+            if !provider.password_login() {
+                return client_page("Sign in", &main, self.redirect_uri);
+            }
+        }
+        main.push_str(&format!(
+            "<form method=\"post\" action=\"/oauth/login\">\n\
              <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
              <label for=\"email\">Email address</label>\n\
@@ -213,11 +229,10 @@ impl LoginPage<'_> {
              autocomplete=\"current-password\" maxlength=\"1024\" required>\n\
              <button type=\"submit\">Sign in</button>\n\
              </form>\n",
-            key = escape(self.key_name),
             request_id = escape(self.request_id),
             csrf = escape(self.csrf),
             email = escape(self.email),
-        );
+        ));
         client_page("Sign in", &main, self.redirect_uri)
     }
 }
@@ -314,9 +329,24 @@ impl ConsentPage<'_> {
 /// `redirect_uri`: its policy's `form-action` names the client's origin
 /// besides `'self'`, or `'self'` only when the origin cannot be named
 /// safely.
+pub(crate) fn invitation(main: &str, script: Option<&str>) -> Response {
+    let mut page = html(StatusCode::OK, document("Account invitation", main), None);
+    if let Some(script) = script {
+        use base64::Engine;
+        use sha2::Digest;
+        let digest = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(script));
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("{CSP_SELF}; script-src 'sha256-{digest}'"))
+        {
+            page.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+    }
+    page
+}
 fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
     let origin = form_origin(redirect_uri);
-    if origin.is_none() {
+    if origin.is_none() && redirect_uri != crate::console::HOME {
         tracing::warn!(
             "the redirect URI has no origin a policy can name; \
              the page allows form-action 'self' only"
@@ -370,7 +400,7 @@ fn html(status: StatusCode, body: String, origin: Option<&str>) -> Response {
 
 /// The `Content-Security-Policy` value; `form-action` adds `origin` when
 /// given. A value that is not a valid header falls back to `'self'` only.
-fn policy(origin: Option<&str>) -> HeaderValue {
+pub(crate) fn policy(origin: Option<&str>) -> HeaderValue {
     let Some(origin) = origin else {
         return HeaderValue::from_static(CSP_SELF);
     };

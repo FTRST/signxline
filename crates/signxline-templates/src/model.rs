@@ -297,6 +297,8 @@ pub enum SpotKind {
     Company,
     Email,
     Text,
+    /// The resolved document only: a native template has no number spot.
+    Number,
     Checkbox,
 }
 

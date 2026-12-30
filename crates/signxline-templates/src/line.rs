@@ -59,6 +59,7 @@ impl SpotKind {
             Self::Name => TabType::FullName,
             Self::Email => TabType::EmailAddress,
             Self::Text => TabType::Text,
+            Self::Number => TabType::Number,
             Self::Checkbox => TabType::Checkbox,
             Self::Company => TabType::Company,
             Self::Title => TabType::Title,

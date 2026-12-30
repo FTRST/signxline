@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use signxline_core::oauth::Scope;
+use signxline_core::password_rules::BrokenRule;
 use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::{PasswordError, RsaKeyError};
 use signxline_store::{
-    Account, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx, User, UserStatus,
+    Account, Builtin, IntegrationKey, Membership, RsaPublicKey, StoreError, Tx, User, UserStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -20,6 +21,8 @@ pub use signxline_oauth::password::verify_password;
 
 #[derive(thiserror::Error, Debug)]
 pub enum AdminError {
+    #[error("{0}")]
+    Identity(&'static str),
     #[error("an account with id {0} already exists")]
     AccountExists(AccountId),
     #[error("a user with email {0} already exists")]
@@ -44,6 +47,11 @@ pub enum AdminError {
     EmailTooLong,
     #[error("the password is over {max} bytes, so it could never sign in", max = signxline_oauth::MAX_PASSWORD_LEN)]
     PasswordTooLong,
+    /// Names the user, never the password.
+    #[error("the password of {user} is refused: {rule}")]
+    WeakPassword { user: String, rule: BrokenRule },
+    #[error("{0}")]
+    PasswordRules(anyhow::Error),
     #[error("integration key {key} does not allow the scope {scope}")]
     ScopeNotAllowed {
         key: IntegrationKeyId,
@@ -78,6 +86,26 @@ pub fn hash_password(password: &Secret) -> Result<Secret, AdminError> {
     Ok(signxline_oauth::password::hash_password(password)?)
 }
 
+/// Checks a new password of `user` against the rules of every account that they
+/// belong to in `tx`. For after the command's memberships.
+pub(crate) async fn check_password(
+    tx: &mut dyn Tx,
+    user: UserId,
+    email: &str,
+    password: &Secret,
+) -> Result<(), AdminError> {
+    let rules = signxline_api::password_rules::password_rules(tx, user).await;
+    for rules in rules.map_err(AdminError::PasswordRules)? {
+        rules
+            .check(password)
+            .map_err(|rule| AdminError::WeakPassword {
+                user: email.to_owned(),
+                rule,
+            })?;
+    }
+    Ok(())
+}
+
 /// A new account with a fresh account key. Returns its ID.
 pub async fn create_account(
     app: &App,
@@ -86,19 +114,58 @@ pub async fn create_account(
 ) -> Result<AccountId, AdminError> {
     let id = id.unwrap_or_else(AccountId::new);
     let mut tx = app.store.begin().await?;
-    if tx.get_account(id).await?.is_some() {
+    if !tx
+        .insert_account(&Account {
+            id,
+            name: name.to_owned(),
+            wrapped_key: app.keys.new_account_key().1,
+            settings: serde_json::json!({}),
+            created_at: OffsetDateTime::now_utc(),
+        })
+        .await?
+    {
         return Err(AdminError::AccountExists(id));
     }
-    tx.upsert_account(&Account {
-        id,
-        name: name.to_owned(),
-        wrapped_key: app.keys.new_account_key().1,
-        settings: serde_json::json!({}),
-        created_at: OffsetDateTime::now_utc(),
-    })
-    .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+/// Finishes a membership that the operator made or named again: an open
+/// invitation to it ends, and the account's audit log tells what changed.
+/// `added` is the profile of a new membership.
+pub(crate) async fn settle_member(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    user: UserId,
+    added: Option<Builtin>,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let (invitation, old) = match tx.settle_invitation(lock, user).await? {
+        Some((id, closed)) => (
+            Some(id),
+            Some(if closed { "Closed" } else { "ActivationSent" }),
+        ),
+        None if added.is_none() => return Ok(()),
+        None => (None, None),
+    };
+    let (action, new) = match added {
+        Some(p) => (
+            "user.add",
+            serde_json::json!({"status": "Active", "profile": p.as_str()}),
+        ),
+        None => ("user.invitation_end", serde_json::json!({"userId": user})),
+    };
+    let change = signxline_store::AccountChange {
+        account_id: lock.account(),
+        at,
+        actor: None,
+        client_ip: None,
+        action: action.into(),
+        details: serde_json::json!({
+            "userId": user, "invitationId": invitation, "old": old, "new": new,
+        }),
+    };
+    tx.audit_directory(lock, &[change]).await
 }
 
 /// A new active user, with an optional password and an optional membership,
@@ -108,14 +175,22 @@ pub async fn create_user_with_password(
     email: &str,
     name: &str,
     password: Option<Secret>,
-    membership: Option<(AccountId, Role)>,
+    membership: Option<(AccountId, Builtin)>,
 ) -> Result<UserId, AdminError> {
     check_email(email)?;
     let password_hash = password.as_ref().map(hash_password).transpose()?;
     let mut tx = app.store.begin().await?;
+    let mut added = None;
+    if let Some((account, role)) = membership {
+        if tx.get_account(account).await?.is_none() {
+            return Err(AdminError::NoAccount(account));
+        }
+        added = Some((tx.change_rights(account).await?, role));
+    }
     if tx.find_user_by_email(email).await?.is_some() {
         return Err(AdminError::UserExists(email.to_owned()));
     }
+    let now = signxline_oauth::Clock::now(&signxline_oauth::SystemClock);
     let id = UserId::new();
     tx.upsert_user(&User {
         id,
@@ -123,20 +198,26 @@ pub async fn create_user_with_password(
         name: name.to_owned(),
         password_hash,
         status: UserStatus::Active,
-        created_at: OffsetDateTime::now_utc(),
+        created_at: now,
     })
     .await?;
     if let Some((account, role)) = membership {
-        if tx.get_account(account).await?.is_none() {
-            return Err(AdminError::NoAccount(account));
-        }
         tx.upsert_membership(&Membership {
             user_id: id,
             account_id: account,
             is_default: true,
-            role,
+            profile: role.into(),
+            status: signxline_store::MemberStatus::Active,
+            added_at: Some(now),
+            closed_at: None,
         })
         .await?;
+    }
+    if let Some(password) = &password {
+        check_password(&mut *tx, id, email, password).await?;
+    }
+    if let Some((lock, role)) = added {
+        settle_member(&mut *tx, &lock, id, Some(role), now).await?;
     }
     tx.commit().await?;
     Ok(id)
@@ -367,6 +448,7 @@ pub async fn create_integration_key(
         redirect_uris,
         allowed_scopes,
         created_at: OffsetDateTime::now_utc(),
+        disabled: false,
     })
     .await?;
     tx.commit().await?;
@@ -392,6 +474,21 @@ pub async fn add_client_secret(
     .await?;
     tx.commit().await?;
     Ok((id, secret))
+}
+
+/// Refuses the key everywhere and ends what was opened through it, or lets it
+/// in again.
+pub async fn set_key_disabled(
+    app: &App,
+    key: IntegrationKeyId,
+    disabled: bool,
+) -> Result<(), AdminError> {
+    let mut tx = app.store.begin().await?;
+    if !tx.set_integration_key_disabled(key, disabled).await? {
+        return Err(AdminError::NoIntegrationKey(key));
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Removes the client secret `secret` of `key`.
@@ -542,6 +639,101 @@ pub async fn disable_totp(app: &App, user: UserId) -> Result<(), AdminError> {
     tx.delete_user_sessions(user).await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub async fn identity(
+    app: &App,
+    command: crate::cli::IdentityCommand,
+) -> Result<String, AdminError> {
+    use crate::cli::IdentityCommand::*;
+    use signxline_oauth::{Clock, SystemClock};
+    let issuer = || {
+        let config = app
+            .config
+            .oidc
+            .as_ref()
+            .ok_or(AdminError::Identity("oidc.issuer is required"))?;
+        config
+            .check_issuer(app.config.server.mode == crate::config::Mode::Dev)
+            .map_err(|_| AdminError::Identity("invalid oidc.issuer"))?;
+        Ok::<_, AdminError>(config.issuer.as_str())
+    };
+    let mut tx = app.store.begin().await?;
+    let mut output = String::new();
+    match command {
+        List { user } => {
+            require_user(&mut *tx, user).await?;
+            for link in tx.identities_of(user).await? {
+                writeln!(
+                    output,
+                    "{:?} {:?} {}",
+                    link.issuer, link.subject, link.linked_at
+                )
+                .unwrap();
+            }
+        }
+        Link { user, subject } => {
+            if !(1..=255).contains(&subject.chars().count()) || subject.contains('\0') {
+                return Err(AdminError::Identity(
+                    "subject needs 1 to 255 characters without NUL",
+                ));
+            }
+            let issuer = issuer()?.to_owned();
+            tx.lock_seed_user(user).await?;
+            require_user(&mut *tx, user).await?;
+            if !tx
+                .insert_identity(&signxline_store::Identity {
+                    issuer,
+                    subject,
+                    user_id: user,
+                    linked_at: SystemClock.now(),
+                })
+                .await?
+            {
+                return Err(AdminError::Identity(
+                    "subject or user already linked at this issuer",
+                ));
+            }
+            tx.revoke_identity_permit(user).await?;
+        }
+        Unlink { user } => {
+            let issuer = issuer()?;
+            tx.lock_seed_user(user).await?;
+            require_user(&mut *tx, user).await?;
+            tx.delete_identity(issuer, user).await?;
+            tx.revoke_identity_permit(user).await?;
+            tx.delete_user_sessions(user).await?;
+        }
+        Allow { user, all, days } => {
+            let until = SystemClock
+                .now()
+                .checked_add(time::Duration::days(days.into()))
+                .ok_or(AdminError::Identity("days out of range"))?;
+            let users = match (user, all) {
+                (Some(id), false) => vec![id],
+                (None, true) => tx.active_identity_users().await?,
+                _ => return Err(AdminError::Identity("choose one of --user or --all")),
+            };
+            let mut count = 0;
+            for id in users {
+                tx.lock_seed_user(id).await?;
+                let record = require_user(&mut *tx, id).await?;
+                if record.status != UserStatus::Active || !tx.identities_of(id).await?.is_empty() {
+                    if all {
+                        continue;
+                    }
+                    return Err(AdminError::Identity(
+                        "requires an active user without an identity",
+                    ));
+                }
+                tx.permit_identity(id, until).await?;
+                count += 1;
+            }
+            writeln!(output, "Users allowed: {count}").unwrap();
+        }
+    }
+    tx.commit().await?;
+    Ok(output)
 }
 
 #[cfg(test)]

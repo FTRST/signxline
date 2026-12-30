@@ -81,6 +81,19 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   to sign are files that people can read and write; a library turns them into
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
   example. The pages for filling in, sending and editing them are Plans 2.3 and 4.3.
+- Plan 2.1 (templates) is built, for the API: templates with documents, roles,
+  tabs and custom fields, and envelopes made from one template or from several
+  (`compositeTemplates`). Sharing templates isn't offered yet.
+- Plan 2.4 (responsive signing) is built: a document sent as HTML
+  (`documents[].htmlDefinition`) becomes a PDF, and a signer can read and sign it
+  as text that fits a phone's screen, with a switch back to the pages. The
+  signing page draws that text itself and never shows the sender's HTML.
+
+- Plan 3.2 adds users, groups, permission profiles and shared access to
+  the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
+- Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
+  codes, types of fields, password rules, and custom fields of the account. There
+  is no page for it yet.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md), for Linux, macOS and Windows. It opens a
@@ -90,6 +103,9 @@ for signature yet, and there is no release of it.
 
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
+
+To try the latest preview with real email on your own machine, follow
+[`e2e-test`](e2e-test/README.md). It needs Docker and Node.
 
 **Releases** of the server are made from the branch `release`
 ([how](docs/server-release.md)). [CHANGELOG.md](CHANGELOG.md) says what works in
@@ -190,7 +206,7 @@ docker compose run --rm -T server user create --email admin@example.test --name 
   `examples/compose.yaml`: SDKs are told `https://` and the name, without a
   port, so clients must reach the server on port 443.
 - For another port on this machine set `SIGNXLINE_PORT`, and the same port in
-  `signing.url` in `examples/compose.config.yaml`: signing works only at that
+  `oauth_url` and `signing.url` in `examples/compose.config.yaml`: signing works only at that
   address, and the links in the emails hold it.
 - `docker compose down` stops everything and keeps the data. With `-v` it
   deletes the database and the documents too.
@@ -212,6 +228,50 @@ command. The health check is `signxline healthcheck`, which asks for `/readyz`;
 a server with the role `worker` listens on nothing, so switch the check off for
 it.
 
+## Account access
+
+For a new membership, `user create --account ID --role ROLE` and the
+seed file's `role` accept `admin`, `sender` and `viewer`. These select
+DS Admin, DS Sender and DS Viewer. A sender can upload and send, including
+in bulk. A viewer can read their own envelopes through the API. Group
+profiles can add rights. Check Everyone as well as custom groups.
+Seeding again can change the default account. It leaves existing profiles
+and membership states alone, including closed memberships. A membership
+made here ends an open invitation to the same address and has an entry in
+the account's audit log.
+
+An admin can see the account's envelopes, invite and close members,
+assign profiles, manage groups and grant shared access through the API.
+An admin cannot set another person's password, change their email address,
+or rename a person who also belongs to another account. The API protects
+the last active admin against closure and loss of admin rights.
+
+If no admin can sign in, use the server CLI with the affected account ID
+and a new address you control. Supply a fresh password on standard input.
+
+```sh
+signxline user create --account "$account" --role admin --name "Recovery Admin" \
+  --email recovery@example.org --password-stdin < recovery-password
+```
+
+This creates an active admin immediately. Sign in with that user through
+your OAuth client. Restore access for a permanent admin before closing
+the recovery membership.
+
+For an open invitation without working mail, use the `userId` returned
+when inviting the person.
+
+```sh
+signxline user activate --account "$account" --user "$invitation_id"
+```
+
+This replaces the link and prints a new one. Deliver it privately. Keep
+it out of logs. The recipient still has to accept within seven days.
+An access code set on the invitation still applies.
+
+People can also sign in with your organisation's OpenID Connect provider, beside
+passwords or instead of them. See [docs/sign-in.md](docs/sign-in.md).
+
 ## Operations notes
 
 - **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
@@ -219,6 +279,11 @@ it.
   answer only on the OAuth hosts (D-0120), the JWT grant accepts only an
   OAuth host as its `aud`, and `base_uri` in `/oauth/userinfo` is
   `https://` and the first REST host. One name may be in both lists.
+- **Invitations.** Set optional `oauth_url` to the public sign-in origin, including any port
+  (for example `https://accounts.example.com:8443`). Use a host in
+  `hosts.oauth`. Invitation mail and `user activate` otherwise use the first
+  OAuth host and, in HTTP development mode, the listener port.
+  The same URL restrictions apply as for `signing.url`.
 - **Signing.** Give signing a host of its own, such as
   `https://sign.example.org`, separate from the API. Route that host to
   the server and keep signing links out of proxy logs. Every role of
@@ -227,6 +292,13 @@ it.
   a loopback address in `dev` mode. The signing pages answer only on its host.
   `link_days` (120) says how long the link in a mail works and
   `session_idle_minutes` (20) when a session without a request ends.
+- **Console in a frame.** Applications can open an envelope for its sender
+  (`POST …/envelopes/{envelopeId}/views/sender`, `edit` or `correct`). A page
+  of yours may show it in a frame only if `console.frame_ancestors` lists the
+  page's exact origin, as `[https://app.example.com]`; the list is empty by
+  default and takes no wildcards. The login and the pages of a whole account
+  are never framed. A browser that blocks partitioned cookies in frames needs
+  the link in a tab of its own.
 - **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which
@@ -257,8 +329,15 @@ it.
   and no environment variable.
 - **Envelope expiry.** New sends expire after 120 days by default. Set
   `api.default_expiry_days` to 1–3650 days or 0 to disable the default.
-  Senders can override it with `notification.expirations`. Changes to the
-  installation setting leave sent envelopes alone.
+  An admin of an account can set another default for it, and senders can
+  override both with `notification.expirations`. No change of a default touches
+  sent envelopes.
+- **Account settings.** The admins of an account change them over the API
+  (`/settings`, `/settings/tabs`, `/settings/password_rules` and `/custom_fields`);
+  the [matrix](docs/compat/matrix.md) lists what works. New passwords have to keep
+  the rules of every account of the user, with at least six characters. The
+  table `account_change` records who changed what. A `date_format` in a seed file
+  overwrites the admin's choice on each run, so leave it out if they should choose.
 - **Planned sends, delays, reminders and deadlines** need a process of role `worker`
   or `all`. While none runs, they wait and are made up for later; a link stops at
   the deadline all the same. Keep the clocks of all hosts in step. If a mail
@@ -268,7 +347,9 @@ it.
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
   (`draft_retention_days`, 30) and how long a send may spend preparing its
-  documents (`send_budget_secs`, 30; more for conversion and completion checks, see below). A request body is read into memory
+  documents (`send_budget_secs`, 30; more for conversion and completion checks, see below). The HTML
+  documents of one call get the same budget for their reading, so a create
+  that also sends can take it twice. A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
   needs, plus 1 MiB, so plan the memory for several at once. Reading its
   JSON can take up to about 800 MB on top with these defaults. A JSON body
@@ -279,8 +360,9 @@ it.
 - **PDF worker.** Every PDF is opened, searched and rendered in a child
   process of the `signxline` binary, one per request, with its own limits.
   The `render` section sets how many children may run at once, in three
-  kinds of slot, each 1 to 64: `send_workers` (2) for sends and for tabs
-  added after a send, `job_workers` (1) for preparing drafts in the
+  kinds of slot, each 1 to 64: `send_workers` (2) for sends, for tabs
+  added after a send and for reading HTML documents (`htmlDefinition`) on a
+  create or a `PUT …/documents`, `job_workers` (1) for preparing drafts in the
   background, and `image_workers` (2) for page images. It also sets each
   child's limits: `memory_mib` (2048, 256 to 65,536) of address space,
   `prepare_cpu_secs` and `prepare_wall_secs` (20 and 30) to prepare one
@@ -288,13 +370,17 @@ it.
   page request, each 1 to 600 seconds. A page request that finds no free
   slot within `image_wall_secs` gets `503`. Before accepting a send the
   server tries completion with the longest values. Documents share the
-  send slots with other requests. The trials of a process share a budget of
+  send slots with other requests. One account holds at most half of the send
+  slots, rounded up (1 with the default of 2): its sends, its tabs added after
+  a send and its trials wait for its own share, so one account cannot hold
+  every slot. The trials of a process share a budget of
   1 GiB, estimated from the sizes of the documents and fields and 256 MiB for
   each additional document in flight. So even with more slots one trial
-  runs at most four documents at once. The
+  runs at most four documents at once, and no more than its account's share. The
   certificate and combined files follow in order. The trial adds 50 ms
   per page (up to 100 s) to the send deadline. Waiting for memory and
-  slots counts towards that deadline. A timeout returns `503`. A process of role
+  slots counts towards that deadline. A timeout while waiting for a slot
+  returns `503`, also for tabs added after a send. A process of role
   `api` has the send and image slots, one of role `worker` the job slots,
   and one of role `all` all three, so the children of one process use at
   most the sum of its slots times `memory_mib`: with the defaults 10 GiB
@@ -338,7 +424,9 @@ it.
   needs Docker 28 or later, documents can still reach what the Docker host
   itself serves. `make test-convert` shows such a set-up. HTML that links to a
   picture or style sheet elsewhere can then not be converted; it must hold them
-  as `data:` URIs. `convert` also sets the time per document (`timeout_secs`,
+  as `data:` URIs. Set `convert.gotenberg_version` to its version, in any
+  form, and change it when you upgrade Gotenberg: drafts are then converted
+  again, not sent with pages the old version made. `convert` also sets the time per document (`timeout_secs`,
   30) and the largest PDF taken (`max_output_bytes`, 50 MiB). For more time per
   document raise Gotenberg's own `--api-timeout` (30 s) and
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document
@@ -449,7 +537,12 @@ it.
   authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
-- **Upgrades.** Back up the database and the blobs. Run the new version's
+- **Upgrading to permission profiles.** Allow a short outage. Back up the
+  database and blobs. Stop all servers, schedulers and workers before
+  running the new `signxline migrate` once. Start only the new binaries.
+  Older processes cannot enforce closure or viewer restrictions. Existing
+  memberships start active. Admins become DS Admin and senders DS Sender.
+- **Upgrades in general.** Back up the database and the blobs. Run the new version's
   `signxline migrate` once, then replace the servers one after the other. Old
   servers go on working meanwhile, and may restart, unless the changelog says
   that all of them must be stopped. Then stop them before `migrate`, those with
@@ -504,6 +597,8 @@ veraPDF's PDF/A-2b check. The log records the other results.
 - [docs/compat/decisions.md](docs/compat/decisions.md): how undocumented
   behaviour is resolved.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
+- [docs/sign-in.md](docs/sign-in.md): signing in with your organisation's
+  login provider.
 - [apps/desktop/README.md](apps/desktop/README.md): building and changing the
   desktop app.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.

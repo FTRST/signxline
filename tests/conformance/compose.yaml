@@ -88,6 +88,25 @@ services:
       - ./lib/mail.mjs:/browser/mail.mjs:ro,z
       - data:/data:ro
 
+  identity:
+    <<: *limits
+    profiles: [identity]
+    image: ${RUN_IDENTITY_IMAGE:-none}
+    read_only: true
+    tmpfs: [/data:mode=1777, /tmp:mode=1777]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "443"
+    environment:
+      ZEROAUTHY_CONFIG: /provider/config.yaml
+      ZEROAUTHY_SERVER__LISTEN: ":443"
+      ZEROAUTHY_STORAGE__DSN: sqlite:///data/identity.db
+      ZEROAUTHY_STORAGE__AUTO_MIGRATE: "true"
+    volumes:
+      - ${RUN_DIR}/provider:/provider:ro,z
+    networks:
+      examples:
+        aliases: [login.example.test]
+
   tsa:
     <<: *limits
     image: ${RUN_SIGNER_IMAGE}

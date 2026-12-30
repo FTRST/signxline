@@ -125,3 +125,14 @@ button {
 p {
   overflow-wrap: anywhere;
 }
+/* Provider links */
+a.provider {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+}
+
+a.provider:focus {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

@@ -35,7 +35,7 @@ export function link(mail, address, completed = false) {
 }
 
 // One US Letter page with known positions and two lines in reading order.
-function document() {
+export function document() {
   const stream = "BT /F1 16 Tf 72 740 Td (First clause) Tj 0 -26 Td (Second clause) Tj ET\n";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
@@ -71,7 +71,7 @@ function assertion(kid, privateKey) {
  * @param {number} idle
  * @param {(ready: () => boolean | Promise<boolean>) => Promise<void>} waitFor
  */
-export async function start(idle, waitFor) {
+export async function start(idle, waitFor, login = "password") {
   const cwd = mkdtempSync(resolve(".signing-"));
   const binary = resolve(process.env.SIGNXLINE_BIN ?? "../../target/debug/signxline");
   // Never let a developer's database or SMTP settings override the test config.
@@ -101,6 +101,15 @@ export async function start(idle, waitFor) {
     writeFileSync(join(cwd, "data/master.key"), run("keys", "generate-master"), { mode: 0o600 });
     run("dev", "certs", "--out", "certs");
     writeFileSync(join(cwd, "dev.yaml"), `
+${login === "password" ? "" : `
+oauth_url: ${origin}
+oidc:
+  issuer: https://provider.example
+  client_id: example
+  client_secret: example
+  name: "Example & Co"
+  password_login: ${login === "both"}
+`}
 seal: ${JSON.stringify({ tsa_url: process.env.VALIDATOR_TSA, tsa_ca_file: process.env.VALIDATOR_CA })}
 server:
   listen: 127.0.0.1:${port}
@@ -125,6 +134,8 @@ hosts:
 signing:
   url: ${origin}
   session_idle_minutes: ${idle}
+console:
+  frame_ancestors: ["${new URL(parent).origin}"]
 limits:
   access_code_per_minute: 100
 email:
@@ -162,8 +173,12 @@ email:
     }
     await call("PUT", "/consumer_disclosure/en", { esignAgreement: "I agree to sign these documents electronically." });
 
-    /** @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean}} [options] */
-    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false } = {}) {
+    /**
+     * `html`: document 1 is made from this HTML (Plan 2.4) and carries the
+     * fields itself; the signers get no positioned fields on it.
+     * @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean, html?: string}} [options]
+     */
+    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false, html = undefined } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
@@ -171,7 +186,7 @@ email:
         return {
           recipientId: number, routingOrder: String(firstOrder + index), name: "Test Signer", email: id + number + "@example.test",
           accessCode, clientUserId: embedded ? "42" : undefined,
-          tabs: {
+          tabs: html !== undefined ? undefined : {
             signHereTabs: [{ ...at, yPosition: String(210 + index * 140), tabLabel: "Mark" + number }],
             textTabs: text ? [{ ...at, yPosition: "120", tabLabel: "Terms", width: "160", height: "24",
               required: "true", locked: "false" }] : [],
@@ -184,18 +199,13 @@ email:
         : { signers };
       const made = await call("POST", "/envelopes", {
         status: "sent", emailSubject: "Test agreement", recipients,
-        documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) => ({
-          documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document(),
-        })),
+        documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) =>
+          html !== undefined && i === 0 ? { documentId: "1", name, htmlDefinition: { source: html } }
+            : { documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document() }),
       });
       const path = "/envelopes/" + made.envelopeId;
-      /** @param {string} kind */
-      async function download(kind) {
-        const response = await api.get(account + path + "/documents/" + kind, { headers, failOnStatusCode: true });
-        return response.body();
-      }
       return {
-        download,
+        download: (/** @type {string} */ kind) => download(made.envelopeId, kind),
         /** @param {string} output @param {Buffer} combined */
         async saveCases(output, combined) {
           const ca = cli("keys", "export-ca");
@@ -208,7 +218,7 @@ email:
             writeFileSync(join(dir, "trust/seal.pem"), ca);
             writeFileSync(join(dir, "crl/seal.crl"), Buffer.from(list, "base64"));
             const query = kind === "with-certificate" ? "combined?certificate=true" : kind;
-            writeFileSync(join(dir, "file.pdf"), kind === "combined" ? combined : await download(query));
+            writeFileSync(join(dir, "file.pdf"), kind === "combined" ? combined : await download(made.envelopeId, query));
           }
         },
         status: async () => (await call("GET", path)).status,
@@ -225,21 +235,48 @@ email:
             returnUrl: parent + "done?state=keep&event=old", frameAncestors: framed ? [new URL(parent).origin] : undefined,
           })).url;
         },
-        async mail(number = 1, completed = false) {
-          const directory = join(cwd, "data/mail");
-          let url = "";
-          await waitFor(() => {
-            for (const file of readdirSync(directory).filter(file => file.endsWith(".eml"))) {
-              url = link(readFileSync(join(directory, file), "utf8"), signers[number - 1].email, completed) ?? "";
-              if (url) return true;
-            }
-            return false;
-          });
-          return url;
-        },
+        mail: (number = 1, completed = false) => mail(signers[number - 1].email, completed),
       };
     }
-    return { send, origin, parent, close };
+    /** @param {string} address */
+    async function mail(address, completed = false) {
+      const directory = join(cwd, "data/mail");
+      let url = "";
+      await waitFor(() => {
+        for (const file of readdirSync(directory).filter(file => file.endsWith(".eml"))) {
+          url = link(readFileSync(join(directory, file), "utf8"), address, completed) ?? "";
+          if (url) return true;
+        }
+        return false;
+      });
+      return url;
+    }
+
+    /** @param {string} id @param {string} kind */
+    async function download(id, kind) {
+      const response = await api.get(account + "/envelopes/" + id + "/documents/" + kind, { headers, failOnStatusCode: true });
+      return response.body();
+    }
+
+    /** A draft that can be sent as it is. */
+    async function draft() {
+      const made = await call("POST", "/envelopes", {
+        status: "created", emailSubject: "Test agreement",
+        documents: [{ documentId: "1", name: "Agreement", fileExtension: "pdf", documentBase64: document() }],
+        recipients: { signers: [{ recipientId: "1", routingOrder: "1", name: "Test Signer", email: "signer@example.test",
+          tabs: { signHereTabs: [{ documentId: "1", pageNumber: "1", xPosition: "72", yPosition: "210" }] } }] },
+      });
+      return /** @type {string} */ (made.envelopeId);
+    }
+    /** The link that opens the console. @param {"sender" | "edit" | "correct" | "console"} kind @param {string} [id] @param {boolean} [returns] */
+    async function visit(kind, id, returns = true) {
+      const returnUrl = returns ? parent + "done?state=keep" : undefined;
+      const made = kind === "console" ? await call("POST", "/views/console", { envelopeId: id, returnUrl })
+        : await call("POST", "/envelopes/" + id + "/views/" + kind, { returnUrl, viewAccess: "envelope" });
+      // Links name the OAuth host, for which port 443 is assumed.
+      return origin + new URL(made.url).pathname;
+    }
+    return { call, send, draft, visit, origin, parent, close, mail, download, cwd, cli };
   } catch (error) {
     await close();
     throw error;

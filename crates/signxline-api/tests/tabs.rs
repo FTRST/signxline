@@ -8,6 +8,7 @@
 //! (`env_pdf()`), or answer with a `ScriptedRenderer`.
 
 mod common;
+use common::on_postgres;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -42,6 +43,13 @@ const NOT_HELD: &str = "TAB_DOES_NOT_EXIST";
 const INVALID_STATUS: &str = "ENVELOPE_INVALID_STATUS";
 /// A `tabId` no tab has.
 const UNKNOWN_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+common::on_both_databases! {
+    embedded_signing_changes_meanwhile,
+    switched_off_types_cant_be_added,
+    held_tabs_stay_usable,
+    tab_types_change_meanwhile,
+}
 
 // ----------------------------------------------------------------- helpers
 
@@ -113,7 +121,13 @@ fn by_id(id: impl ToString, fields: Value) -> Value {
 async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .tabs(e.a.id, &e.admin_viewer(), id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -123,7 +137,12 @@ async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
 async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .anchor_sources(e.a.id, &e.admin_viewer(), id)
+        .anchor_sources(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -133,7 +152,13 @@ async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
 async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .pages(e.a.id, &e.admin_viewer(), id, document_id)
+        .pages(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -143,7 +168,12 @@ async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
 async fn prep_of(e: &Env, id: EnvelopeId, document_id: u32) -> DocumentPrepRow {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -415,10 +445,24 @@ async fn forget_pages(e: &Env, id: EnvelopeId, document_id: u32) {
     prep.prepared_build = None;
     prep.page_count = None;
     let mut tx = e.store.begin().await.unwrap();
-    let set = tx.set_document_prep(e.a.id, &viewer, id, &prep).await;
+    let set = tx
+        .set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(set.unwrap());
     let deleted = tx
-        .delete_pages(e.a.id, &viewer, id, document_id)
+        .delete_pages(
+            e.a.id,
+            &viewer,
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     assert!(deleted > 0);
@@ -2851,7 +2895,12 @@ async fn field_value_fits_every_placed_list() {
     all_ok(&e.run_jobs().await);
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -2998,4 +3047,239 @@ async fn callers_item_of_a_shared_value_stays() {
     assert_eq!(status, StatusCode::OK, "{got}");
     all_ok(&e.run_jobs().await);
     assert_eq!(selected(&tabs_of(&e, id).await[0]), [false, true]);
+}
+
+// ------------------------------------------------- the account's settings
+
+/// `inSessionEnabled` changes while a call on a sent envelope opens a
+/// document: who is next would be decided otherwise by the write, so the call
+/// loses, as when the envelope changes.
+async fn embedded_signing_changes_meanwhile() {
+    for on in [true, false] {
+        common::apart(async {
+            let renderer = ScriptedRenderer::by_call(ok_reply);
+            let e = scripted_env(&renderer).await;
+            let token = e.token_a(&e.sender_a).await;
+            let mut body = later("sent", vec![inline_doc(1, &letter_hello())], json!({}));
+            let signers = body["recipients"]["signers"].as_array_mut().unwrap();
+            signers.push(person(3, 3));
+            let id = e.create_envelope(&token, &body).await;
+            forget_pages(&e, id, 1).await;
+            e.set_settings(&json!({"inSessionEnabled": on})).await;
+            let before = e.read_envelope(id).await;
+
+            let change = e.later_settings(&json!({"inSessionEnabled": !on})).await;
+            renderer.before_next(change);
+            // Without the first item the second signer waits, and takes fields.
+            let call = json!({"signers": [
+                {"recipientId": "1", "clientUserId": "c1", "routingOrder": "9"},
+                {"recipientId": "2", "tabs": {"textTabs": [fixed("10", "20")]}},
+                {"recipientId": "3", "tabs": {"textTabs": [fixed("10", "40")]}},
+            ]});
+            let put = ("Recipients_PutRecipients", Method::PUT);
+            let got = e
+                .on_envelope(put.clone(), id, "/recipients", &token, Some(&call))
+                .await;
+            assert_code(&got, INVALID_STATUS);
+            assert_eq!(e.read_envelope(id).await, before, "on: {on}");
+            assert!(tabs_of(&e, id).await.is_empty());
+
+            // Again, with the settings as they are now.
+            let (status, v) = e
+                .on_envelope(put, id, "/recipients", &token, Some(&call))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            let codes: Vec<_> = v["recipientUpdateResults"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(common::item_code)
+                .collect();
+            let expected = if on {
+                ["ACCOUNT_LACKS_PERMISSIONS", "", ""]
+            } else {
+                ["", INVALID_STATUS, ""]
+            };
+            assert_eq!(codes, expected);
+        })
+        .await;
+    }
+}
+
+const OFF: &str = "ACCOUNT_LACKS_PERMISSIONS";
+
+/// The types an admin can turn off, and the setting of each.
+const SWITCHES: [(TabType, &str); 6] = [
+    (TabType::Text, "textTabsEnabled"),
+    (TabType::Checkbox, "checkboxTabsEnabled"),
+    (TabType::RadioGroup, "radioTabsEnabled"),
+    (TabType::List, "listTabsEnabled"),
+    (TabType::Note, "noteTabsEnabled"),
+    (TabType::Numerical, "numericalTabsEnabled"),
+];
+
+/// The body that turns these types on or off.
+fn switches(types: &[(TabType, &str)], on: bool) -> Value {
+    let all: Map<String, Value> = types
+        .iter()
+        .map(|(_, name)| ((*name).to_owned(), json!(on)))
+        .collect();
+    json!({ "tabAccountSettings": all })
+}
+
+/// Each switch stops its own type and no other, on every path that adds.
+async fn switched_off_types_cant_be_added() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = || vec![inline_doc(1, &letter_hello())];
+    let path = account_path(e.a.id, "/envelopes");
+    let post = async |body: &Value| {
+        let op = "Envelopes_PostEnvelopes";
+        let (status, _, v) = e
+            .call(op, Method::POST, &path, Some(&token), Some(body))
+            .await;
+        (status, v)
+    };
+    let draft = e
+        .create_envelope(&token, &definition("created", documents(), json!({})))
+        .await;
+    let out = e
+        .create_envelope(&token, &later("sent", documents(), json!({})))
+        .await;
+
+    // One at a time: the others stay as they are.
+    let every = TabType::ALL.map(|t| (t, sent_item(t, false)));
+    for (off, name) in SWITCHES {
+        e.set_settings(&switches(&SWITCHES, true)).await;
+        e.set_settings(&switches(&[(off, name)], false)).await;
+        let id = e
+            .create_envelope(&token, &definition("created", documents(), json!({})))
+            .await;
+        let (status, got) = post_tabs(&e, &token, id, "1", &lists(&every)).await;
+        assert_eq!(status, StatusCode::CREATED, "{got}");
+        for t in TabType::ALL {
+            let code = if t == TabType::RadioGroup {
+                radio_codes(&got, 0)[0]
+            } else {
+                codes(&got, t.list_name())[0]
+            };
+            assert_eq!(code, if t == off { OFF } else { "" }, "{name} {t:?}");
+        }
+    }
+
+    e.set_settings(&switches(&SWITCHES, false)).await;
+    let count = e.envelope_count().await;
+    for (t, name) in SWITCHES {
+        let tabs = lists(&[
+            (TabType::SignHere, fixed("10", "20")),
+            (t, sent_item(t, false)),
+        ]);
+        for status in ["created", "sent"] {
+            let got = post(&definition(status, documents(), tabs.clone())).await;
+            assert_code(&got, OFF);
+            let message = got.1["message"].as_str().unwrap();
+            assert!(message.ends_with(name), "{message}");
+        }
+        // A new recipient with one, and one that is there already.
+        for id in [draft, out] {
+            let mut new = person(8, 9);
+            new["tabs"] = tabs.clone();
+            let body = json!({"signers": [new]});
+            let op = ("Recipients_PostRecipients", Method::POST);
+            let (_, v) = e
+                .on_envelope(op, id, "/recipients", &token, Some(&body))
+                .await;
+            assert_eq!(item_code(&v["signers"][0]), OFF, "{name} {v}");
+            let body = json!({"signers": [{"recipientId": "2", "tabs": tabs}]});
+            let op = ("Recipients_PutRecipients", Method::PUT);
+            let (_, v) = e
+                .on_envelope(op, id, "/recipients", &token, Some(&body))
+                .await;
+            assert_eq!(item_code(&v["recipientUpdateResults"][0]), OFF, "{v}");
+        }
+    }
+    assert_eq!(e.envelope_count().await, count);
+    // After the send, too, an item of its own.
+    let (_, got) = post_tabs(&e, &token, out, "2", &lists(&every)).await;
+    assert_eq!(codes(&got, "textTabs"), [OFF]);
+    assert_eq!(codes(&got, "emailTabs"), [""]);
+    assert_eq!(tabs_of(&e, out).await.len(), TabType::ALL.len() - 6);
+    assert!(tabs_of(&e, draft).await.is_empty());
+}
+
+/// What a recipient has can be sent back, changed, moved, sent and deleted.
+async fn held_tabs_stay_usable() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let held = lists(&SWITCHES.map(|(t, _)| (t, sent_item(t, false))));
+    let mut body = later("created", vec![inline_doc(1, &letter_hello())], json!({}));
+    body["recipients"]["signers"][1]["tabs"] = held;
+    let id = e.create_envelope(&token, &body).await;
+    e.set_settings(&switches(&SWITCHES, false)).await;
+    let before = tabs_of(&e, id).await;
+
+    let send = json!({"status": "sent"});
+    for sent in [false, true] {
+        if sent {
+            put_envelope(&e, &token, id, &send).await;
+        }
+        let read = get_tabs(&e, &token, id, "2").await;
+        let body = json!({"signers": [{"recipientId": "2", "note": "Hello", "tabs": read}]});
+        let op = ("Recipients_PutRecipients", Method::PUT);
+        let (_, v) = e
+            .on_envelope(op, id, "/recipients", &token, Some(&body))
+            .await;
+        assert_eq!(item_code(&v["recipientUpdateResults"][0]), "", "{v}");
+        assert_eq!(tabs_of(&e, id).await.len(), before.len());
+
+        let (_, got) = put_tabs(&e, &token, id, "2", &read).await;
+        assert_eq!(codes(&got, "textTabs"), [""], "{got}");
+        let text = read["textTabs"][0]["tabId"].as_str().unwrap();
+        let change = json!({"value": "New", "xPosition": if sent { "50" } else { "60" }});
+        let change = json!({"textTabs": [by_id(text, change)]});
+        let (_, got) = put_tabs(&e, &token, id, "2", &change).await;
+        assert_eq!(codes(&got, "textTabs"), [""], "{got}");
+        let row = row_of(&tabs_of(&e, id).await, text).unwrap();
+        assert_eq!(row.value, "New");
+        assert_eq!(row.position.unwrap().x, if sent { 50 } else { 60 });
+    }
+    let text = get_tabs(&e, &token, id, "2").await["textTabs"][0]["tabId"].clone();
+    let gone = json!({"textTabs": [{"tabId": text}]});
+    let (status, got) = remove_tabs(&e, &token, id, "2", &gone).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(tabs_of(&e, id).await.len(), before.len() - 1);
+}
+
+/// A type is turned off while the worker has the document.
+async fn tab_types_change_meanwhile() {
+    let renderer = ScriptedRenderer::by_call(ok_reply);
+    let e = scripted_env(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = || vec![inline_doc(1, &letter_hello())];
+    let off = switches(&SWITCHES, false);
+    let text = json!({"textTabs": [fixed("10", "20")]});
+
+    let count = e.envelope_count().await;
+    let blobs = e.blob_count();
+    renderer.before_next(e.later_settings(&off).await);
+    let path = account_path(e.a.id, "/envelopes");
+    let body = definition("sent", documents(), text.clone());
+    let op = "Envelopes_PostEnvelopes";
+    let (status, _, v) = e
+        .call(op, Method::POST, &path, Some(&token), Some(&body))
+        .await;
+    assert_code(&(status, v), OFF);
+    assert_eq!(e.envelope_count().await, count);
+    assert_eq!(e.blob_count(), blobs);
+
+    e.set_settings(&switches(&SWITCHES, true)).await;
+    let id = e
+        .create_envelope(&token, &later("sent", documents(), json!({})))
+        .await;
+    forget_pages(&e, id, 1).await;
+    let before = e.read_envelope(id).await;
+    renderer.before_next(e.later_settings(&off).await);
+    assert_code(&post_tabs(&e, &token, id, "2", &text).await, INVALID_STATUS);
+    assert_eq!(e.read_envelope(id).await, before);
+    assert!(tabs_of(&e, id).await.is_empty());
 }

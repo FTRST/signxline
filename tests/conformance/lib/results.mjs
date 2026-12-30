@@ -9,7 +9,11 @@
 //    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
 //    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
-//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
+//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}],
+//    "own": [{"check", "language", "result", "reason", "runs"}]}
+//
+// `own` has our own checks with the SDKs, for what no example of DocuSign's does.
+// They are never in the matrix's table, which is about the examples.
 //
 // Sealed driver runs also record both validators and the informational
 // verapdf verdict (pass, fail or unavailable).
@@ -35,8 +39,13 @@ export const SCENARIOS = [
   "Access code", "Custom field data", "Delete and restore",
   "Bulk send", "Pause signature workflow", "Unpause signature workflow", "Conditional recipients",
   "Scheduled sending", "Delayed routing", "Signing in person", "Document visibility",
+  "Embedded sending", "Embedded console",
+  "Create a permission profile", "Give a group a profile", "Change one profile setting",
+  "Delete a permission profile", "Shared access (example 43, web app not run)",
 ];
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
+// Our own checks, by what `--scenario` and the drivers call them.
+export const OWN = { settings: "Account settings (signxline's own check)" };
 // The scenario whose envelope each of these uses.
 export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15 };
 // Examples with upstream tests, and those repeated for both seal levels.
@@ -47,6 +56,11 @@ const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty 
 // Examples that can't work at the pinned commit, whatever the server does. Only
 // these cells may say so, and only if the run saw that very fault.
 export const FAULTY = {
+  "26, node": "the form supplies no profile name and the example ignores every checkbox",
+  "26, python": "the worker unpacks the returned profile as a triple after updating it",
+  "26, java": "the example changes ten fields at random",
+  "26, csharp": "the example writes back the profile without changing a setting",
+  "28, csharp": "the lookup parses the optional rate limit reset before checking for null. Web app not run",
   "16, node": "the example gives the workflow under a name that its SDK ignores, so the request has no body",
 };
 
@@ -83,13 +97,14 @@ const isCell = (cell) => NUMBERS.includes(cell?.scenario) && LANGUAGES.includes(
 const nameCell = (cell) =>
   cell && typeof cell === "object" ? `${cell.scenario}, ${cell.language}: there is no such cell` : `${cell} is no cell`;
 const nameOf = ({ part, level }) => (level ? `${part} ${level}` : part);
+const runsOf = (report) => [...list(report.cells), ...list(report.own)].flatMap((cell) => list(cell?.runs));
 const isLog = (path) => typeof path === "string" && /^logs\/\w[\w.-]*\.txt$/.test(path);
 
 // The logs that more than one run of the report names.
 function sharedLogs(report) {
   const seen = new Set();
   const shared = new Set();
-  for (const run of list(report.cells).flatMap((cell) => list(cell?.runs))) {
+  for (const run of runsOf(report)) {
     if (isLog(run?.log)) {
       (seen.has(run.log) ? shared : seen).add(run.log);
     }
@@ -215,6 +230,17 @@ function cellProblems(report, languages) {
   return [...problems, ...list(report.cells).filter((cell) => !isCell(cell)).map(nameCell)];
 }
 
+// What is wrong with our own checks in these languages: each once, and passed.
+function ownProblems(report, languages) {
+  return Object.entries(OWN).flatMap(([check, name]) => languages.flatMap((language) => {
+    const found = list(report.own).filter((own) => own?.check === check && own?.language === language);
+    const [own] = found;
+    const passed = found.length === 1 && own.result === "pass" && list(own.runs).length === 1 &&
+      own.runs[0].result === "pass" && isLog(own.runs[0].log);
+    return passed ? [] : [`${name}, ${language}: ${own ? "didn't pass" : "not in the report"}`];
+  }));
+}
+
 // Why this is not a full run of the pins.
 function notFull(report, pins) {
   const problems = [];
@@ -310,13 +336,16 @@ function table(text) {
       });
     }
   }
+  // The last published run predates the console and permission examples.
+  if (said.size === 21 * LANGUAGES.length &&
+      NUMBERS.slice(0, 21).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
   if (said.size !== NUMBERS.length * LANGUAGES.length) {
     throw new Error("the table of the conformance results in matrix.md can't be read");
   }
   return said;
 }
 
-// Holds a report against the matrix. `release` needs a full run in which all 84
+// Holds a report against the matrix. `release` needs a full run in which all 112
 // passed or have a known faulty example, with its logs in `folder`, and the matrix of that image and those
 // commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
@@ -337,9 +366,12 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (!release && report.mode !== "dev") {
     problems.push(`a report of the mode ${report.mode} isn't compared with the matrix`);
   }
+  problems.push(...ownProblems(report, wanted));
   const said = table(matrix);
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");
+  } else if (release && said.size !== NUMBERS.length * LANGUAGES.length) {
+    problems.push("the matrix lacks results for some scenarios");
   } else if (release && !parts(matrix)[1].startsWith(`${heading(report, pins).join("\n")}\n`)) {
     problems.push("the matrix names another image or other commits than this report");
   }
@@ -567,6 +599,7 @@ const isErrorCode = (value, before = "") =>
 // Each rule has what stays in its first group and what goes in its last. A third
 // function says whether it is a secret at all; it gets that and what is before it.
 const RULES = [
+  [`(${SLASH}console${SLASH}(?:open|visit)${SLASH})(${VALUE})`],
   // Signing and download links. A link's token has 43 characters, so after that
   // many the next line is no part of it. A short path is no link.
   [
@@ -681,11 +714,11 @@ export function writeReport(folder, report, secrets) {
 export function checkLogs(report, folder) {
   const twice = [...sharedLogs(report)].map((log) => `${log}: the log is used twice`);
   return twice.concat(
-    list(report.cells).flatMap((cell) =>
+    [...list(report.cells), ...list(report.own)].flatMap((cell) =>
       list(cell?.runs).flatMap((run) => {
         const log = run?.log;
         if (!isLog(log)) {
-          return [`${cell.scenario}, ${cell.language}: a run has no log`];
+          return [`${cell.scenario ?? cell.check}, ${cell.language}: a run has no log`];
         }
         if (!existsSync(join(folder, log))) {
           return [`${log}: no such log`];

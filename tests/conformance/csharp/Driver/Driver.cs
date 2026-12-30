@@ -68,6 +68,40 @@ sealed class Driver
         }
     }
 
+    object Shared()
+    {
+        string principal = (string)page["userId"];
+        switch ((string)page["step"])
+        {
+            case "invite":
+                string address = (string)page["email"];
+                try
+                {
+                    var found = SharedAccess.GetUserInfo(token, basePath, account, address);
+                    if (found != null) return Read(found);
+                }
+                catch (ArgumentNullException error) when (error.StackTrace.Contains("Int64.Parse"))
+                {
+                    return Read(new { missingReset = true });
+                }
+                return Read(SharedAccess.ShareAccess(token, basePath, account, (string)page["accessCode"],
+                    address, (string)page["userName"]).NewUsers.First());
+            case "list":
+                return Read(SharedAccess.GetEnvelopesListStatus(token, basePath, account, principal));
+            default:
+                try
+                {
+                    SharedAccess.CreateUserAuthorization(token, basePath, account, principal, (string)page["agentUserId"]);
+                    return Read(new { });
+                }
+                catch (DocuSign.eSign.Client.ApiException error)
+                {
+                    var body = JObject.Parse(error.ErrorContent.ToString());
+                    return Read(new { status = error.ErrorCode, errorCode = (string)body["errorCode"] });
+                }
+        }
+    }
+
     object Move()
     {
         var name = (string)page["folderName"];
@@ -150,10 +184,55 @@ sealed class Driver
                 return new { url = InPersonSigning.SendEnvelopeForInPersonSigning(
                     (string)page["host"]["email"], (string)page["host"]["name"], name,
                     token, basePath, account, Pdf, returnUrl, PingUrl()) };
+            case "24":
+                // The form posts the name and a hidden AllowApiAccess. The other switches keep their defaults.
+                var role = new CreatePermissionProfile.AccountRoleSettingsExtension
+                {
+                    PowerFormRole = "admin", VaultingMode = "none", AllowedTemplateAccess = "share",
+                    AllowedAddressBookAccess = "personalAndShared", SigningUiVersion = "2",
+                    UseNewDocuSignExperienceInterface = "1", EnableSequentialSigningInterface = "True",
+                    AllowTaggingInSendAndCorrect = "True", AllowBulkSending = "False",
+                    AllowEnvelopeSending = "False", AllowSignerAttachments = "False",
+                    AllowApiAccess = "False", AllowApiAccessToAccount = "False",
+                    AllowApiSequentialSigning = "False", EnableApiRequestLogging = "False",
+                    AllowApiSendingOnBehalfOfOthers = "False", AllowWetSigningOverride = "False",
+                    EnableRecipientViewingNotifications = "False", UseNewSendingInterface = "False",
+                    ReceiveCompletedSelfSignedDocumentsAsEmailLinks = "False", AllowDocuSignDesktopClient = "False",
+                    AllowSendersToSetRecipientEmailLanguage = "False", AllowVaulting = "False",
+                    AllowedToBeEnvelopeTransferRecipient = "False", EnableTransactionPointIntegration = "False"
+                };
+                return Read(CreatePermissionProfile.Create((string)page["profileName"], role, token, basePath, account));
+            case "25":
+                return Read(SetUserGroupPermission.GetGroupInformation(
+                    (string)page["profileId"], (string)page["groupId"], token, basePath, account));
+            case "26":
+                return Read(ChangePermissionSingleSetting.UpdatePermissionProfile(
+                    (string)page["profileId"], token, basePath, account));
+            case "27":
+                DeletePermission.DeletePermissionProfile((string)page["profileId"], token, basePath, account);
+                return Read(new { });
+            case "28":
+                return Shared();
+            case "22":
+                return new { url = EmbeddedSending.SendEnvelopeUsingEmbeddedSending(
+                    email, name, ccEmail, ccName, Plan, Pdf, token, basePath, account, (string)page["startingView"], returnUrl) };
+            case "23":
+                return new { url = ShowEmbeddedConsole.CreateEmbeddedConsoleView(
+                    token, basePath, account, (string)page["startingView"], returnUrl, id) };
             case "21":
                 return new { envelopeId = SetDocumentVisibility.SendEnvelopeWithEnvelopeVisibility(
                     email, name, secondEmail, secondName, ccEmail, ccName,
                     token, basePath, account, Pdf, Plan, Source + "doc_1.html") };
+            // Not an example: signxline's own check of the SDK.
+            case "settings":
+                var client = new DocuSign.eSign.Client.DocuSignClient(basePath);
+                client.Configuration.DefaultHeader.Add("Authorization", "Bearer " + token);
+                var accounts = new DocuSign.eSign.Api.AccountsApi(client);
+                var before = accounts.ListSettings(account);
+                accounts.UpdateSettings(account, before);
+                accounts.UpdateSettings(account, new DocuSign.eSign.Model.AccountSettingsInformation
+                    { SignDateFormat = (string)page["signDateFormat"] });
+                return new { data = new { before, after = accounts.ListSettings(account) } };
             default:
                 throw new Exception($"no driver for scenario {scenario}");
         }

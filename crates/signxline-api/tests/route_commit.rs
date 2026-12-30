@@ -275,12 +275,17 @@ async fn race(change: TrialChange) {
             .is_none()
     );
     assert!(
-        tx.envelope_prep(e.a.id, &e.admin_viewer(), id)
-            .await
-            .unwrap()
-            .unwrap()
-            .completion_budget
-            .is_none()
+        tx.envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .completion_budget
+        .is_none()
     );
     tx.rollback().await.unwrap();
     assert!(e.faults.mails().is_empty());
@@ -307,7 +312,7 @@ async fn race(change: TrialChange) {
 async fn drain(e: &Env) -> Vec<DeliveryRow> {
     let mut sent = Vec::new();
     loop {
-        let lease = Duration::from_secs(60);
+        let lease = Duration::from_secs(3600);
         let kinds = [CONNECT_DELIVER_KIND];
         let jobs = e.store.claim_jobs("w", &kinds, 100, lease).await.unwrap();
         if jobs.is_empty() {

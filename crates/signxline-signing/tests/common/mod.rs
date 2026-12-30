@@ -214,7 +214,14 @@ impl Signing {
     pub async fn recipients(&self, envelope: EnvelopeId) -> Vec<RecipientRow> {
         let viewer = self.env.admin_viewer();
         let mut tx = self.env.store.begin().await.unwrap();
-        let rows = tx.recipients(self.env.a.id, &viewer, envelope).await;
+        let rows = tx
+            .recipients(
+                self.env.a.id,
+                &viewer,
+                envelope,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await;
         tx.rollback().await.unwrap();
         rows.unwrap()
     }
@@ -225,7 +232,13 @@ impl Signing {
         change(&mut row);
         let viewer = self.env.admin_viewer();
         let mut tx = self.env.store.begin().await.unwrap();
-        let done = tx.update_recipient(self.env.a.id, &viewer, envelope, &row);
+        let done = tx.update_recipient(
+            self.env.a.id,
+            &viewer,
+            envelope,
+            &row,
+            signxline_store::EnvelopeKind::Envelope,
+        );
         assert!(done.await.unwrap());
         tx.commit().await.unwrap();
     }
@@ -233,7 +246,14 @@ impl Signing {
     pub async fn trail(&self, envelope: EnvelopeId) -> Vec<AuditRecord> {
         let viewer = self.env.admin_viewer();
         let mut tx = self.env.store.begin().await.unwrap();
-        let rows = tx.audit_events(self.env.a.id, &viewer, envelope).await;
+        let rows = tx
+            .audit_events(
+                self.env.a.id,
+                &viewer,
+                envelope,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await;
         tx.rollback().await.unwrap();
         rows.unwrap().into_iter().map(|row| row.record).collect()
     }
@@ -246,7 +266,7 @@ impl Signing {
 
     /// Claims the mail jobs that are due.
     pub async fn jobs(&self) -> Vec<Job> {
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let claimed = self
             .env
             .store
@@ -449,7 +469,7 @@ impl Signing {
 
     /// Takes the webhook messages that are due, and says how many.
     pub async fn messages(&self) -> usize {
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let store = &self.env.store;
         let claimed = store.claim_jobs("w", &[CONNECT_DELIVER_KIND], 20, lease);
         claimed.await.unwrap().len()

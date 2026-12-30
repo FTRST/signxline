@@ -13,7 +13,7 @@ use signxline::server::{metrics_router, router};
 use signxline::{Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, UserId};
 use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
-use signxline_store::{Account, KeyPurpose, Membership, Role, User, UserStatus};
+use signxline_store::{Account, Builtin, KeyPurpose, Membership, User, UserStatus};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
@@ -180,7 +180,10 @@ async fn serve_merges_restapi() {
         user_id: user.id,
         account_id: account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -313,6 +316,9 @@ fn redaction_drops_secret_fields() {
             let _g = span.enter();
             tracing::info!(
                 authorization = "Bearer abc",
+                cookie = "session-secret",
+                uri = "/callback?code=secret",
+                query = "code=secret",
                 master_key = "mk",
                 accessCode = "ac",
                 documentBase64 = "JVBERi0",
@@ -322,7 +328,7 @@ fn redaction_drops_secret_fields() {
             );
         });
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        for secret in ["abc", "mk\"", "\"ac\"", "JVBERi0", "pw"] {
+        for secret in ["secret", "abc", "mk\"", "\"ac\"", "JVBERi0", "pw"] {
             assert!(!out.contains(secret), "{format:?} leaked {secret}: {out}");
         }
         assert!(
@@ -421,4 +427,40 @@ async fn unreadable_build_id_refuses_before_anything() {
     assert!(found.is_empty(), "{found:?}");
     assert!(!logs_contain("serving"));
     std::net::TcpListener::bind(listen).expect("the listen port is still free");
+}
+
+#[tokio::test]
+async fn oidc_startup_checks_are_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = common::app(dir.path()).await;
+    let cfg = &mut std::sync::Arc::get_mut(&mut app).unwrap().config;
+    cfg.oidc = Some(signxline_oauth::oidc::OidcConfig {
+        ca_file: Some(
+            signxline::devcerts::write_dev_certs(&dir.path().join("certs"), &[], false)
+                .unwrap()
+                .ca_cert,
+        ),
+        name: "Example".into(),
+        issuer: "http://127.0.0.1:1".into(),
+        client_id: "client".into(),
+        client_secret: Some(signxline_core::Secret("not-shown".into())),
+        ..Default::default()
+    });
+    let refused = |cfg: &signxline::config::Config| {
+        signxline::config::check_serve_config(cfg)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(refused(cfg).contains("oauth_url"));
+    cfg.oauth_url = Some("https://other.example".parse().unwrap());
+    assert!(refused(cfg).contains("hosts.oauth"));
+    cfg.oauth_url = Some("http://localhost:8080".parse().unwrap());
+    signxline::config::check_serve_config(cfg).unwrap();
+    let state = signxline::server::api_state(&app, &common::render_setup());
+    assert_eq!(
+        state.oauth.oidc.as_ref().unwrap().callback.as_str(),
+        "http://localhost:8080/oauth/oidc/callback"
+    );
+    let http = signxline::server::router_with(app, state);
+    assert_eq!(get(http, "/readyz", None).await.0, StatusCode::OK);
 }

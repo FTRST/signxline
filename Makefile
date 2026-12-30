@@ -117,7 +117,7 @@ test-corpus-pdf:
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-pdf --test corpus -- --ignored
 
-test-corpus-complete:
+test-corpus-complete: console
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-api --test complete fetched_corpus_completes -- --ignored
 
@@ -157,6 +157,10 @@ fuzz:
 CONFORMANCE := node tests/conformance/run.mjs
 CONFORMANCE_ARGS = $(if $(filter command,$(firstword $(origin LANG))),--lang '$(LANG)') \
 	$(if $(SCENARIO),--scenario '$(SCENARIO)')
+
+.PHONY: conformance-identity
+conformance-identity:
+	$(CONFORMANCE) identity
 
 conformance-prepare:
 	$(CONFORMANCE) prepare $(CONFORMANCE_ARGS)
@@ -322,7 +326,7 @@ SIGNING_UI_NPM := $(SIGNING_UI)/node_modules/.package-lock.json
 SIGNING_UI_PAGE := $(SIGNING_UI)/dist/index.html
 SIGNING_UI_SAMPLE := $(SIGNING_UI)/dist-sample/index.html
 # The folders are in the list too: their time changes when a file in them is deleted.
-SIGNING_UI_SOURCES := $(shell find $(SIGNING_UI)/src ! -name '*.test.ts') \
+SIGNING_UI_SOURCES := $(shell find $(SIGNING_UI)/src ! -name '*.test.ts') apps/page-layout/index.ts \
 	$(addprefix $(SIGNING_UI)/,index.html package.json tsconfig.json vite.config.ts)
 
 $(SIGNING_UI_NPM): $(SIGNING_UI)/package-lock.json $(SIGNING_UI)/package.json
@@ -372,3 +376,10 @@ signing-ui-deny:
 .PHONY: test-completion-limits
 test-completion-limits:
 	cargo test --release --offline --locked -p signxline --test render_pool completion_at_every_limit -- --ignored --exact --nocapture
+
+.PHONY: console
+apps/console/node_modules/.package-lock.json: apps/console/package.json apps/console/package-lock.json
+	cd apps/console && npm ci --ignore-scripts --no-audit --no-fund
+
+console: apps/console/node_modules/.package-lock.json
+	cd apps/console && npm run build && node scripts/licenses.mjs

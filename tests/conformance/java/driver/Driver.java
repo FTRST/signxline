@@ -7,12 +7,22 @@ import com.docusign.controller.eSignature.services.UseConditionalRecipientsServi
 import com.docusign.controller.eSignature.services.UnpauseSignatureWorkflowService;
 import com.docusign.controller.eSignature.services.PauseSignatureWorkflowService;
 import com.docusign.controller.eSignature.services.BulkSendEnvelopesService;
+import com.docusign.controller.eSignature.services.PermissionChangeSingleSettingService;
+import com.docusign.controller.eSignature.services.PermissionCreateService;
+import com.docusign.controller.eSignature.services.PermissionDeleteService;
+import com.docusign.controller.eSignature.services.PermissionSetUserGroupsService;
+import com.docusign.controller.eSignature.services.SharedAccessService;
+import com.docusign.esign.api.UsersApi;
+import com.docusign.esign.client.ApiException;
+import com.docusign.esign.api.AccountsApi;
 import com.docusign.esign.api.BulkEnvelopesApi;
 import com.docusign.common.WorkArguments;
 import com.docusign.controller.eSignature.examples.EG007ControllerEnvelopeGetDoc;
 import com.docusign.controller.eSignature.examples.EnvelopeHelpers;
 import com.docusign.controller.eSignature.services.AccessCodeAuthenticationService;
 import com.docusign.controller.eSignature.services.DeleteRestoreEnvelopeService;
+import com.docusign.controller.eSignature.services.EmbeddedConsoleService;
+import com.docusign.controller.eSignature.services.EmbeddedSendingService;
 import com.docusign.controller.eSignature.services.EmbeddedSigningService;
 import com.docusign.controller.eSignature.services.EnvelopeCustomFieldValuesService;
 import com.docusign.controller.eSignature.services.EnvelopeDocsService;
@@ -28,6 +38,7 @@ import com.docusign.core.model.Session;
 import com.docusign.core.model.User;
 import com.docusign.esign.api.EnvelopesApi;
 import com.docusign.esign.client.ApiClient;
+import com.docusign.esign.model.AccountSettingsInformation;
 import com.docusign.esign.model.Folder;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -119,6 +130,32 @@ public final class Driver {
         return URI.create(text("returnUrl")).resolve("/").toString();
     }
 
+    private void sharedAccess() throws Exception {
+        SharedAccessService service = new SharedAccessService();
+        switch (text("step")) {
+            case "invite":
+                UsersApi users = new UsersApi(client);
+                var found = service.getUserInfo(users, account, text("email"));
+                if (found != null) read(found);
+                else read(service.createAgent(users, account, text("email"), text("userName"),
+                        text("accessCode")).getNewUsers().get(0));
+                break;
+            case "authorize":
+                try {
+                    service.activateAgent(new AccountsApi(client), account, text("userId"), text("agentUserId"));
+                    read(json.createObjectNode());
+                } catch (ApiException error) {
+                    ObjectNode body = (ObjectNode) json.readTree(error.getResponseBody());
+                    read(body.put("status", error.getCode()));
+                }
+                break;
+            case "list":
+                client.addDefaultHeader("X-DocuSign-Act-On-Behalf", text("userId"));
+                read(service.getEnvelopeInfo(envelopes, account));
+                break;
+        }
+    }
+
     private void run(String scenario) throws Exception {
         WorkArguments form = form();
         String secondName = given.at("/second/name").textValue();
@@ -168,6 +205,36 @@ public final class Driver {
                         InPersonSigningService.makeRecipientViewRequest(hostEmail, hostName, site)).getUrl());
                 break;
             }
+            case "24":
+                read(PermissionCreateService.createNewProfile(new AccountsApi(client), account, text("profileName")));
+                break;
+            case "25":
+                read(PermissionSetUserGroupsService.permissionSetUserGroups(client, text("groupId"), text("profileId"), account));
+                break;
+            case "26":
+                read(PermissionChangeSingleSettingService.permissionChangeSingleSetting(
+                        new AccountsApi(client), account, text("profileId")));
+                break;
+            case "27":
+                PermissionDeleteService.permissionDelete(new AccountsApi(client), account, text("profileId"));
+                read(json.createObjectNode());
+                break;
+            case "28":
+                sharedAccess();
+                break;
+            case "22": {
+                String draft = EmbeddedSendingService.createEnvelopeWithDraftStatus(envelopes, email, name,
+                        form.getCcEmail(), form.getCcName(), EnvelopeHelpers.ENVELOPE_STATUS_CREATED, form, account)
+                        .getEnvelopeId();
+                made(draft);
+                view(EmbeddedSendingService.createSenderView(envelopes, account, draft,
+                        text("returnUrl"), text("startingView")).getUrl());
+                break;
+            }
+            case "23":
+                view(EmbeddedConsoleService.createConsoleView(envelopes, text("returnUrl"), envelopeId,
+                        text("startingView"), account).getUrl());
+                break;
             case "21":
                 made(envelopes.createEnvelope(account, SetDocumentVisibilityService.makeEnvelope(
                         email, name, secondEmail, secondName, form.getCcEmail(), form.getCcName(), pdf,
@@ -228,6 +295,20 @@ public final class Driver {
             case "13":
                 read(deleteOrRestore(text("folderName")));
                 break;
+            // Not an example: signxline's own check of the SDK.
+            case "settings": {
+                AccountsApi accounts = new AccountsApi(client);
+                AccountSettingsInformation before = accounts.listSettings(account);
+                accounts.updateSettings(account, before);
+                AccountSettingsInformation change = new AccountSettingsInformation();
+                change.setSignDateFormat(text("signDateFormat"));
+                accounts.updateSettings(account, change);
+                ObjectNode data = json.createObjectNode();
+                data.set("before", json.valueToTree(before));
+                data.set("after", json.valueToTree(accounts.listSettings(account)));
+                read(data);
+                break;
+            }
             default:
                 throw new Refused("no driver for scenario " + scenario);
         }
@@ -330,6 +411,9 @@ public final class Driver {
             Driver driver = new Driver(args[1]);
             driver.run(args[0]);
             said = driver.answer;
+        } catch (ApiException error) {
+            said = new ObjectMapper().createObjectNode().put("error", error.getCode() + " " + error.getResponseBody());
+            status = 1;
         } catch (Throwable error) {
             // Also a class that can't be loaded, which is no Exception.
             said = new ObjectMapper().createObjectNode().put("error", error instanceof Refused ? error.getMessage() : error.toString());

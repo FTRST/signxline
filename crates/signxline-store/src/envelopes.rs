@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use signxline_core::audit::{Actor, AuditRecord};
+pub use signxline_core::envelope::EnvelopeKind;
 use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientKind, RecipientStatus};
 use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret, UserId};
 use time::OffsetDateTime;
@@ -18,9 +19,21 @@ use crate::{BlobMeta, StoreError};
 /// and to the account's admins; to anyone else it does not exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewer {
-    pub user: UserId,
-    /// Whether the user is an admin of the account.
-    pub admin: bool,
+    pub actor: UserId,
+    pub owner: UserId,
+    pub scope: crate::Scope,
+}
+impl Viewer {
+    pub fn new(user: UserId, admin: bool) -> Self {
+        Self {
+            actor: user,
+            owner: user,
+            scope: crate::Scope::for_admin(admin),
+        }
+    }
+    pub fn is_admin(self) -> bool {
+        self.scope == crate::Scope::Account
+    }
 }
 
 /// An envelope. `version` is the compare-and-set counter: a new envelope
@@ -31,6 +44,7 @@ pub struct EnvelopeRow {
     pub account_id: AccountId,
     pub sender_user_id: UserId,
     pub status: EnvelopeStatus,
+    pub kind: EnvelopeKind,
     pub version: u64,
     pub folder: Folder,
     /// When it was moved to the recycle bin.
@@ -65,6 +79,130 @@ pub struct DocumentRow {
     /// What the document was converted from. The rest of the row is then
     /// about the PDF.
     pub source: Option<SourceDocument>,
+    /// Set for a document with a reflowed view (Plan 2.4): its settings, and
+    /// on a write its resolved document.
+    pub reflow: Option<DocumentReflow>,
+}
+
+/// Where a document's reflowed view comes from (Plan 2.4, `reflow_kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflowKind {
+    /// An HTML source (`documents[].htmlDefinition`).
+    Html,
+    /// A resolved document without the HTML as sent: a create's copy of a
+    /// template's HTML-source document (D-0245). Its definition is HTML
+    /// written from the resolved document.
+    Template,
+}
+
+impl ReflowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Template => "template",
+        }
+    }
+
+    pub(crate) fn from_db(s: &str) -> Result<Self, StoreError> {
+        match s {
+            "html" => Ok(Self::Html),
+            "template" => Ok(Self::Template),
+            _ => Err(StoreError::Db("bad reflow kind in the database".into())),
+        }
+    }
+}
+
+/// The settings of a document's reflowed view, from `htmlDefinition`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReflowSettings {
+    pub kind: ReflowKind,
+    /// `maxScreenWidth`, 1 to 10000; `None` reflows at every width.
+    pub max_screen_width: Option<u16>,
+    /// `showMobileOptimizedToggle`; `None` is true.
+    pub toggle: Option<bool>,
+    /// `headerLabel`, 1 to 200 characters.
+    pub header_label: Option<String>,
+    /// `removeEmptyTags`, normalised by the caller.
+    pub remove_empty_tags: Option<String>,
+}
+
+/// A document's reflow on its row. [`crate::Tx::documents`] reads the
+/// settings only, with `document` `None`; `insert_document` and
+/// `replace_document` need the resolved document and refuse a row without
+/// it, so a copy can't drop it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DocumentReflow {
+    pub settings: ReflowSettings,
+    /// The resolved document JSON with the laid-out spots.
+    pub document: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for DocumentReflow {
+    // The resolved document holds the document's text: its length only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentReflow")
+            .field("settings", &self.settings)
+            .field("document", &self.document.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// What [`crate::Tx::document_reflow`] reads.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredReflow {
+    pub settings: ReflowSettings,
+    pub document: Vec<u8>,
+}
+
+impl fmt::Debug for StoredReflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredReflow")
+            .field("settings", &self.settings)
+            .field("document", &self.document.len())
+            .finish()
+    }
+}
+
+/// The resolved document of a row that is written; refuses a reflow
+/// without one.
+pub(crate) fn reflow_to_write(
+    d: &DocumentRow,
+) -> Result<Option<(&ReflowSettings, &[u8])>, StoreError> {
+    match &d.reflow {
+        None => Ok(None),
+        Some(DocumentReflow {
+            settings,
+            document: Some(doc),
+        }) => Ok(Some((settings, doc))),
+        Some(DocumentReflow { document: None, .. }) => Err(StoreError::Db(
+            "a reflowed document is written with its resolved document".into(),
+        )),
+    }
+}
+
+/// The reflow settings from their five columns.
+pub(crate) fn reflow_from_db(
+    kind: Option<String>,
+    max_screen_width: Option<i64>,
+    toggle: Option<bool>,
+    header_label: Option<String>,
+    remove_empty_tags: Option<String>,
+) -> Result<Option<ReflowSettings>, StoreError> {
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let max_screen_width = max_screen_width
+        .map(|w| {
+            u16::try_from(w).map_err(|_| StoreError::Db("bad reflow width in the database".into()))
+        })
+        .transpose()?;
+    Ok(Some(ReflowSettings {
+        kind: ReflowKind::from_db(&kind)?,
+        max_screen_width,
+        toggle,
+        header_label,
+        remove_empty_tags,
+    }))
 }
 
 /// The original of a converted document.
@@ -107,6 +245,8 @@ pub struct RecipientRow {
     pub note: Option<String>,
     pub email_subject: Option<String>,
     pub role_name: Option<String>,
+    /// Whether the role of a template must be filled when it is used (Plan 2.1 §5.1).
+    pub template_required: Option<bool>,
     pub email_body: Option<String>,
     pub status: RecipientStatus,
     pub sent_at: Option<OffsetDateTime>,
@@ -202,14 +342,18 @@ pub struct DisclosureRow {
 
 /// What `list_envelopes` returns (spec §8.2). Each `Some` narrows the list;
 /// `None` does not filter. An empty list (`Some(vec![])`) matches nothing.
-/// `from` is inclusive and `to` exclusive, both on `last_status_at`: the
+/// `from` is inclusive and `to` exclusive, on the selected ordering timestamp. The
 /// spec does not say, and a half-open range lets two lists split at one time
 /// without overlap. Envelopes in the recycle bin are listed only when
 /// `folders` names `recyclebin` (D-0004). The list starts at `start` (from
 /// 0) and holds at most `count` rows; a `count` of 0 lists none, but the
 /// total is still counted.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeFilter {
+    /// Envelopes or templates; a list never mixes them.
+    pub kind: EnvelopeKind,
+    /// Console lists order, filter and display by last change, including edits.
+    pub newest_first: bool,
     pub from: Option<OffsetDateTime>,
     pub to: Option<OffsetDateTime>,
     pub statuses: Option<Vec<EnvelopeStatus>>,
@@ -217,6 +361,40 @@ pub struct EnvelopeFilter {
     pub folders: Option<Vec<Folder>>,
     pub start: u32,
     pub count: u32,
+}
+
+/// What `list_templates` sorts by (spec §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateOrder {
+    /// The name, byte by byte.
+    Name,
+    /// When the template was last changed.
+    Modified,
+    /// When it was last used; a template never used comes last.
+    Used,
+}
+
+/// The filters of `list_templates` (spec §3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateFilter {
+    /// Part of the name, ASCII letters in any case; `None` matches all.
+    pub search: Option<String>,
+    /// The recycle bin instead of the templates outside it.
+    pub recycle_bin: bool,
+    pub order: TemplateOrder,
+    pub descending: bool,
+    pub start: u32,
+    pub count: u32,
+}
+
+impl EnvelopeFilter {
+    pub(crate) fn list_time(&self) -> &'static str {
+        if self.newest_first {
+            "CASE WHEN edit_changed_at > last_status_at THEN edit_changed_at ELSE last_status_at END"
+        } else {
+            "last_status_at"
+        }
+    }
 }
 
 /// The result of `purge_draft`.
@@ -233,6 +411,18 @@ pub enum Purge {
     /// Nothing to do: purged already, restored, sent, never there, or
     /// deleted again later (that deletion has its own job).
     Gone,
+}
+
+/// The `template` row of a template: what a list shows, who changed it last
+/// and when, and when it was last used (spec §4, §7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateRow {
+    pub envelope_id: EnvelopeId,
+    pub name: String,
+    pub description: String,
+    pub changed_by: UserId,
+    pub changed_at: OffsetDateTime,
+    pub last_used_at: Option<OffsetDateTime>,
 }
 
 // ------------------------------------------------------- column conversions
@@ -277,6 +467,10 @@ pub(crate) fn purge_miss(found: Option<PurgeState>, payload: OffsetDateTime) -> 
 
 pub(crate) fn envelope_status(s: &str) -> Result<EnvelopeStatus, StoreError> {
     EnvelopeStatus::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope status {s:?}")))
+}
+
+pub(crate) fn envelope_kind(s: &str) -> Result<EnvelopeKind, StoreError> {
+    EnvelopeKind::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope kind {s:?}")))
 }
 
 pub(crate) fn recipient_status(s: &str) -> Result<RecipientStatus, StoreError> {
@@ -439,6 +633,7 @@ mod tests {
     fn recipient_debug_hides_personal_data() {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
+            template_required: None,
             envelope_id: EnvelopeId(Uuid::nil()),
             recipient_id: 1,
             recipient_id_guid: RecipientIdGuid(Uuid::nil()),

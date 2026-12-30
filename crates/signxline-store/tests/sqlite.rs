@@ -6,8 +6,8 @@ use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, BlobId, EnvelopeId, KeyRing, MasterKey, UserId};
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, Migration, Store,
-    User, UserStatus, Viewer, storetest,
+    Account, AccountChange, AuditEventRow, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow,
+    Migration, Store, User, UserStatus, Viewer, storetest,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -31,21 +31,83 @@ async fn storetest_on_sqlite() {
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
 async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
-    let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
+    let (account, viewer, event) = stored_envelope(store, None, |_| Actor::System).await;
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.append_audit_event(account, &viewer, &event)
-            .await
-            .unwrap()
+        tx.append_audit_event(
+            account,
+            &viewer,
+            &event,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     (account, viewer, event)
+}
+
+/// Writes a document the way a server before the templates migration did:
+/// the document insert's visibility check reads the envelope's `kind` column.
+async fn insert_old_document(raw: &mut SqliteConnection, d: &DocumentRow) {
+    sqlx::query(
+        "INSERT INTO document (envelope_id, document_id, doc_order, name, file_extension,
+                               blob_id, size, sha256, source_blob_id, source_extension)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+    )
+    .bind(d.envelope_id.to_string())
+    .bind(i64::from(d.document_id))
+    .bind(i64::from(d.order))
+    .bind(&d.name)
+    .bind(&d.file_extension)
+    .bind(d.blob_id.to_string())
+    .bind(i64::try_from(d.size).unwrap())
+    .bind(d.sha256.to_vec())
+    .execute(&mut *raw)
+    .await
+    .unwrap();
+}
+
+/// Writes an envelope the way a server before the templates migration did:
+/// without the `kind` column, which defaults to `envelope` (Plan 2.1 §7).
+async fn insert_old_envelope(raw: &mut SqliteConnection, e: &EnvelopeRow) {
+    let millis = |t: OffsetDateTime| (t.unix_timestamp_nanos() / 1_000_000) as i64;
+    sqlx::query(
+        "INSERT INTO envelope (id, account_id, sender_user_id, status, version, folder,
+            deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
+            last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
+            purge_state, transform_pdf_fields)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(e.id.to_string())
+    .bind(e.account_id.to_string())
+    .bind(e.sender_user_id.to_string())
+    .bind(e.status.as_str())
+    .bind(e.folder.as_str())
+    .bind(e.deleted_at.map(millis))
+    .bind(millis(e.created_at))
+    .bind(e.sent_at.map(millis))
+    .bind(e.delivered_at.map(millis))
+    .bind(e.completed_at.map(millis))
+    .bind(e.declined_at.map(millis))
+    .bind(e.voided_at.map(millis))
+    .bind(millis(e.last_status_at))
+    .bind(&e.email_subject)
+    .bind(&e.email_blurb)
+    .bind(e.current_routing_order.map(i64::from))
+    .bind(&e.voided_reason)
+    .bind(&e.purge_state)
+    .bind(e.transform_pdf_fields)
+    .execute(&mut *raw)
+    .await
+    .unwrap();
 }
 
 /// Stores an account, its sender and an envelope. Returns the envelope's
 /// first audit event too, by the `actor` made from the sender, not stored.
 async fn stored_envelope(
     store: &dyn Store,
+    legacy: Option<&str>,
     actor: impl FnOnce(&User) -> Actor,
 ) -> (AccountId, Viewer, AuditEventRow) {
     let at =
@@ -66,6 +128,7 @@ async fn stored_envelope(
         created_at: at,
     };
     let envelope = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -104,15 +167,24 @@ async fn stored_envelope(
         hash: audit_hash(&record).unwrap(),
         record,
     };
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
+    if let Some(url) = legacy {
+        storetest::legacy_account(url, &account).await;
+    }
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
+    if legacy.is_none() {
+        tx.upsert_account(&account).await.unwrap();
+    }
     tx.upsert_user(&user).await.unwrap();
-    tx.insert_envelope(account.id, &envelope).await.unwrap();
+    if legacy.is_none() {
+        tx.insert_envelope(account.id, &envelope).await.unwrap();
+    }
     tx.commit().await.unwrap();
+    if let Some(url) = legacy {
+        let mut raw = SqliteConnection::connect(url).await.unwrap();
+        insert_old_envelope(&mut raw, &envelope).await;
+        raw.close().await.unwrap();
+    }
     (account.id, viewer, event)
 }
 
@@ -141,9 +213,14 @@ async fn refused_with(sql: &'static str, expected: &str) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.audit_events(account, &viewer, event.record.envelope_id)
-            .await
-            .unwrap(),
+        tx.audit_events(
+            account,
+            &viewer,
+            event.record.envelope_id,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         [event]
     );
     tx.commit().await.unwrap();
@@ -211,7 +288,7 @@ async fn an_older_audit_event_still_verifies() {
         .migrate_with(migrations_before(&store, "signing"))
         .await
         .unwrap();
-    let (account, viewer, event) = stored_envelope(&store, |user| Actor::User {
+    let (account, viewer, event) = stored_envelope(&store, Some(&url), |user| Actor::User {
         id: user.id,
         name: user.name.clone(),
     })
@@ -226,7 +303,7 @@ async fn an_older_audit_event_still_verifies() {
     .bind(account.to_string())
     .bind(r.envelope_id.to_string())
     .bind(r.at.unix_timestamp() * 1000)
-    .bind(viewer.user.to_string())
+    .bind(viewer.owner.to_string())
     .bind(&r.action)
     .bind(r.prev_hash.to_vec())
     .bind(event.hash.to_vec())
@@ -237,7 +314,14 @@ async fn an_older_audit_event_still_verifies() {
 
     store.migrate().await.unwrap();
     let mut tx = store.begin().await.unwrap();
-    let read = tx.audit_events(account, &viewer, r.envelope_id).await;
+    let read = tx
+        .audit_events(
+            account,
+            &viewer,
+            r.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     let read = read.unwrap();
     assert_eq!(read, [event]);
     assert_eq!(
@@ -300,7 +384,7 @@ async fn preparation_error_pair_checked() {
 /// (order 2), a draft with the flag and no document, a draft without the
 /// flag and a sent envelope with it, each but the second with a document.
 /// Only store methods that the schema before Plan 1.4b has are used.
-async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId; 4]) {
+async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [EnvelopeId; 4]) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -319,6 +403,7 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
         created_at: at,
     };
     let draft = |transform: bool| EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -341,16 +426,14 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
         transform_pdf_fields: transform,
     };
     let sent = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Sent,
         folder: Folder::SentItems,
         sent_at: Some(at),
         ..draft(true)
     };
     let envelopes = [draft(true), draft(true), draft(false), sent];
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let blob = || {
         let id = BlobId::new();
         BlobMeta {
@@ -375,30 +458,38 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
             size: blob.size,
             sha256: blob.sha256,
             source: None,
+            reflow: None,
         };
     let (a, v) = (account.id, viewer);
+    storetest::legacy_account(url, &account).await;
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut raw = SqliteConnection::connect(url).await.unwrap();
     for e in &envelopes {
-        tx.insert_envelope(a, e).await.unwrap();
+        insert_old_envelope(&mut raw, e).await;
     }
+    raw.close().await.unwrap();
     let docs = [
         (envelopes[0].id, 2, 1),
         (envelopes[0].id, 1, 2),
         (envelopes[2].id, 1, 1),
         (envelopes[3].id, 1, 1),
     ];
+    let mut tx = store.begin().await.unwrap();
+    let mut written = Vec::new();
     for (e, document_id, order) in docs {
         let b = blob();
         tx.insert_blob_meta(&b).await.unwrap();
-        assert!(
-            tx.insert_document(a, &v, e, &document(e, document_id, order, &b))
-                .await
-                .unwrap()
-        );
+        written.push(document(e, document_id, order, &b));
     }
     tx.commit().await.unwrap();
+    let mut raw = SqliteConnection::connect(url).await.unwrap();
+    for d in &written {
+        insert_old_document(&mut raw, d).await;
+    }
+    raw.close().await.unwrap();
+    let _ = (a, v);
     (a, v, envelopes.map(|e| e.id))
 }
 
@@ -413,12 +504,14 @@ async fn migration_blocks_transform_drafts() {
     let store = SqliteStore::open(&url).await.unwrap();
     let before = migrations_before(&store, "pdf_server");
     store.migrate_with(before).await.unwrap();
-    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
+    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store, &url).await;
     store.migrate().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.envelope_prep(a, &v, blocked).await.unwrap(),
+        tx.envelope_prep(a, &v, blocked, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(EnvelopePrepRow {
             envelope_id_stamping: false,
             preparation_error: Some(("INVALID_REQUEST_PARAMETER".to_owned(), 2)),
@@ -428,13 +521,19 @@ async fn migration_blocks_transform_drafts() {
     );
     for e in [empty, plain, sent] {
         assert_eq!(
-            tx.envelope_prep(a, &v, e).await.unwrap(),
+            tx.envelope_prep(a, &v, e, signxline_store::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             Some(EnvelopePrepRow::default()),
             "{e}"
         );
     }
     for e in [blocked, empty, plain, sent] {
-        for d in tx.document_preps(a, &v, e).await.unwrap() {
+        for d in tx
+            .document_preps(a, &v, e, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+        {
             assert!(!d.transform_pdf_fields, "{e}: {d:?}");
         }
     }
@@ -493,4 +592,251 @@ async fn completion_storage() {
         assert!(err.to_string().contains("immutable"), "{err}");
     }
     raw.close().await.unwrap();
+}
+
+/// `account_change` is only ever added to (Plan 3.5 spec §8).
+#[tokio::test]
+async fn account_change_is_append_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let account = stored_audit_event(&store).await.0;
+    let before = stored_change(&store, account).await;
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    for sql in [
+        "UPDATE account_change SET action = 'x'",
+        "DELETE FROM account_change",
+        "REPLACE INTO account_change (account_id, seq, at, action, details)
+         SELECT account_id, seq, at, 'x', details FROM account_change",
+    ] {
+        let err = sqlx::query(sql).execute(&mut raw).await.expect_err(sql);
+        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+    }
+    raw.close().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.account_changes(account).await.unwrap(), [(1, before)]);
+}
+
+/// Stores a change of the account's settings and returns it.
+async fn stored_change(store: &dyn Store, account_id: AccountId) -> AccountChange {
+    let change = AccountChange {
+        account_id,
+        at: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        actor: None,
+        client_ip: None,
+        action: "settings".to_owned(),
+        details: serde_json::json!({}),
+    };
+    let mut tx = store.begin().await.unwrap();
+    tx.append_account_change(&change).await.unwrap();
+    tx.commit().await.unwrap();
+    change
+}
+
+/// The reflow columns of Plan 2.4: NULL on every existing document; a kind
+/// only with its resolved document and the reverse; settings only with a
+/// kind and in range.
+#[tokio::test]
+async fn reflow_columns_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("r.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let (_, _, envelopes) = transform_drafts(&store, &url).await;
+    let e = envelopes[2].to_string();
+
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    let nulls: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM document WHERE reflow_kind IS NOT NULL
+            OR reflow_document IS NOT NULL OR reflow_max_screen_width IS NOT NULL
+            OR reflow_toggle IS NOT NULL OR reflow_header_label IS NOT NULL
+            OR reflow_remove_empty_tags IS NOT NULL",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    assert_eq!(nulls.0, 0, "existing documents have no reflow");
+    for sql in REFLOW_REFUSED {
+        let sql = sql.replace("$1", "?");
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&e)
+            .execute(&mut raw)
+            .await
+            .expect_err(&sql);
+        assert!(err.to_string().contains("CHECK constraint"), "{sql}: {err}");
+    }
+    for sql in REFLOW_TAKEN {
+        let sql = sql.replace("$1", "?");
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&e)
+            .execute(&mut raw)
+            .await
+            .expect(&sql);
+        assert_eq!(done.rows_affected(), 1, "{sql}");
+    }
+    raw.close().await.unwrap();
+}
+
+/// Updates of the one document of an envelope (`$1`) that the reflow
+/// columns' CHECKs refuse, from a document without a reflow.
+const REFLOW_REFUSED: [&str; 10] = [
+    "UPDATE document SET reflow_kind = 'pdf', reflow_document = x'7b7d' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_document = x'7b7d' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_max_screen_width = 800 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_toggle = TRUE WHERE envelope_id = $1",
+    "UPDATE document SET reflow_header_label = 'Order' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_remove_empty_tags = 'p' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_max_screen_width = 0 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_max_screen_width = 10001 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_header_label = '' WHERE envelope_id = $1",
+];
+
+/// Updates the CHECKs take, in order, ending without a reflow.
+const REFLOW_TAKEN: [&str; 5] = [
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_max_screen_width = 1, reflow_toggle = FALSE,
+        reflow_header_label = 'Order', reflow_remove_empty_tags = 'p,div'
+     WHERE envelope_id = $1",
+    "UPDATE document SET reflow_max_screen_width = 10000 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'template' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_max_screen_width = NULL, reflow_toggle = NULL,
+        reflow_header_label = NULL, reflow_remove_empty_tags = NULL
+     WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = NULL, reflow_document = NULL WHERE envelope_id = $1",
+];
+
+mod rights;
+
+#[tokio::test]
+async fn upgrade_keeps_rights() {
+    upgrade_from("templates").await;
+    upgrade_from("rights").await;
+    upgrade_from("identity").await;
+}
+async fn upgrade_from(next: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rights.db").display()
+    );
+    let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    store
+        .migrate_with(migrations_before(&*store, next))
+        .await
+        .unwrap();
+    if next == "identity" {
+        sqlx::query(
+            "INSERT INTO app_user (id,email,name,status,created_at)
+                     VALUES ('u','u@test','U','active',1000)",
+        )
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO console_pending(id_hash,session_hash,expires_at,destination)
+                     VALUES ($1,$2,3000,'console')",
+        )
+        .bind(vec![1u8; 32])
+        .bind(vec![2u8; 32])
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO login_session(session_hash,user_id,created_at,expires_at,totp_passed,totp_failures)
+                     VALUES ($1,'u',1000,3000,FALSE,0)").bind(vec![3u8;32]).execute(&mut raw).await.unwrap();
+    } else {
+        sqlx::raw_sql(rights::OLD_MEMBERS)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
+    if next == "rights" {
+        sqlx::raw_sql(rights::OLD_TEMPLATE)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
+    store.migrate().await.unwrap();
+    if next == "rights" {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(rights::KEPT)
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    if next == "identity" {
+        sqlx::query("INSERT INTO identity_permit VALUES ('u',1)")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        // A legacy row has no freshness requirement. Exercise the optional
+        // console guard directly, since the console never asks for prompt=login.
+        assert_eq!(
+            sqlx::query(
+                "UPDATE console_pending SET force_login_at=2000 WHERE force_login_at IS NULL"
+            )
+            .execute(&mut raw)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        let mut tx = store.begin().await.unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(2).unwrap();
+        assert!(
+            !tx.rebind_console_pending([1; 32], [2; 32], [3; 32], now)
+                .await
+                .unwrap()
+        );
+        assert!(tx.console_pending([1; 32], [2; 32], now).await.unwrap());
+        tx.rollback().await.unwrap();
+        sqlx::query("SELECT force_login_at FROM auth_request")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    } else {
+        let n: i64 = sqlx::query_scalar(rights::UPGRADED)
+            .fetch_one(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+    raw.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_account_has_profiles_and_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rights.db").display()
+    );
+    let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    storetest::new_account_rights(store.clone()).await;
+    let counts: (i64, i64, i64) = sqlx::query_as(rights::BUILTINS)
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(counts, (3, 2, 1));
+    raw.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn closed_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rights.db").display()
+    );
+    let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+    storetest::closed_host(store).await;
 }

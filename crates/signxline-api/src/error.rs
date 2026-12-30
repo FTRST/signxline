@@ -13,9 +13,12 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::task::JoinError;
 
-/// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
-/// §11.2): the codes the public pages list, the one a public DocuSign
-/// repository shows, then signxline's own ten (D-0006).
+/// The most characters of an HTML reader's text in a message.
+const MAX_SOURCE_TEXT: usize = 300;
+
+/// Every public REST code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
+/// §11.2): the codes the public pages list, the ones public DocuSign
+/// repositories show, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
     "BULK_SEND_ACCOUNT_HAS_TOO_MANY_QUEUED_ENVELOPES",
@@ -47,11 +50,14 @@ pub const ALL_CODES: &[&str] = &[
     "PDF_VALIDATION_FAILED",
     "USER_AUTHENTICATION_FAILED",
     "USER_LACKS_PERMISSIONS",
+    "ACCOUNT_LACKS_PERMISSIONS",
     "RESOURCE_NOT_FOUND",
     "ANCHOR_TAG_PROCESSING_FAILURE",
     "PAGE_IMAGE_NOT_FOUND",
     // Shown by a public DocuSign repository (Plan 1.4b spec §6.4, §11.2).
     "ANCHOR_TAB_STRING_NOT_FOUND",
+    // Shared access (D-0326).
+    "USER_NOT_FOUND",
     // signxline's own (D-0006; Plan 1.4b spec §11.2).
     "TAB_DOES_NOT_EXIST",
     "INVALID_REQUEST_BODY",
@@ -63,6 +69,10 @@ pub const ALL_CODES: &[&str] = &[
     "UNSUPPORTED_FILE_TYPE",
     "REQUEST_TOO_LARGE",
     "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+    // Plan 2.1 (D-0217): the public pages list no code for a missing template.
+    "TEMPLATE_DOES_NOT_EXIST",
+    // Listed on the troubleshooting page (Plan 2.1 spec §5.1).
+    "INVALID_USERNAME_FOR_RECIPIENT",
 ];
 
 /// The code [`ApiError::Internal`] and [`ApiError::Busy`] report through
@@ -92,6 +102,10 @@ pub enum ApiError {
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
     /// not see (spec §7.3, D-0130).
     EnvelopeDoesNotExist,
+    /// `TEMPLATE_DOES_NOT_EXIST`, `404`: no such template, or one the caller
+    /// may not see (Plan 2.1 spec §4, D-0217). Ours: the public pages list
+    /// no code.
+    TemplateDoesNotExist,
     /// `ENVELOPE_INVALID_STATUS`: the envelope's status does not allow the
     /// operation.
     EnvelopeInvalidStatus,
@@ -99,6 +113,7 @@ pub enum ApiError {
     EnvelopeCannotVoidInvalidState,
     /// `INVALID_REQUEST_PARAMETER`.
     InvalidRequestParameter,
+    InvalidSetting(String),
     /// `INVALID_RECIPIENT_ID`, with the ID the caller sent.
     InvalidRecipientId {
         recipient_id: String,
@@ -106,6 +121,12 @@ pub enum ApiError {
     /// `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`, with the recipient's ID (never
     /// the address).
     InvalidEmailAddressForRecipient {
+        recipient_id: String,
+    },
+    /// `INVALID_USERNAME_FOR_RECIPIENT`, with the template recipient's ID:
+    /// a role with an address and no name, a required role without either,
+    /// or a name that isn't the template's (Plan 2.1 spec §5.1).
+    InvalidUserNameForRecipient {
         recipient_id: String,
     },
     /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
@@ -161,6 +182,12 @@ pub enum ApiError {
     /// `USER_LACKS_PERMISSIONS`, `403`: a member without the role the
     /// operation needs.
     UserLacksPermissions,
+    /// `ACCOUNT_LACKS_PERMISSIONS`: an admin turned `setting` off.
+    AccountLacksPermissions {
+        setting: &'static str,
+    },
+    /// No active member of this account has this ID.
+    UserNotFound,
     /// `RESOURCE_NOT_FOUND`, `404`: no operation under `/restapi` matches.
     ResourceNotFound,
     /// `INVALID_REQUEST_BODY`, `400`: the body is not valid JSON or
@@ -180,6 +207,11 @@ pub enum ApiError {
     },
     /// `ENVELOPE_IS_INCOMPLETE`.
     EnvelopeIsIncomplete,
+    /// `ENVELOPE_IS_INCOMPLETE`: a custom field that the account requires has no
+    /// value. With the account's `fieldId`.
+    RequiredFieldEmpty {
+        field_id: u32,
+    },
     /// `FOLDER_DOES_NOT_EXIST`.
     FolderDoesNotExist,
     /// `CUSTOM_FIELD_DOES_NOT_EXIST`, with the caller's `fieldId`.
@@ -219,9 +251,21 @@ pub enum ApiError {
     InvalidParameterAt {
         path: String,
     },
+    /// `INVALID_REQUEST_PARAMETER` for an HTML source the reader refused
+    /// (Plan 2.4 spec §4): the place in the source or the request, and the
+    /// reader's own text, which names the tag, attribute, kind or label.
+    SourceRefused {
+        path: String,
+        text: String,
+    },
     /// No render worker slot was free in time: `503` with `Retry-After` and
     /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
     Busy,
+    RevisionRequired,
+    ReceiptConflict,
+    RevisionChanged,
+    /// What would happen isn't what the caller has confirmed.
+    ReviewChanged,
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -243,15 +287,17 @@ impl ApiError {
     pub fn code(&self) -> &'static str {
         match self {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
+            ApiError::TemplateDoesNotExist => "TEMPLATE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
-            ApiError::InvalidRequestParameter | ApiError::ValueOfOtherViewers { .. } => {
-                "INVALID_REQUEST_PARAMETER"
-            }
+            ApiError::InvalidSetting(_)
+            | ApiError::InvalidRequestParameter
+            | ApiError::ValueOfOtherViewers { .. } => "INVALID_REQUEST_PARAMETER",
             ApiError::InvalidRecipientId { .. } => "INVALID_RECIPIENT_ID",
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
             }
+            ApiError::InvalidUserNameForRecipient { .. } => "INVALID_USERNAME_FOR_RECIPIENT",
             ApiError::EnvelopeHasDuplicateRecipients => "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
@@ -268,13 +314,17 @@ impl ApiError {
             }
             ApiError::UserAuthenticationFailed => "USER_AUTHENTICATION_FAILED",
             ApiError::UserLacksPermissions => "USER_LACKS_PERMISSIONS",
+            ApiError::AccountLacksPermissions { .. } => "ACCOUNT_LACKS_PERMISSIONS",
+            ApiError::UserNotFound => "USER_NOT_FOUND",
             ApiError::ResourceNotFound => "RESOURCE_NOT_FOUND",
             ApiError::InvalidRequestBody { .. } | ApiError::UnsupportedMediaType => {
                 "INVALID_REQUEST_BODY"
             }
             ApiError::VoidedReasonRequired => "VOIDED_REASON_REQUIRED",
             ApiError::DuplicateDocumentId { .. } => "DUPLICATE_DOCUMENT_ID",
-            ApiError::EnvelopeIsIncomplete => "ENVELOPE_IS_INCOMPLETE",
+            ApiError::EnvelopeIsIncomplete | ApiError::RequiredFieldEmpty { .. } => {
+                "ENVELOPE_IS_INCOMPLETE"
+            }
             ApiError::FolderDoesNotExist => "FOLDER_DOES_NOT_EXIST",
             ApiError::CustomFieldDoesNotExist { .. } => "CUSTOM_FIELD_DOES_NOT_EXIST",
             ApiError::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
@@ -308,6 +358,11 @@ impl ApiError {
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
             ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
+            ApiError::SourceRefused { .. } => "INVALID_REQUEST_PARAMETER",
+            ApiError::RevisionRequired => "REVISION_REQUIRED",
+            ApiError::ReceiptConflict => "REQUEST_ID_REUSED",
+            ApiError::ReviewChanged => "REVIEW_CHANGED",
+            ApiError::RevisionChanged => "REVISION_CHANGED",
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
     }
@@ -318,19 +373,25 @@ impl ApiError {
         match self {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
             ApiError::UserLacksPermissions => StatusCode::FORBIDDEN,
-            ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
+            ApiError::UserNotFound => StatusCode::BAD_REQUEST,
+            ApiError::ResourceNotFound | ApiError::TemplateDoesNotExist => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::RevisionRequired => StatusCode::PRECONDITION_REQUIRED,
+            ApiError::ReceiptConflict | ApiError::ReviewChanged => StatusCode::CONFLICT,
+            ApiError::RevisionChanged => StatusCode::PRECONDITION_FAILED,
             ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
             | ApiError::EnvelopeInvalidStatus
             | ApiError::EnvelopeCannotVoidInvalidState
             | ApiError::InvalidRequestParameter
+            | ApiError::InvalidSetting(_)
             | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
+            | ApiError::InvalidUserNameForRecipient { .. }
             | ApiError::EnvelopeHasDuplicateRecipients
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
@@ -347,6 +408,7 @@ impl ApiError {
             | ApiError::VoidedReasonRequired
             | ApiError::DuplicateDocumentId { .. }
             | ApiError::EnvelopeIsIncomplete
+            | ApiError::RequiredFieldEmpty { .. }
             | ApiError::FolderDoesNotExist
             | ApiError::CustomFieldDoesNotExist { .. }
             | ApiError::UnsupportedFileType
@@ -363,16 +425,19 @@ impl ApiError {
             | ApiError::BulkSendRecipientIdsMustBeUnique
             | ApiError::BulkSendMaxCopiesExceeded
             | ApiError::WorkflowUpdateNotAllowed
+            | ApiError::AccountLacksPermissions { .. }
             | ApiError::AnchorTagProcessingFailure { .. }
             | ApiError::PageImageNotFound
             | ApiError::AnchorTabStringNotFound { .. }
             | ApiError::TabDoesNotExist { .. }
-            | ApiError::InvalidParameterAt { .. } => StatusCode::BAD_REQUEST,
+            | ApiError::InvalidParameterAt { .. }
+            | ApiError::SourceRefused { .. } => StatusCode::BAD_REQUEST,
         }
     }
 
     /// The `message`: fixed text of signxline's own, plus at most the ID
-    /// the caller sent or a field's path.
+    /// the caller sent or a field's path; for an HTML source, the reader's
+    /// text naming a tag, attribute, kind or the sender's own tab label.
     pub fn message(&self) -> String {
         match self {
             ApiError::BulkSendAccountHasTooManyQueuedEnvelopes => {
@@ -401,6 +466,7 @@ impl ApiError {
             ApiError::BulkSendMaxCopiesExceeded => "The list contains too many copies.".to_owned(),
             ApiError::WorkflowUpdateNotAllowed => "The workflow cannot be updated now.".to_owned(),
             ApiError::EnvelopeDoesNotExist => "The envelope does not exist.".to_owned(),
+            ApiError::TemplateDoesNotExist => "The template does not exist.".to_owned(),
             ApiError::EnvelopeInvalidStatus => {
                 "The envelope's status does not allow this operation.".to_owned()
             }
@@ -411,6 +477,7 @@ impl ApiError {
                 "A form field of document {document_id} fills a tab in a document with other \
                  viewers."
             ),
+            ApiError::InvalidSetting(path) => format!("Invalid setting: {path}"),
             ApiError::InvalidRequestParameter => {
                 "A request parameter is missing or not valid.".to_owned()
             }
@@ -419,6 +486,9 @@ impl ApiError {
             }
             ApiError::InvalidEmailAddressForRecipient { recipient_id } => {
                 format!("Recipient {recipient_id} has an email address that is not valid.")
+            }
+            ApiError::InvalidUserNameForRecipient { recipient_id } => {
+                format!("Recipient {recipient_id} has no user name, or not the template's.")
             }
             ApiError::EnvelopeHasDuplicateRecipients => {
                 "The envelope names a recipient ID more than once.".to_owned()
@@ -466,6 +536,10 @@ impl ApiError {
             ApiError::UserLacksPermissions => {
                 "The user lacks the permission this operation needs.".to_owned()
             }
+            ApiError::AccountLacksPermissions { setting } => {
+                format!("The account's settings do not allow this: {setting}")
+            }
+            ApiError::UserNotFound => "No active member has this ID.".to_owned(),
             ApiError::ResourceNotFound => "No resource exists at this address.".to_owned(),
             ApiError::InvalidRequestBody { path: Some(path) } => {
                 format!("The request body is not valid JSON or a field has the wrong type: {path}")
@@ -487,6 +561,9 @@ impl ApiError {
                     .to_owned()
             }
             ApiError::FolderDoesNotExist => "The folder does not exist.".to_owned(),
+            ApiError::RequiredFieldEmpty { field_id } => {
+                format!("The account requires a value in the custom field {field_id}.")
+            }
             ApiError::CustomFieldDoesNotExist { field_id } => {
                 format!("The custom field does not exist: {field_id}")
             }
@@ -515,6 +592,17 @@ impl ApiError {
             ApiError::InvalidParameterAt { path } => {
                 format!("A request parameter is missing or not valid: {path}")
             }
+            ApiError::SourceRefused { path, text } => {
+                // The path holds the source's tag names, as long as the
+                // sender wrote them.
+                let path: String = path.chars().take(MAX_SOURCE_TEXT).collect();
+                let text: String = text.chars().take(MAX_SOURCE_TEXT).collect();
+                format!("The HTML source can't be used: {path}: {text}")
+            }
+            ApiError::RevisionRequired => "Supply the edit revision.".into(),
+            ApiError::ReceiptConflict => "Request ID already used.".into(),
+            ApiError::ReviewChanged => "The effects differ from the ones confirmed.".into(),
+            ApiError::RevisionChanged => "The envelope has changed.".into(),
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => {
                 "The server could not complete the request.".to_owned()
             }
@@ -601,5 +689,19 @@ mod tests {
         let details = ErrorDetails::of_item(&ApiError::UnsupportedFileType).unwrap();
         assert_eq!(details.error_code, "UNSUPPORTED_FILE_TYPE");
         assert_eq!(details.message, ApiError::UnsupportedFileType.message());
+    }
+
+    /// The path and the text of a refused HTML source are cut alike: both
+    /// can hold what the sender wrote, at any length.
+    #[test]
+    fn a_refused_source_is_cut() {
+        let long = "x".repeat(5000);
+        let message = ApiError::SourceRefused {
+            path: format!("documents[0].htmlDefinition.source /html[1]/{long}"),
+            text: long.clone(),
+        }
+        .message();
+        assert!(message.chars().count() < 700, "{}", message.len());
+        assert!(message.starts_with("The HTML source can't be used: documents[0]"));
     }
 }

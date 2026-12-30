@@ -11,6 +11,11 @@ The desktop app has versions and releases of its own.
 
 ### Upgrade
 
+- Stop all servers and workers briefly before migrating to permission
+  profiles. Old processes cannot enforce viewer rights or closed memberships.
+  Existing admins and senders keep their rights as DS Admin and DS Sender.
+  Repeating a seed no longer resets an existing member's profile.
+
 - Stop and drain **all HTTP servers, schedulers and workers** before the
   workflow migration. Older processes can bypass holds and visibility checks.
   Take a backup before migrating. SQLite blocks all writes and PostgreSQL
@@ -18,9 +23,102 @@ The desktop app has versions and releases of its own.
   The new schema rejects older binaries at startup. To roll back before
   reopening traffic, restore the backup. Once writes resume, fix forward.
   Existing envelopes keep their previous behaviour.
+- **Templates are rows of `envelope` with a kind.** Stop and drain **all HTTP
+  servers, schedulers and workers** before the templates migration. An older
+  server reads no kind: it would take a template for a draft and could send it.
+  The new schema rejects older binaries at startup. Take a backup before
+  migrating. To roll back before reopening traffic, restore the backup. Once
+  writes resume, fix forward. Existing envelopes are of kind `envelope` and
+  keep their previous behaviour.
+- **Sending console: the same goes for its migrations.** Stop all servers and
+  workers, take a backup, then migrate. One migration adds two columns to the
+  envelope table and reads every row of it once. Older versions refuse to start
+  afterwards, so going back means restoring the backup.
+- **Account settings: replace all servers and workers first, then change settings.** An
+  older server ignores them: it doesn't add the account's custom fields to envelopes,
+  and lets through what an admin has turned off. An older `signxline seed` can also undo
+  changes. Going back to an older version keeps the settings, without their effect.
+- **Responsive signing: stop all servers and workers for its migration.** It adds
+  empty columns to the document table. An older server that replaced a document
+  sent as HTML would keep its reflowed text beside the new file, so older
+  versions must not run beside the new one. Existing documents are unchanged.
+- The operator can't set a password of less than six characters any more. Existing
+  passwords stay valid, and a seed file that holds one can run again.
 
 ### Added
 
+- **Sign in with your own login provider.** People can use your organisation's OpenID
+  Connect provider beside signxline's passwords, or instead of them with
+  `password_login: false`. The operator allows existing users once with
+  `user identity allow`. See [the guide](docs/sign-in.md).
+- Manage users, groups, permission profiles and shared access through the
+  API. Invite members by email or print a replacement link with
+  `user activate`. See [account access](README.md#account-access).
+
+- **Templates over the API.** These work as in DocuSign's API, unless
+  [the matrix](docs/compat/matrix.md) or the
+  [decisions](docs/compat/decisions.md) (D-0210 to D-0219) say otherwise:
+  - Create, list, read and change a template, with its documents, recipients
+    (each a role with a `roleName`), tabs, custom fields and page images.
+  - Delete a template by moving it to the recycle bin with `PUT
+    /folders/recyclebin`, and bring it back the same way.
+  - Make an envelope from a template with `templateId` and `templateRoles`, or
+    from several with `compositeTemplates`, in JSON or multipart. A role left
+    without a name and an address is left out unless the template requires it.
+  - A new error code, `TEMPLATE_DOES_NOT_EXIST` (404), and
+    `INVALID_USERNAME_FOR_RECIPIENT` for a role sent with an email but no
+    name, with a name other than the template's, or required and left empty.
+  - Sharing templates, and the template settings for locks, notification and
+    workflow, aren't offered yet.
+- **Sending console.** Open `/console/` on the OAuth host. Sign in with
+  your password and, when enabled, your second factor. Upload documents,
+  prepare a draft, place fields, send, track progress and download files.
+  Drafts follow account defaults. If a required account field is empty,
+  review names it so an application or administrator can fill it in.
+  Restore deleted drafts before the worker purges them after
+  `api.draft_retention_days` (30 days by default).
+- **Sending views.** Applications can open sender, edit, correct and account
+  console views. A console link grants the sender's account rights even when
+  it opens one envelope. Only envelope views allow framing. Set
+  `console.frame_ancestors` to trusted HTTPS origins to enable it. A browser that
+  keeps no cookies for a site in a frame, as some versions of Safari, shows how to
+  open the view in a tab of its own instead.
+- **Limits of the console.** Files that were uploaded and not used take at most four
+  times `api.envelope_max_bytes` for each login or view, until they expire. The lists
+  of an envelope have at most 10,000 options together. An account's reviews before
+  sending run one after the other.
+- **Integration keys.** Use `signxline integration-key disable --key ID` to
+  stop access through a key and `signxline integration-key enable --key ID`
+  to allow it again.
+- **Account settings over the API,** for the account's admins. Without a change
+  everything stays as it was. Settings that would have no effect are refused by name, so
+  a client that sends a full settings object from DocuSign gets an error
+  ([decisions](docs/compat/decisions.md) D-0350 to D-0356):
+  - The date format of signing dates, the default expiry and reminders of envelopes,
+    the envelope ID stamp, and a format for access codes.
+  - Switches for bulk sending, embedded signing and six types of fields. What is
+    out already keeps working.
+  - Rules for new passwords.
+  - Custom fields of the account, which every new envelope gets. A required one stops
+    sends that leave it empty, also those of programs that don't know it.
+  - A record of each change in the database, in the table `account_change`.
+
+  If a seed file has a `date_format`, each run of `signxline seed` puts that value back
+  over the admin's.
+- **Responsive signing.** These work as in DocuSign's API, unless
+  [the matrix](docs/compat/matrix.md) or the
+  [decisions](docs/compat/decisions.md) (D-0240 to D-0249) say otherwise:
+  - Send a document as HTML with `documents[].htmlDefinition`, on envelope
+    create and on a draft's `PUT …/documents`. It is laid out as a US Letter
+    PDF at once; fields come from `data-ds-type` tags and from markers that a
+    request tab names.
+  - Signers read such a document as text that fits the screen (with
+    `maxScreenWidth`, only up to that width), and can switch to the pages
+    unless the sender turned the switch off. Envelopes made from a template keep this.
+  - Read the HTML and settings back, and preview them, with the four
+    `htmlDefinitions` and `responsive_html_preview` operations of envelopes.
+  - Images, merged cells, hidden text and the field kinds `list`,
+    `radioGroup` and `note` are refused by name in HTML sources for now.
 - **Workflows over the API.** These work as in DocuSign's API, unless
   [the matrix](docs/compat/matrix.md) or the
   [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:
@@ -54,6 +152,11 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- The worker converts and prepares Office and other documents of a draft soon after
+  they arrive, also for drafts made over the API. Before, only the send did. The
+  worker therefore needs to reach the converter. While it can't, it tries again. A
+  document that can't be converted doesn't stop the draft from being changed, and a
+  send tries once more by itself.
 - Newly sent envelopes expire after 120 days by default. Set
   `api.default_expiry_days` to 1–3650 days to change the default or 0 to
   turn it off. Envelopes sent before the upgrade keep no deadline.
@@ -81,10 +184,27 @@ The desktop app has versions and releases of its own.
 
 ### Fixed
 
+- Applications that sign people in with DocuSign's SDKs couldn't get a token, because
+  signxline wanted the `redirect_uri` again when the code is exchanged. It is optional
+  now, as DocuSign documents it (D-0317).
+- The two downloads that signers are offered no longer have the same file name. A
+  signer's own copy is saved as `my-copy.pdf`, and all documents with the certificate
+  as `combined-with-certificate.pdf`. The API's file names stay as they were.
+- On a touch screen, the first tap on a signature could do nothing, because the page
+  moved the field into the middle before the tap had ended.
+- A converted document counts with the size of its PDF against
+  `api.envelope_max_bytes` when another document is added later.
 - **Security:** the signing page showed text that a PDF puts very far outside the
   page, and other PDF viewers don't. A sender could have shown signers something
   that isn't visible in the signed file. Such text now stays outside. The fault
   is in version 0.1.0-rc.2, too.
+- One account can no longer hold every send slot: its sends, tabs added after a
+  send and completion trials use at most half of `render.send_workers`, rounded up.
+  With the default of 2 that is one, so one account's sends run one at a time.
+- Tabs added after a send answer `503` with `Retry-After: 5` when no render slot
+  came free in time, as a send does, instead of `UNABLE_TO_LOAD_DOCUMENT`.
+- A change to a list tab's items, also a swap of two items with the same value, now
+  drops the value that the PDF's own field gave it, as any other change does.
 
 ## [0.1.0-rc.2]
 

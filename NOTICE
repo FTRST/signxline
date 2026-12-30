@@ -496,6 +496,9 @@ Third-party material
 
    The server embeds Vue, its runtime dependencies and helpers from Vite
    and @vitejs/plugin-vue (MIT). See THIRD-PARTY.txt for licence texts.
+   The sending console uses the same MIT Vue runtime. Its package-lock.json
+   records npm sources, versions and integrity for dependencies and tools.
+   The console uses system fonts and no third-party icons.
 
 15. Completion and evidence
 

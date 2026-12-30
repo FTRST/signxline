@@ -63,16 +63,16 @@ use signxline_oauth::{random, token};
 use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
-    BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx,
-    Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived, Detach, DisclosureRow,
-    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, HmacKeyRow,
-    InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, LostCodes,
-    MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, PageImageRow,
-    PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow, RefreshToken, RefreshUse,
-    Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow,
-    SigningSessionRow, SigningTx, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User,
-    UserStatus, ViewUse, Viewer,
+    Account, AccountChange, AccountFieldRow, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow,
+    AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, Builtin, Checked, CodeAttempt, CodeUse,
+    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived,
+    Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeKind,
+    EnvelopePrepRow, EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job,
+    KeyPurpose, LinkUse, LoginSession, LostCodes, MailPlace, MailRow, MailStatus, Membership,
+    Migration, NewDelivery, NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt,
+    RecipientRow, RecipientViewRow, RefreshToken, RefreshUse, RsaPublicKey, Save, SchemaState,
+    SessionGrant, Settled, SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, SourceState,
+    Store, StoreError, TabFilter, TabRow, TemplateRow, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -126,6 +126,27 @@ pub struct Env {
     pub faults: Arc<Faults>,
     /// The REST state's renderer, with its log of requests.
     pub renderer: Arc<renderer::LocalRenderer>,
+}
+
+/// Start the job with a rights change pending. SQLite waits at begin.
+pub async fn during_rights_change(e: &Env, job: impl Future<Output = ()>) {
+    let mut tx = e.store.begin().await.unwrap();
+    tx.change_rights(e.a.id).await.unwrap();
+    e.faults.order.lock().unwrap().clear();
+    if POSTGRES.try_with(|_| ()).is_ok() {
+        // Keep the change open until the job has discovered its account.
+        *e.faults.pause_at.lock().unwrap() = vec!["share_rights", "lock_due", "hold_copy"];
+        tokio::pin!(job);
+        tokio::select! {
+            () = &mut job => panic!("job skipped its claim"),
+            () = e.faults.reached.notified() => {}
+        }
+        assert_eq!(e.faults.order.lock().unwrap().last(), Some(&"share_rights"));
+        e.faults.release.notify_one();
+        tokio::join!(biased; &mut job, async { tx.commit().await.unwrap() });
+    } else {
+        tokio::join!(biased; job, async { tx.commit().await.unwrap() });
+    }
 }
 
 /// The build of the REST state in tests.
@@ -263,6 +284,24 @@ enum Preparing {
     Worker,
 }
 
+pub fn oauth_state(store: Arc<dyn Store>, ring: KeyRing, clock: Arc<dyn Clock>) -> Arc<OAuthState> {
+    Arc::new(OAuthState {
+        oidc: None,
+        token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
+        store: store.clone(),
+        keyring: ring.clone(),
+        clock,
+        hosts: HostsConfig {
+            oauth: vec![OAUTH_HOST.to_owned()],
+            rest: vec![REST_HOST.to_owned()],
+        },
+        limits: LimitsConfig::default(),
+        dev_http: true,
+        scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
+    })
+}
+
 async fn build_env(
     config: ApiConfig,
     preparing: Preparing,
@@ -286,20 +325,7 @@ async fn build_env(
             .await
             .unwrap()
     );
-    let oauth = Arc::new(OAuthState {
-        token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
-        store: store.clone(),
-        keyring: ring.clone(),
-        clock,
-        hosts: HostsConfig {
-            oauth: vec![OAUTH_HOST.to_owned()],
-            rest: vec![REST_HOST.to_owned()],
-        },
-        limits: LimitsConfig::default(),
-        dev_http: true,
-        scope_log: ScopeLog::default(),
-        limiter: Limiter::default(),
-    });
+    let oauth = oauth_state(store.clone(), ring.clone(), clock);
     let blob_dir = dir.path().join("blobs");
     let blobs = Blobs::new(
         &BlobConfig::Disk {
@@ -337,8 +363,8 @@ async fn build_env(
     let b = add_account(&*store, &ring, "Account B").await;
     let admin_a = add_user(&*store, "Admin A", "admin-a@example.test").await;
     let sender_a = add_user(&*store, "Sender A", "sender-a@example.test").await;
-    add_member(&*store, admin_a.id, a.id, Role::Admin).await;
-    add_member(&*store, sender_a.id, a.id, Role::Sender).await;
+    add_member(&*store, admin_a.id, a.id, Builtin::Admin).await;
+    add_member(&*store, sender_a.id, a.id, Builtin::Sender).await;
     Env {
         _dir: dir,
         store,
@@ -391,13 +417,16 @@ async fn add_user(store: &dyn Store, name: &str, email: &str) -> User {
     user
 }
 
-async fn add_member(store: &dyn Store, user: UserId, account: AccountId, role: Role) {
+async fn add_member(store: &dyn Store, user: UserId, account: AccountId, role: Builtin) {
     let mut tx = store.begin().await.unwrap();
     tx.upsert_membership(&Membership {
         user_id: user,
         account_id: account,
         is_default: true,
-        role,
+        profile: role.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -411,20 +440,51 @@ impl Env {
     }
 
     /// Makes `user` a member of `account` with `role`.
-    pub async fn add_member(&self, user: UserId, account: AccountId, role: Role) {
+    pub async fn add_member(&self, user: UserId, account: AccountId, role: Builtin) {
         add_member(&*self.store, user, account, role).await
     }
 
     /// A token for `user` with `scopes`, naming `account`, issued now and
     /// valid for an hour, signed by the live key as the server signs one.
     pub async fn token(&self, user: &User, account: AccountId, scopes: &[&str]) -> String {
+        self.token_for(user, account, scopes, IntegrationKeyId::new())
+            .await
+    }
+
+    /// A new integration key of account A.
+    pub async fn integration_key(&self) -> IntegrationKeyId {
+        let id = IntegrationKeyId::new();
+        let mut tx = self.store.begin().await.unwrap();
+        tx.insert_integration_key(&signxline_store::IntegrationKey {
+            id,
+            account_id: self.a.id,
+            name: "App".into(),
+            redirect_uris: vec![],
+            allowed_scopes: vec!["signature".into()],
+            created_at: self.clock.now(),
+            disabled: false,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// The same, issued to this integration key.
+    pub async fn token_for(
+        &self,
+        user: &User,
+        account: AccountId,
+        scopes: &[&str],
+        client_id: IntegrationKeyId,
+    ) -> String {
         let claims = AccessClaims {
             iss: ISS.to_owned(),
             sub: user.id,
             scope: scopes.join(" "),
             iat: self.clock.now(),
             exp: self.clock.now() + Duration::hours(1),
-            client_id: IntegrationKeyId::new(),
+            client_id,
             jti: signxline_oauth::random::token().expose().to_owned(),
             accounts: vec![account],
         };
@@ -567,6 +627,41 @@ impl Env {
         (status, headers, body)
     }
 
+    /// The settings of account A.
+    #[allow(dead_code)]
+    pub async fn settings(&self) -> Value {
+        let token = self.token_a(&self.admin_a).await;
+        let path = account_path(self.a.id, "/settings");
+        let (status, _, answer) = self
+            .call(
+                "Settings_GetSettings",
+                Method::GET,
+                &path,
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// An admin of account A changes its settings.
+    #[allow(dead_code)]
+    pub async fn set_settings(&self, body: &Value) {
+        let token = self.token_a(&self.admin_a).await;
+        let path = account_path(self.a.id, "/settings");
+        let (status, _, answer) = self
+            .call(
+                "Settings_PutSettings",
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
     /// As [`Env::call`], reading an answer of up to [`LARGE_BODY`]; every
     /// JSON answer is checked against the contract as `call` checks it.
     pub async fn call_large(
@@ -606,17 +701,28 @@ impl Env {
 
     /// An admin of account A, who sees every envelope of A.
     pub fn admin_viewer(&self) -> Viewer {
-        Viewer {
-            user: self.admin_a.id,
-            admin: true,
-        }
+        Viewer::new(self.admin_a.id, true)
     }
 
     /// How many envelopes account A has, read from the real store.
     pub async fn envelope_count(&self) -> u64 {
         let mut tx = self.store.begin().await.unwrap();
         let (_, total) = tx
-            .list_envelopes(self.a.id, &self.admin_viewer(), &EnvelopeFilter::default())
+            .list_envelopes(
+                self.a.id,
+                &self.admin_viewer(),
+                &EnvelopeFilter {
+                    kind: EnvelopeKind::Envelope,
+                    newest_first: false,
+                    from: None,
+                    to: None,
+                    statuses: None,
+                    ids: None,
+                    folders: None,
+                    start: 0,
+                    count: 0,
+                },
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -725,7 +831,12 @@ pub async fn change_row<F>(
 {
     let mut tx = store.begin().await.unwrap();
     let mut row = tx
-        .get_envelope(account, id, &viewer)
+        .get_envelope(
+            account,
+            id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -811,7 +922,12 @@ impl Env {
     pub async fn read_envelope(&self, id: EnvelopeId) -> EnvelopeRow {
         let mut tx = self.store.begin().await.unwrap();
         let row = tx
-            .get_envelope(self.a.id, id, &self.admin_viewer())
+            .get_envelope(
+                self.a.id,
+                id,
+                &self.admin_viewer(),
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -822,7 +938,12 @@ impl Env {
     pub async fn read_recipients(&self, id: EnvelopeId) -> Vec<RecipientRow> {
         let mut tx = self.store.begin().await.unwrap();
         let rows = tx
-            .recipients(self.a.id, &self.admin_viewer(), id)
+            .recipients(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -832,7 +953,12 @@ impl Env {
     pub async fn read_documents(&self, id: EnvelopeId) -> Vec<DocumentRow> {
         let mut tx = self.store.begin().await.unwrap();
         let rows = tx
-            .documents(self.a.id, &self.admin_viewer(), id)
+            .documents(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -842,7 +968,12 @@ impl Env {
     pub async fn read_custom_fields(&self, id: EnvelopeId) -> Vec<CustomFieldRow> {
         let mut tx = self.store.begin().await.unwrap();
         let rows = tx
-            .custom_fields(self.a.id, &self.admin_viewer(), id)
+            .custom_fields(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -867,7 +998,12 @@ impl Env {
     pub async fn audit_records(&self, id: EnvelopeId) -> Vec<AuditRecord> {
         let mut tx = self.store.begin().await.unwrap();
         let events = tx
-            .audit_events(self.a.id, &self.admin_viewer(), id)
+            .audit_events(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -918,9 +1054,38 @@ impl Env {
         after: Duration,
         body: &Value,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let path = format!("/envelopes/{id}{rest}");
+        self.later_call(method, &path, token, after, body)
+    }
+
+    /// As [`Env::later_request`]: an admin of account A changes its settings.
+    #[allow(dead_code)]
+    pub async fn later_settings(&self, body: &Value) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.later_put("/settings", body).await
+    }
+
+    /// The same with any `path` below the account.
+    #[allow(dead_code)]
+    pub async fn later_put(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let token = self.token_a(&self.admin_a).await;
+        self.later_call(Method::PUT, path, &token, Duration::ZERO, body)
+    }
+
+    fn later_call(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        after: Duration,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let request = Request::builder()
             .method(method)
-            .uri(account_path(self.a.id, &format!("/envelopes/{id}{rest}")))
+            .uri(account_path(self.a.id, path))
             .header(header::HOST, REST_HOST)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
@@ -951,7 +1116,7 @@ impl Env {
     /// A token of a further member of account A with the role sender.
     pub async fn other_sender(&self) -> String {
         let user = self.add_user("Other", "other@example.test").await;
-        self.add_member(user.id, self.a.id, Role::Sender).await;
+        self.add_member(user.id, self.a.id, Builtin::Sender).await;
         self.token_a(&user).await
     }
 
@@ -963,7 +1128,7 @@ impl Env {
     /// each job's result, in that order.
     pub async fn run_jobs(&self) -> Vec<Result<(), signxline_api::jobs::JobFailure>> {
         use signxline_api::jobs::{JobFailure, PREPARE_KIND, prepare_job};
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let mut jobs = self
             .store
             .claim_jobs("test-worker", &[PREPARE_KIND], 1000, lease)
@@ -1003,7 +1168,7 @@ impl Env {
     /// none, or last.
     pub async fn due_prepare_jobs(&self) -> usize {
         use signxline_api::jobs::PREPARE_KIND;
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         self.store
             .claim_jobs("test-count", &[PREPARE_KIND], 1000, lease)
             .await
@@ -1034,6 +1199,13 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    pub missing_user_reads: AtomicUsize,
+    pub user_locks: Mutex<Vec<String>>,
+    pub directory_reads: AtomicUsize,
+    pub directory_groups: AtomicUsize,
+    pub directory_profiles: AtomicUsize,
+    pub directory_rows: AtomicUsize,
+    pub advance_on_login: Mutex<Option<(Arc<FixedClock>, Duration)>>,
     /// Simulate commits between the first and last reads of a draft.
     pub changing_versions: AtomicUsize,
     pub changing_policy: AtomicUsize,
@@ -1042,9 +1214,14 @@ pub struct Faults {
     /// Change one event on read, leaving its stored hash alone.
     pub change_event: AtomicBool,
     pub revoke_download_on_read: AtomicUsize,
+    pub forbid_account_lookup: AtomicBool,
     pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
+    after_account_read: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     blob_dir: PathBuf,
+    pub snapshots: AtomicUsize,
+    pub missing_metas: AtomicUsize,
+    pub used_templates: Mutex<Vec<EnvelopeId>>,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
     pub fail_insert_envelope: AtomicBool,
     /// How many of the next `update_envelope_if_version` calls lose: they
@@ -1064,6 +1241,7 @@ pub struct Faults {
     pub deliveries: AtomicUsize,
     /// Calls of `lock_connect_config`.
     pub config_locks: AtomicUsize,
+    pub order: Mutex<Vec<&'static str>>,
     pub pause_at: Mutex<Vec<&'static str>>,
     pub reached: Notify,
     pub envelope_locks: AtomicUsize,
@@ -1078,10 +1256,27 @@ pub struct Faults {
     mails: Mutex<Vec<MailRow>>,
     /// `finish_mail` fails for this mail.
     pub fail_finish_mail: Mutex<Option<Uuid>>,
+    /// How many `set_envelope_prep` calls there were in transactions that
+    /// committed (`CommitMode::Pass` only).
+    pub committed_prep_writes: AtomicUsize,
 }
 
 impl Faults {
-    async fn pause(&self, method: &str) {
+    async fn pause(&self, method: &'static str) {
+        if matches!(
+            method,
+            "share_rights"
+                | "rights_of"
+                | "lock_envelope"
+                | "lock_due"
+                | "hold_copy"
+                | "copy_account"
+                | "insert_download_session"
+                | "hold_console_login"
+        ) {
+            self.order.lock().unwrap().push(method);
+        }
+
         let pause = {
             let mut at = self.pause_at.lock().unwrap();
             let hit = at.contains(&method);
@@ -1108,14 +1303,26 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            missing_user_reads: AtomicUsize::new(0),
+            user_locks: Mutex::default(),
+            directory_reads: AtomicUsize::new(0),
+            directory_groups: AtomicUsize::new(0),
+            directory_profiles: AtomicUsize::new(0),
+            directory_rows: AtomicUsize::new(0),
+            advance_on_login: Mutex::new(None),
             changing_versions: AtomicUsize::new(0),
             changing_policy: AtomicUsize::new(0),
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
             revoke_download_on_read: AtomicUsize::new(0),
+            forbid_account_lookup: AtomicBool::new(false),
             forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
+            after_account_read: Mutex::new(None),
             blob_dir,
+            snapshots: AtomicUsize::new(0),
+            missing_metas: AtomicUsize::new(0),
+            used_templates: Mutex::new(Vec::new()),
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
             pause_retry: AtomicBool::new(false),
@@ -1125,6 +1332,7 @@ impl Faults {
             insert_envelope_calls: AtomicUsize::new(0),
             deliveries: AtomicUsize::new(0),
             config_locks: AtomicUsize::new(0),
+            order: Mutex::default(),
             pause_at: Mutex::default(),
             reached: Notify::new(),
             envelope_locks: AtomicUsize::new(0),
@@ -1132,6 +1340,7 @@ impl Faults {
             enqueued: Mutex::new(Vec::new()),
             mails: Mutex::new(Vec::new()),
             fail_finish_mail: Mutex::new(None),
+            committed_prep_writes: AtomicUsize::new(0),
         }
     }
 
@@ -1169,6 +1378,23 @@ impl Faults {
             .unwrap_or_else(PoisonError::into_inner) = Some((skip, Box::pin(run)));
     }
 
+    /// Runs `run` once, after the next statement that reads the account's
+    /// settings, inside its transaction. Only on PostgreSQL: the write lock of
+    /// SQLite keeps every other writer out.
+    pub fn set_after_account_read(&self, run: impl Future<Output = ()> + Send + 'static) {
+        let mut hook = self.after_account_read.lock();
+        *hook.as_deref_mut().unwrap() = Some(Box::pin(run));
+    }
+
+    async fn read_account(&self, method: &str) {
+        if matches!(method, "get_account" | "account_setup") {
+            let run = self.after_account_read.lock().unwrap().take();
+            if let Some(run) = run {
+                run.await;
+            }
+        }
+    }
+
     /// What to run after this rollback.
     fn take_after_rollback(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
         let mut hook = self
@@ -1201,6 +1427,8 @@ pub struct FaultTx<'a> {
     read_version: bool,
     inner: Box<dyn Tx + 'a>,
     faults: Arc<Faults>,
+    /// The `set_envelope_prep` calls of this transaction.
+    prep_writes: usize,
 }
 
 /// Writes the `Store` impl of [`FaultStore`]: the listed async methods
@@ -1225,6 +1453,7 @@ macro_rules! fault_store {
                     read_version: false,
                     inner,
                     faults: self.faults.clone(),
+                    prep_writes: 0,
                 }))
             }
 
@@ -1255,26 +1484,62 @@ fault_store! {
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
 /// inner transaction; `insert_envelope`, `update_envelope_if_version`,
-/// `enqueue_job`, `commit` and `rollback` are written out with their hooks.
+/// `enqueue_job`, `set_envelope_prep`, `commit` and `rollback` are written
+/// out with their hooks.
 macro_rules! fault_tx {
     ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
-                    if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
+                    if stringify!($name) == "consistent_list" { self.faults.snapshots.fetch_add(1, Ordering::SeqCst); }
+                    if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
+                    if matches!(stringify!($name),"rebind_console_pending"|"lock_seed_user"){self.faults.pause(stringify!($name)).await;}
+                    if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
+                    if matches!(stringify!($name),"get_connect_snapshot"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
-                    self.inner.$name($($arg),*).await
+                    let read = self.inner.$name($($arg),*).await;
+                    self.faults.read_account(stringify!($name)).await;
+                    read
                 }
             )*
+
+            async fn find_user_by_email(&mut self, email:&str)->Result<Option<User>,StoreError>{
+                if self.faults.missing_user_reads.fetch_update(Ordering::SeqCst,Ordering::SeqCst,|n|n.checked_sub(1)).is_ok(){
+                    return Ok(None);
+                }
+                self.inner.find_user_by_email(email).await
+}
+            async fn get_blob_meta(&mut self, account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError> {
+                assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));
+                if self.faults.missing_metas.fetch_update(Ordering::SeqCst,Ordering::SeqCst,|n|n.checked_sub(1)).is_ok(){return Ok(None);}
+                self.inner.get_blob_meta(account,id).await
+            }
+            async fn use_template(&mut self,account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, at: OffsetDateTime) -> Result<bool,StoreError>{
+                self.faults.used_templates.lock().unwrap().push(envelope);
+                self.inner.use_template(account,viewer,envelope,kind,at).await
+            }
+            async fn hold_console_login(
+                &mut self,
+                binding: [u8; 32],
+                now: OffsetDateTime,
+            ) -> Result<Option<LoginSession>, StoreError> {
+                self.faults.pause("hold_console_login").await;
+                let login = self.inner.hold_console_login(binding, now).await?;
+                if let Some((clock, delta)) = self.faults.advance_on_login.lock().unwrap().take() {
+                    clock.advance(delta);
+                }
+                Ok(login)
+            }
 
             async fn versioned_envelope(
                 &mut self,
                 account: AccountId,
                 id: EnvelopeId,
                 viewer: &Viewer,
+                kind: EnvelopeKind,
             ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
-                let mut row = self.inner.versioned_envelope(account, id, viewer).await?;
+                let mut row = self.inner.versioned_envelope(account, id, viewer, kind).await?;
                 if self.read_version && let Some((env, generation)) = &mut row {
                     let changed = |counter: &AtomicUsize| {
                         counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
@@ -1291,8 +1556,9 @@ macro_rules! fault_tx {
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: EnvelopeId,
+                kind: EnvelopeKind,
             ) -> Result<Vec<AuditEventRow>, StoreError> {
-                let mut rows = self.inner.audit_events(account, viewer, envelope).await?;
+                let mut rows = self.inner.audit_events(account, viewer, envelope, kind).await?;
                 if self.faults.change_event.load(Ordering::SeqCst) && !rows.is_empty() {
                     rows[0].record.action.push('x');
                 }
@@ -1314,12 +1580,12 @@ macro_rules! fault_tx {
                 self.inner.insert_envelope(account, envelope).await
             }
 
-            async fn update_with_policy(
+            async fn update_versioned(
                 &mut self,
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: &EnvelopeRow,
-expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, StoreError> {
+expected:u64,policy:Option<&signxline_store::WorkflowRow>,edited:Option<OffsetDateTime>,) -> Result<bool, StoreError> {
                 self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
@@ -1330,7 +1596,7 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
                     return Ok(false);
                 }
                 self.inner
-                    .update_with_policy(account,viewer,envelope,expected,policy)
+                    .update_versioned(account,viewer,envelope,expected,policy,edited)
                     .await
             }
 
@@ -1345,14 +1611,40 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
                 Ok(id)
             }
 
+            /// Counted only in a transaction that commits.
+            async fn set_envelope_prep(
+                &mut self,
+                account: AccountId,
+                viewer: &Viewer,
+                envelope: EnvelopeId,
+                prep: &EnvelopePrepRow,
+                kind: EnvelopeKind,
+            ) -> Result<bool, StoreError> {
+                self.prep_writes += 1;
+                self.inner
+                    .set_envelope_prep(account, viewer, envelope, prep, kind)
+                    .await
+            }
+
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
-                let FaultTx { inner, faults, .. } = *self;
+                let FaultTx {
+                    inner,
+                    faults,
+                    prep_writes,
+                    ..
+                } = *self;
                 match faults.commit_mode() {
                     CommitMode::Unclear => {
                         inner.commit().await?;
                         Err(StoreError::Db("commit reply lost".into()))
                     }
-                    CommitMode::Pass => inner.commit().await,
+                    CommitMode::Pass => {
+                        inner.commit().await?;
+                        faults
+                            .committed_prep_writes
+                            .fetch_add(prep_writes, Ordering::SeqCst);
+                        Ok(())
+                    }
                     CommitMode::Fail => {
                         drop(inner);
                         Err(StoreError::Db("commit refused by the test".to_owned()))
@@ -1474,7 +1766,7 @@ macro_rules! fault_signing_tx {
 
 fault_signing_tx! {
 download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), StoreError>;
-    lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId) -> Result<bool, StoreError>;
+    lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind) -> Result<bool, StoreError>;
     insert_signing_link(link: &SigningLinkRow) -> Result<(), StoreError>;
     insert_recipient_view(view: &RecipientViewRow) -> Result<(), StoreError>;
     recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
@@ -1519,15 +1811,17 @@ use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
 
 /// Forward transaction methods, counting writes of files and links.
 macro_rules! forward_tx {
-    ($trait:ident, $({$extra:item})? $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    ($trait:ident, $({$($extra:item)*})? $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> signxline_store::$trait for FaultTx<'a> {
-            $($extra)?
+            $($($extra)*)?
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.faults.pause(stringify!($name)).await;
                     if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
-                    self.inner.$name($($arg),*).await
+                    let read = self.inner.$name($($arg),*).await;
+                    self.faults.read_account(stringify!($name)).await;
+                    read
                 }
             )*
         }
@@ -1538,12 +1832,14 @@ forward_tx! { BulkTx,
 lock_bulk_account(account:AccountId)->Result<(),StoreError>;
 insert_batch(batch:&signxline_store::BulkBatch)->Result<(),StoreError>;
 insert_copy(batch:&signxline_store::BulkBatch,ordinal:i32,child:EnvelopeId,copy:&str)->Result<(),StoreError>;
-hold_copy(child:EnvelopeId)->Result<Option<(signxline_store::BulkBatch,signxline_store::BulkCopy)>,StoreError>;
+copy_account(child:EnvelopeId)->Result<Option<AccountId>,StoreError>;
+hold_copy(lock:&RightsLock,child:EnvelopeId)->Result<Option<(signxline_store::BulkBatch,signxline_store::BulkCopy)>,StoreError>;
 settle_copy(child:EnvelopeId,error:Option<&str>,at:i64)->Result<(),StoreError>;
 bulk_report(owner:signxline_store::Owner,batch:Uuid)->Result<Option<(signxline_store::BulkBatch,Vec<signxline_store::BulkCopy>)>,StoreError>;
 missing_copies(limit:i64)->Result<Vec<(AccountId,EnvelopeId)>,StoreError>;
 
 bulk_frozen(account: AccountId,source:EnvelopeId)->Result<bool,StoreError>;
+bulk_origin(account: AccountId,envelope:EnvelopeId)->Result<Option<String>,StoreError>;
 bulk_queued(account: AccountId)->Result<i64,StoreError>;
 bulk_lists(owner: signxline_store::Owner) -> Result<Vec<signxline_store::BulkListSummary>, StoreError>;
 bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<Option<signxline_store::BulkList>, StoreError>;
@@ -1552,10 +1848,39 @@ replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &
 delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
 audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
 }
+use signxline_store::{Held, RightsLock};
+forward_tx! { ProfileTx,
+ profiles(account:AccountId)->Result<Vec<signxline_store::PermissionProfile>,StoreError>;
+ save_profile(lock:&RightsLock,id:Option<i64>,name:&str,settings:&signxline_core::rights::ProfileSettings,at:OffsetDateTime,user:UserId)->Result<i64,StoreError>;
+ delete_profile(lock:&RightsLock,id:i64,target:Option<i64>)->Result<bool,StoreError>;
+ everyone_group(account:AccountId)->Result<i64,StoreError>;
+ set_group_profile(lock:&RightsLock,group:i64,id:Option<i64>)->Result<bool,StoreError>;
+}
+forward_tx! { RightsTx,
+{fn check_lock(&self,lock:&RightsLock)->Result<(),StoreError>{self.inner.check_lock(lock)}}
+share_rights(account: AccountId) -> Result<RightsLock, StoreError>;
+change_rights(account: AccountId) -> Result<RightsLock, StoreError>;
+read_rights(account: AccountId, actor: UserId) -> Result<Option<signxline_core::rights::Rights>, StoreError>;
+rights_of(lock: &RightsLock, actor: UserId, owner: UserId) -> Result<Option<Held>, StoreError>;
+create_account_rights(account: AccountId) -> Result<(), StoreError>;
+memberships_any_status(user:UserId) -> Result<Vec<Membership>,StoreError>;
+account_memberships_any_status(account:AccountId) -> Result<Vec<Membership>,StoreError>;
+}
+forward_tx! { AccountSettingsTx,
+    lock_account_settings(account: AccountId) -> Result<Value, StoreError>;
+    set_account_settings(account: AccountId, settings: &Value) -> Result<(), StoreError>;
+    append_account_change(change: &AccountChange) -> Result<u64, StoreError>;
+    account_changes(account: AccountId) -> Result<Vec<(u64, AccountChange)>, StoreError>;
+    account_setup(account: AccountId) -> Result<signxline_store::AccountSetup, StoreError>;
+    insert_account_field(field: &AccountFieldRow) -> Result<u32, StoreError>;
+    update_account_field(field: &AccountFieldRow) -> Result<bool, StoreError>;
+    delete_account_field(account: AccountId, field_id: u32) -> Result<bool, StoreError>;
+}
 forward_tx! { WorkflowTx,
 notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;
 save_notice(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid,cursor:Option<&signxline_store::NoticeCursor>)->Result<(),StoreError>;
-lock_due(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
+lock_due(lock:&RightsLock,key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
+due_under_envelope_lock(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
 allocate_due(key:&signxline_store::DueKey)->Result<i64,StoreError>;
 save_due(row:&signxline_store::DueRow)->Result<(),StoreError>;
 take_due(row:&signxline_store::DueRow)->Result<bool,StoreError>;
@@ -1583,6 +1908,7 @@ forward_tx! { CompletionTx,
         }
     }
     envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
+    keyed_job(key:&str)->Result<Option<(String,i64)>,StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
     insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
     sealed_files(envelope: EnvelopeId) -> Result<Vec<SealedFile>, StoreError>;
@@ -1617,23 +1943,42 @@ forward_tx! { SealTx,
 }
 
 fault_tx! {
+    move_tab(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,tab_id:TabId,recipient_id:u32,kind:EnvelopeKind)->Result<bool,StoreError>;
+    order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32,kind:EnvelopeKind)->Result<bool,StoreError>;
+    lock_seed() -> Result<(), StoreError>;
+    lock_seed_user(id: UserId) -> Result<(), StoreError>;
+
+    insert_account(account: &Account) -> Result<bool, StoreError>;
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
     upsert_user(user: &User) -> Result<(), StoreError>;
     get_user(id: UserId) -> Result<Option<User>, StoreError>;
-    find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
+
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
+    named_memberships(user: UserId) -> Result<Vec<(Membership,String)>, StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
-    hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
+    membership_accounts_any_status(user:UserId)->Result<Vec<AccountId>,StoreError>;
+    set_membership_default(user:UserId, account:AccountId, value:bool)->Result<(),StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
-    get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
+
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
     set_totp_secret(user: UserId, secret: Option<&SealedSecret>) -> Result<bool, StoreError>;
     get_totp(user: UserId) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError>;
     accept_totp_step(user: UserId, step: u64) -> Result<bool, StoreError>;
     insert_integration_key(key: &IntegrationKey) -> Result<(), StoreError>;
     get_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
+    hold_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
     delete_integration_key(id: IntegrationKeyId) -> Result<bool, StoreError>;
+    set_integration_key_disabled(id: IntegrationKeyId, disabled: bool) -> Result<bool, StoreError>;
+    insert_console_ticket(hash:[u8;32],ticket:&signxline_store::ConsoleTicket)->Result<(),StoreError>;
+    take_console_ticket(hash:[u8;32])->Result<Option<signxline_store::ConsoleTicket>,StoreError>;
+    set_visit_step(id:uuid::Uuid,step:&str)->Result<(),StoreError>;
+    insert_console_exit(id:uuid::Uuid,secret:[u8;32],deadline:OffsetDateTime,redirect:&str)->Result<(),StoreError>;
+    console_exit(id:uuid::Uuid,secret:[u8;32],now:OffsetDateTime)->Result<Option<String>,StoreError>;
+    insert_console_visit(visit:&signxline_store::ConsoleVisit)->Result<(),StoreError>;
+    hold_console_visit(id:uuid::Uuid)->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
+    touch_console_visit(id:uuid::Uuid,now:OffsetDateTime)->Result<(),StoreError>;
+    end_console_visit(id:uuid::Uuid,secret:[u8;32])->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
     add_client_secret(key: IntegrationKeyId, id: Uuid, hash: [u8; 32], now: OffsetDateTime)
         -> Result<(), StoreError>;
     remove_client_secret(key: IntegrationKeyId, id: Uuid) -> Result<bool, StoreError>;
@@ -1652,10 +1997,26 @@ fault_tx! {
     signing_keys(purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError>;
     insert_first_signing_key(key: &SigningKey) -> Result<bool, StoreError>;
     rotate_signing_key(key: &SigningKey, now: OffsetDateTime) -> Result<(), StoreError>;
+    insert_console_pending(request:[u8;32], binding:[u8;32], expiry:OffsetDateTime)->Result<(),StoreError>;
+    console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
+    rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
+    take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<Option<OffsetDateTime>,StoreError>;
+    console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
+    insert_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],file:&signxline_store::ConsoleUpload)->Result<(),StoreError>;
+    console_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],now:OffsetDateTime,consume:bool)->Result<Option<signxline_store::ConsoleUpload>,StoreError>;
+    staged_uploads(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<(u64,u64),StoreError>;
+    expire_upload(account:AccountId,blob:BlobId,now:OffsetDateTime)->Result<Option<BlobMeta>,StoreError>;
+    console_receipt(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<Option<signxline_store::ConsoleReceipt>,StoreError>;
+    save_receipt(key:&signxline_store::ReceiptKey,row:&signxline_store::ConsoleReceipt,expires:OffsetDateTime)->Result<(),StoreError>;
+    append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
+    delete_console_grant(secret:[u8;32])->Result<bool,StoreError>;
+    insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
+    console_grant(secret:[u8;32], now:OffsetDateTime,lock:bool)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
+
     insert_auth_request(request: &AuthRequest) -> Result<(), StoreError>;
     get_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<AuthRequest>, StoreError>;
-    rebind_auth_request(id_hash: [u8; 32], old: [u8; 32], new: [u8; 32])
+    rebind_auth_request(id_hash: [u8; 32], old: [u8; 32], new: [u8; 32], now:OffsetDateTime)
         -> Result<bool, StoreError>;
     take_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<AuthRequest>, StoreError>;
@@ -1674,93 +2035,111 @@ fault_tx! {
     count_totp_failure(session: [u8; 32]) -> Result<Option<u32>, StoreError>;
     delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
 
-    recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<RecipientRow>, StoreError>;
     insert_recipient(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        recipient: &RecipientRow,
+        recipient: &RecipientRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     update_recipient(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        recipient: &RecipientRow,
+        recipient: &RecipientRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_recipient(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, recipient_id: u32)
+    delete_recipient(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, recipient_id: u32, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    documents(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    documents(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<DocumentRow>, StoreError>;
     insert_document(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        document: &DocumentRow,
+        document: &DocumentRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     replace_document(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        document: &DocumentRow,
-    ) -> Result<Option<BlobMeta>, StoreError>;
+        document: &DocumentRow, kind: EnvelopeKind,
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError>;
     store_converted_document(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        document: &DocumentRow,
+        document: &DocumentRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
-        -> Result<Option<BlobMeta>, StoreError>;
-    custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
+        -> Result<Option<Vec<BlobMeta>>, StoreError>;
+    document_reflow(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
+        -> Result<Option<signxline_store::StoredReflow>, StoreError>;
+    custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<CustomFieldRow>, StoreError>;
     insert_custom_field(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        field: &CustomFieldRow,
+        field: &CustomFieldRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     update_custom_field(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        field: &CustomFieldRow,
+        field: &CustomFieldRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_custom_field(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, field_id: u32)
+    delete_custom_field(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, field_id: u32, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow)
-        -> Result<bool, StoreError>;
-    last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
-        -> Result<Option<AuditEventRow>, StoreError>;
-
-    list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
-        -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
-    get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
-    put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
-    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
-        -> Result<Option<EnvelopePrepRow>, StoreError>;
-    set_envelope_prep(
+    template_row(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
+        -> Result<Option<TemplateRow>, StoreError>;
+    insert_template_row(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
     ) -> Result<bool, StoreError>;
-    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    update_template_row(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+
+    append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow, kind: EnvelopeKind)
+        -> Result<bool, StoreError>;
+    last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
+        -> Result<Option<AuditEventRow>, StoreError>;
+
+    edit_revision(account:AccountId,id:EnvelopeId,viewer:&Viewer,kind:EnvelopeKind)->Result<Option<u64>,StoreError>;
+    consistent_list()->Result<(),StoreError>;
+    next_people(account:AccountId,viewer:&Viewer,ids:&[EnvelopeId])->Result<Vec<(EnvelopeId,String)>,StoreError>;
+    list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
+        -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    list_templates(account: AccountId, viewer: &Viewer, filter: &signxline_store::TemplateFilter)
+        -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError>;
+    get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
+    put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
+    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
+        -> Result<Option<EnvelopePrepRow>, StoreError>;
+    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<DocumentPrepRow>, StoreError>;
     set_document_prep(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        prep: &DocumentPrepRow,
+        prep: &DocumentPrepRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
         -> Result<Vec<PageRow>, StoreError>;
     keep_or_replace_pages(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
-        pages: &[PageRow],
+        pages: &[PageRow], kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     insert_pages_if_none(
         account: AccountId,
@@ -1768,11 +2147,11 @@ fault_tx! {
         envelope: EnvelopeId,
         document_id: u32,
         opened_blob: BlobId,
-        pages: &[PageRow],
+        pages: &[PageRow], kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError>;
-    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
         -> Result<u64, StoreError>;
-    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, filter: &TabFilter)
+    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, filter: &TabFilter)
         -> Result<Vec<TabRow>, StoreError>;
     find_radio_group(
         account: AccountId,
@@ -1780,51 +2159,51 @@ fault_tx! {
         envelope: EnvelopeId,
         recipient_id: u32,
         group_name: &str,
-        document_id: u32,
+        document_id: u32, kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError>;
-    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow)
+    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
     update_tab(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab: &TabRow,
-        detach: Detach,
+        detach: Detach, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId)
+    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed)
+    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed, kind: EnvelopeKind)
         -> Result<u64, StoreError>;
-    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<AnchorSourceRow>, StoreError>;
     insert_anchor_source(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        source: &AnchorSourceRow,
+        source: &AnchorSourceRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     update_anchor_source(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
-        source: &AnchorSourceRow,
+        source: &AnchorSourceRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId)
+    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
     set_anchor_source_state(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
-        state: SourceState,
+        state: SourceState, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     take_derived_blobs(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
-        derived: Derived,
+        derived: Derived, kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError>;
     page_image(
         account: AccountId,
@@ -1832,13 +2211,13 @@ fault_tx! {
         envelope: EnvelopeId,
         rendered_blob: BlobId,
         page: u32,
-        width: u32,
+        width: u32, kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError>;
     insert_page_image_if_current(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        image: &PageImageRow,
+        image: &PageImageRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     purge_draft(
         account: AccountId,
@@ -1892,4 +2271,69 @@ pub async fn link(e: &Env, row: &RecipientRow) -> String {
     .unwrap();
     tx.commit().await.unwrap();
     token
+}
+forward_tx! {DirectoryTx,
+{
+    async fn lock_members(&mut self,lock:&RightsLock,ids:&[String])->Result<Vec<String>,StoreError>{
+        let locked=self.inner.lock_members(lock,ids).await?;
+        self.faults.user_locks.lock().unwrap().clone_from(&locked);
+        Ok(locked)
+    }
+    async fn directory_any_status(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
+        -> Result<signxline_store::DirectoryPage<signxline_store::DirectoryUser>,StoreError> {
+        let page=self.inner.directory_any_status(account,query).await?;
+        self.faults.directory_reads.fetch_add(1,Ordering::SeqCst);
+        self.faults.directory_rows.fetch_add(page.rows.len(),Ordering::SeqCst);
+        Ok(page)
+    }
+    async fn directory_groups(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
+        -> Result<signxline_store::DirectoryPage<(signxline_store::DirectoryGroup,Option<i64>)>,StoreError> {
+        let page=self.inner.directory_groups(account,query).await?;
+        self.faults.directory_reads.fetch_add(1,Ordering::SeqCst);
+        self.faults.directory_groups.fetch_add(page.rows.len(),Ordering::SeqCst);
+        Ok(page)
+    }
+    async fn directory_profiles(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
+        -> Result<Vec<signxline_store::DirectoryProfile>,StoreError> {
+        let rows=self.inner.directory_profiles(account,query).await?;
+        self.faults.directory_reads.fetch_add(1,Ordering::SeqCst);
+        self.faults.directory_profiles.fetch_add(rows.len(),Ordering::SeqCst);
+        Ok(rows)
+    }
+}
+invited_emails_any_status(account:AccountId,emails:&[String])->Result<Vec<(String,String,bool)>,StoreError>;
+invitation_budget(lock:&RightsLock,at:OffsetDateTime)->Result<i64,StoreError>;
+insert_invitation(lock:&RightsLock,rows:&[signxline_store::InvitationMail],at:OffsetDateTime,create:bool)->Result<(),StoreError>;
+invitation(hash:[u8;32])->Result<Option<signxline_store::Invitation>,StoreError>;
+use_invitation(lock:&RightsLock,hash:[u8;32],now:OffsetDateTime)->Result<Option<signxline_store::Invitation>,StoreError>;
+insert_invited_user(lock:&RightsLock,user:&User)->Result<bool,StoreError>;
+wrong_code(lock:&RightsLock,id:&str)->Result<(),StoreError>;
+activate_member(lock:&RightsLock,id:&str,user:UserId,at:OffsetDateTime)->Result<(),StoreError>;
+settle_invitation(lock:&RightsLock,user:UserId)->Result<Option<(String,bool)>,StoreError>;
+replace_link(lock:&RightsLock,id:UserId,hash:[u8;32],at:OffsetDateTime)->Result<bool,StoreError>;
+invitation_aliases(account:AccountId,ids:&[String])->Result<Vec<(String,String)>,StoreError>;
+save_authorization(lock:&RightsLock,row:&signxline_store::Authorization,delete:bool)->Result<(),StoreError>;
+authorizations(account:AccountId,filter:&signxline_store::AuthorizationQuery)->Result<(i64,Vec<signxline_store::Authorization>),StoreError>;
+resolve_user(account:AccountId,given:signxline_core::UserId)->Result<Option<signxline_core::UserId>,StoreError>;
+active_admins(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;
+custom_groups(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;
+remove_authorizations(lock:&signxline_store::RightsLock,ids:&[String],change:&signxline_store::AccountChange)->Result<(),StoreError>;
+save_users(lock:&RightsLock,rows:&[signxline_store::DirectoryUser],renamed:&[String],at:OffsetDateTime)->Result<(),StoreError>;
+save_groups(lock:&RightsLock,rows:&[signxline_store::DirectoryGroup],deleted:&[i64])->Result<Vec<(String,i64)>,StoreError>;
+audit_directory(lock:&RightsLock,changes:&[signxline_store::AccountChange])->Result<(),StoreError>;
+}
+forward_tx! {IdentityTx,
+identity(issuer:&str,subject:&str) -> Result<Option<signxline_store::Identity>, StoreError>;
+identities_of(user:UserId) -> Result<Vec<signxline_store::Identity>, StoreError>;
+insert_identity(link:&signxline_store::Identity) -> Result<bool, StoreError>;
+delete_identity(issuer:&str,user:UserId) -> Result<bool, StoreError>;
+invitation_for(email:&str,now:OffsetDateTime) -> Result<Option<(AccountId,[u8;32])>, StoreError>;
+active_identity_users() -> Result<Vec<UserId>, StoreError>;
+permit_identity(user:UserId,until:OffsetDateTime) -> Result<(), StoreError>;
+take_identity_permit(user:UserId,now:OffsetDateTime) -> Result<bool, StoreError>;
+revoke_identity_permit(user:UserId) -> Result<(), StoreError>;
+oidc_attempt_matches(state:[u8;32], request:[u8;32], pre:[u8;32]) -> Result<bool, StoreError>;
+console_expiry(request:[u8;32], pre:[u8;32]) -> Result<Option<OffsetDateTime>, StoreError>;
+put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], until:OffsetDateTime) -> Result<(), StoreError>;
+take_oidc_attempt(state:[u8;32], pre:[u8;32], now:OffsetDateTime) -> Result<Option<[u8;32]>, StoreError>;
 }

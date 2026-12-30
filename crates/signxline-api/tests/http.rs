@@ -20,7 +20,7 @@ use signxline_api::{
     de_str_or_num,
 };
 use signxline_oauth::AuthError;
-use signxline_store::Role;
+use signxline_store::Builtin;
 use tower::ServiceExt;
 
 /// Path parameters filled in: a fresh GUID, `1`, or `en`.
@@ -38,6 +38,10 @@ fn fill(path: &str) -> String {
         .replace("{workflowStepId}", "1")
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
+        .replace("{customFieldId}", "1")
+        .replace("{permissionProfileId}", "1")
+        .replace("{groupId}", "1")
+        .replace("{userId}", &uuid_like())
 }
 
 fn uuid_like() -> String {
@@ -67,16 +71,19 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 78);
+    assert_eq!(ROUTES.len(), 147);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 78);
+    assert_eq!(ops.len(), 147);
 }
 
 #[tokio::test]
 async fn every_route_is_served() {
     let e = env().await;
-    let token = e.token_a(&e.sender_a).await;
+    // Only a registered key can open the console.
+    let client = e.integration_key().await;
+    let scopes = ["signature"];
+    let token = e.token_for(&e.sender_a, e.a.id, &scopes, client).await;
     // Both report routes deliberately return 404 for a missing batch.
     let batch = signxline_store::BulkBatch {
         id: uuid::Uuid::new_v4(),
@@ -90,15 +97,37 @@ async fn every_route_is_served() {
         submitted_at: 0,
     };
     let mut tx = e.store.begin().await.unwrap();
+    let group = tx.everyone_group(e.a.id).await.unwrap();
+    let profile = tx.profiles(e.a.id).await.unwrap()[0].id;
     tx.insert_batch(&batch).await.unwrap();
     tx.insert_copy(&batch, 1, signxline_core::EnvelopeId::new(), "{}")
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    // A missing template is `404` too (D-0217): the template routes name a
+    // real one.
+    let (status, _, made) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&token),
+            Some(&json!({"name": "T"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let template = made["templateId"].as_str().unwrap();
     for (method, path, op) in ROUTES {
         let uri = account_path(
             e.a.id,
-            &fill(&path.replace("{bulkSendBatchId}", &batch.id.to_string())),
+            &fill(
+                &path
+                    .replace("{templateId}", template)
+                    .replace("{bulkSendBatchId}", &batch.id.to_string())
+                    .replace("{userId}", &e.admin_a.id.to_string())
+                    .replace("{groupId}", &group.to_string())
+                    .replace("{permissionProfileId}", &profile.to_string()),
+            ),
         );
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e
@@ -314,8 +343,8 @@ async fn caller_viewer_admin_from_role() {
             "/restapi/v2.1/accounts/{accountId}/probe",
             get(|c: Caller| async move {
                 Json(json!({
-                    "user": c.viewer.user.to_string(),
-                    "admin": c.viewer.admin,
+                    "user": c.viewer.actor.to_string(),
+                    "admin": c.viewer.is_admin(),
                     "account": c.account.id.to_string(),
                 }))
             }),
@@ -323,11 +352,12 @@ async fn caller_viewer_admin_from_role() {
         .with_state(e.api.clone());
     // A sender in A who is an admin of B: admin of B gives nothing in A.
     let mixed = e.add_user("Mixed", "mixed@example.test").await;
-    e.add_member(mixed.id, e.a.id, Role::Sender).await;
-    e.add_member(mixed.id, e.b.id, Role::Admin).await;
+    e.add_member(mixed.id, e.a.id, Builtin::Sender).await;
+    e.add_member(mixed.id, e.b.id, Builtin::Admin).await;
     for (user, admin) in [(&e.admin_a, true), (&e.sender_a, false), (&mixed, false)] {
         let token = e.token_a(user).await;
         let req = Request::get(account_path(e.a.id, "/probe"))
+            .extension(signxline_api::Operation::AccountsGetAccount)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
@@ -351,11 +381,14 @@ async fn caller_viewer_admin_from_role() {
 fn listed(e: &ApiError) {
     match e {
         ApiError::EnvelopeDoesNotExist
+        | ApiError::TemplateDoesNotExist
         | ApiError::EnvelopeInvalidStatus
         | ApiError::EnvelopeCannotVoidInvalidState
         | ApiError::InvalidRequestParameter
+        | ApiError::InvalidSetting(_)
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
+        | ApiError::InvalidUserNameForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
         | ApiError::ValueOfOtherViewers { .. }
         | ApiError::DocumentDoesNotExist { .. }
@@ -371,12 +404,15 @@ fn listed(e: &ApiError) {
         | ApiError::FieldDoesNotFit { .. }
         | ApiError::UserAuthenticationFailed
         | ApiError::UserLacksPermissions
+        | ApiError::AccountLacksPermissions { .. }
+        | ApiError::UserNotFound
         | ApiError::ResourceNotFound
         | ApiError::InvalidRequestBody { .. }
         | ApiError::UnsupportedMediaType
         | ApiError::VoidedReasonRequired
         | ApiError::DuplicateDocumentId { .. }
         | ApiError::EnvelopeIsIncomplete
+        | ApiError::RequiredFieldEmpty { .. }
         | ApiError::FolderDoesNotExist
         | ApiError::CustomFieldDoesNotExist { .. }
         | ApiError::UnsupportedFileType
@@ -399,6 +435,11 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::SourceRefused { .. }
+        | ApiError::RevisionRequired
+        | ApiError::ReceiptConflict
+        | ApiError::RevisionChanged
+        | ApiError::ReviewChanged
         | ApiError::Busy
         | ApiError::Unprintable(_)
         | ApiError::Internal => {}
@@ -415,6 +456,11 @@ async fn error_codes_listed() {
             bad,
         ),
         (
+            ApiError::TemplateDoesNotExist,
+            "TEMPLATE_DOES_NOT_EXIST",
+            StatusCode::NOT_FOUND,
+        ),
+        (
             ApiError::EnvelopeInvalidStatus,
             "ENVELOPE_INVALID_STATUS",
             bad,
@@ -422,6 +468,11 @@ async fn error_codes_listed() {
         (
             ApiError::EnvelopeCannotVoidInvalidState,
             "ENVELOPE_CANNOT_VOID_INVALID_STATE",
+            bad,
+        ),
+        (
+            ApiError::InvalidSetting("settings.startingScreen".into()),
+            "INVALID_REQUEST_PARAMETER",
             bad,
         ),
         (
@@ -441,6 +492,13 @@ async fn error_codes_listed() {
                 recipient_id: "2".to_owned(),
             },
             "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT",
+            bad,
+        ),
+        (
+            ApiError::InvalidUserNameForRecipient {
+                recipient_id: "3".to_owned(),
+            },
+            "INVALID_USERNAME_FOR_RECIPIENT",
             bad,
         ),
         (
@@ -507,9 +565,21 @@ async fn error_codes_listed() {
             StatusCode::UNAUTHORIZED,
         ),
         (
+            ApiError::AccountLacksPermissions {
+                setting: "allowBulkSend",
+            },
+            "ACCOUNT_LACKS_PERMISSIONS",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             ApiError::UserLacksPermissions,
             "USER_LACKS_PERMISSIONS",
             StatusCode::FORBIDDEN,
+        ),
+        (
+            ApiError::UserNotFound,
+            "USER_NOT_FOUND",
+            StatusCode::BAD_REQUEST,
         ),
         (
             ApiError::ResourceNotFound,
@@ -545,6 +615,11 @@ async fn error_codes_listed() {
         ),
         (
             ApiError::EnvelopeIsIncomplete,
+            "ENVELOPE_IS_INCOMPLETE",
+            bad,
+        ),
+        (
+            ApiError::RequiredFieldEmpty { field_id: 9 },
             "ENVELOPE_IS_INCOMPLETE",
             bad,
         ),
@@ -656,8 +731,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 43);
-    assert_eq!(distinct.len(), 43);
+    assert_eq!(ALL_CODES.len(), 47);
+    assert_eq!(distinct.len(), 47);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);
@@ -678,6 +753,18 @@ async fn error_codes_listed() {
         assert_eq!(body, json!({"errorCode": code, "message": message}));
     }
     assert_eq!(seen, distinct, "a code of ALL_CODES has no variant listed");
+
+    // Console preconditions are private to the browser API.
+    for (error, status) in [
+        (ApiError::RevisionRequired, 428),
+        (ApiError::ReceiptConflict, 409),
+        (ApiError::RevisionChanged, 412),
+        (ApiError::ReviewChanged, 409),
+    ] {
+        listed(&error);
+        assert!(!distinct.contains(error.code()));
+        assert_eq!(error.into_response().status(), status);
+    }
 
     // A server fault: 500 with an empty body, and a code that is never sent.
     listed(&ApiError::Internal);

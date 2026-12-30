@@ -3,6 +3,9 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    a_field_of_a_type_that_is_off_is_filled,
+    locked_fields_keep_their_value,
+    date_format_changes_page_and_pdf,
     adoption_order,
     expired_image,
     lost_save,
@@ -316,7 +319,13 @@ async fn the_adoption_shown_is_the_one_signed() {
     assert_eq!(s.count(id, "signature_adopted").await, 1);
     let mut tx = s.env.store.begin().await.unwrap();
     let rows = tx
-        .tabs(s.env.a.id, &s.env.admin_viewer(), id, &Default::default())
+        .tabs(
+            s.env.a.id,
+            &s.env.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(rows[0].value, a.body["id"]);
@@ -367,7 +376,13 @@ async fn finish_writes_everything_or_nothing() {
         assert!(s.jobs().await.is_empty());
         let mut tx = s.env.store.begin().await.unwrap();
         let tabs = tx
-            .tabs(s.env.a.id, &s.env.admin_viewer(), id, &Default::default())
+            .tabs(
+                s.env.a.id,
+                &s.env.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(tabs[0].original_value, None);
@@ -389,15 +404,28 @@ async fn another_revision_is_not_signed() {
             let mut tx = s.env.store.begin().await.unwrap();
             let viewer = s.env.admin_viewer();
             let mut tab = tx
-                .tabs(s.env.a.id, &viewer, id, &Default::default())
+                .tabs(
+                    s.env.a.id,
+                    &viewer,
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                    &Default::default(),
+                )
                 .await
                 .unwrap()
                 .remove(0);
             tab.position.as_mut().unwrap().x += 1;
             assert!(
-                tx.update_tab(s.env.a.id, &viewer, id, &tab, signxline_store::Detach::No)
-                    .await
-                    .unwrap()
+                tx.update_tab(
+                    s.env.a.id,
+                    &viewer,
+                    id,
+                    &tab,
+                    signxline_store::Detach::No,
+                    signxline_store::EnvelopeKind::Envelope
+                )
+                .await
+                .unwrap()
             );
             tx.commit().await.unwrap();
         })
@@ -814,16 +842,22 @@ async fn working_revision() {
     let mut tx = s.env.store.begin().await.unwrap();
     let v = s.env.admin_viewer();
     let mut prep = tx
-        .document_preps(s.env.a.id, &v, id)
+        .document_preps(s.env.a.id, &v, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .remove(0);
     tx.insert_blob_meta(&meta).await.unwrap();
     prep.working_blob_id = Some(meta.id);
     assert!(
-        tx.set_document_prep(s.env.a.id, &v, id, &prep)
-            .await
-            .unwrap()
+        tx.set_document_prep(
+            s.env.a.id,
+            &v,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     assert_ne!(
@@ -1156,10 +1190,18 @@ async fn text_reserve() {
     let mut tx = s.env.store.begin().await.unwrap();
     let a = s.env.a.id;
     let v = s.env.admin_viewer();
-    let mut prep = tx.envelope_prep(a, &v, id).await.unwrap().unwrap();
+    let mut prep = tx
+        .envelope_prep(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(prep.completion_budget.unwrap() > 0);
     prep.completion_budget = Some(1);
-    assert!(tx.set_envelope_prep(a, &v, id, &prep).await.unwrap());
+    assert!(
+        tx.set_envelope_prep(a, &v, id, &prep, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     let reply = call(
         &s,
@@ -1173,7 +1215,12 @@ async fn text_reserve() {
     assert!(s.recipients(id).await[0].signed_hash.is_none());
     let mut tx = s.env.store.begin().await.unwrap();
     assert!(tx.laid_values(id).await.unwrap().is_empty());
-    assert_eq!(tx.envelope_prep(a, &v, id).await.unwrap(), Some(prep));
+    assert_eq!(
+        tx.envelope_prep(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        Some(prep)
+    );
     tx.rollback().await.unwrap();
     let result = call(
         &s,
@@ -1356,7 +1403,12 @@ async fn wire_budget() {
             .begin()
             .await
             .unwrap()
-            .envelope_prep(e.a.id, &e.admin_viewer(), id)
+            .envelope_prep(
+                e.a.id,
+                &e.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .unwrap()
@@ -1414,4 +1466,62 @@ async fn expired_image() {
         })
         .await;
     assert!(!r.status.is_success(), "{r:?}");
+}
+
+/// A change of the format by an admin holds for an envelope that was out.
+async fn date_format_changes_page_and_pdf() {
+    let tabs = json!({"dateSignedTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    let (s, id, b, before) = setup(tabs).await;
+    let field = before["fields"][0]["id"].as_str().unwrap();
+    let shown = before["values"][field]["value"].as_str().unwrap();
+    let [month, day, year] = shown.split('/').collect::<Vec<_>>()[..] else {
+        panic!("{shown}");
+    };
+    s.env
+        .set_settings(&json!({"signDateFormat": "dd.MM.yyyy"}))
+        .await;
+    let expected = format!("{day}.{month}.{year}");
+    let c = call(&s, &b, "/content", None).await.body;
+    assert_eq!(c["values"][field]["value"], expected);
+    let body = json!({"revision": c["revision"], "values": {}});
+    let done = call(&s, &b, "/finish", Some(body)).await;
+    assert_eq!(done.body["step"], "done");
+    // What the PDF gets drawn.
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), expected);
+}
+
+/// `tabLockingEnabled` says that the signer can't change a locked field.
+async fn locked_fields_keep_their_value() {
+    let mut tabs = text();
+    tabs["textTabs"][0]["locked"] = json!("true");
+    let (s, id, b, c) = setup(tabs).await;
+    let field = c["fields"][0]["id"].as_str().unwrap();
+    assert_eq!(c["fields"][0]["locked"], true);
+    let r = save(&s, &b, field, 1, "new").await;
+    assert_eq!(r.status, 422);
+    assert_eq!(r.body, json!({"error":"invalid_value","fields":[field]}));
+    let body = json!({"revision": c["revision"], "values": {(field): "new"}});
+    let done = call(&s, &b, "/finish", Some(body)).await;
+    assert_eq!(done.body["step"], "done");
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), "old");
+}
+
+/// Turning a type off is about new fields: the signer still fills this one.
+async fn a_field_of_a_type_that_is_off_is_filled() {
+    let (s, id, b, c) = setup(text()).await;
+    s.env
+        .set_settings(&json!({"tabAccountSettings": {"textTabsEnabled": false}}))
+        .await;
+    let field = c["fields"][0]["id"].as_str().unwrap();
+    assert_eq!(save(&s, &b, field, 1, "new").await.status, 204);
+    let body = json!({"revision": c["revision"], "values": {(field): "new"}});
+    let done = call(&s, &b, "/finish", Some(body)).await;
+    assert_eq!(done.body["step"], "done");
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), "new");
 }

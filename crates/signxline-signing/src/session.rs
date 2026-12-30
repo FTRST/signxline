@@ -16,6 +16,7 @@ use signxline_api::entry;
 use signxline_api::write::{Fresh, HostStep, InPerson, SignerView, Target, Writer};
 use signxline_core::Secret;
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
+use signxline_core::mail::own_or;
 use signxline_oauth::random;
 use signxline_store::{RecipientRow, SigningSessionRow};
 use time::format_description::well_known::Rfc3339;
@@ -260,7 +261,7 @@ impl Visit {
     async fn sender(&self, state: &SigningState) -> Result<Sender, SigningError> {
         let mut tx = state.api.store.begin().await.map_err(fault)?;
         let user = tx
-            .get_user(self.writer.viewer().user)
+            .get_user(self.writer.viewer().owner)
             .await
             .map_err(fault)?;
         tx.rollback().await.map_err(fault)?;
@@ -284,12 +285,6 @@ impl Visit {
         let (id, secret) = (grant.session, grant.secret_hash);
         Ok(entry::way_back(&state.api, id, secret, Some(event)).await?)
     }
-}
-
-/// The recipient's own text, if they have one, as the mails have it.
-pub(crate) fn own_or(own: &Option<String>, common: &str) -> String {
-    let own = own.as_deref().filter(|own| !own.trim().is_empty());
-    own.unwrap_or(common).to_owned()
 }
 
 fn signer<'a>(writer: &Writer, fresh: &'a Fresh) -> Result<&'a RecipientRow, ApiError> {
