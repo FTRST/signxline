@@ -182,9 +182,9 @@ jobs:
         task: >-
           ${{ fromJSON(inputs.image-artifact == 'image-arm64' && '["arm"]' ||
               github.event_name == 'schedule' && '["node","python","java","csharp"]' ||
-              github.event_name == 'pull_request' && '["node","selftest"]' ||
-              inputs.image-artifact && '["node","python","java","csharp","prod"]' ||
-              '["node","python","java","csharp","prod","selftest"]') }}
+              github.event_name == 'pull_request' && '["node","identity","selftest"]' ||
+              inputs.image-artifact && '["node","python","java","csharp","prod","identity"]' ||
+              '["node","python","java","csharp","prod","identity","selftest"]') }}
     env:
       TASK: ${{ matrix.task }}
       SIGNXLINE_IMAGE: conformance-server:ci
@@ -217,7 +217,7 @@ jobs:
       # No shared layers or runner images. C# packages stay on this machine.
       - run: |
           language="$TASK"
-          case "$TASK" in arm|prod|selftest) language=node ;; esac
+          case "$TASK" in arm|prod|identity|selftest) language=node ;; esac
           make conformance-prepare LANG="$language"
           case "$TASK" in
             arm)
@@ -236,12 +236,13 @@ jobs:
                 test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
               done
               node tests/conformance/run.mjs run --lang node --scenario 1 ;;
+            identity) make conformance-identity ;;
             prod) node tests/conformance/run.mjs run --prod ;;
             selftest) make conformance-selftest ;;
             *) make conformance LANG="$language" ;;
           esac
       - id: sanitized
-        if: "!cancelled() && matrix.task != 'selftest'"
+        if: "!cancelled() && matrix.task != 'selftest' && matrix.task != 'identity'"
         run: |
           mode=pinned
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then mode=weekly; fi

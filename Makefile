@@ -157,6 +157,10 @@ CONFORMANCE := node tests/conformance/run.mjs
 CONFORMANCE_ARGS = $(if $(filter command,$(firstword $(origin LANG))),--lang '$(LANG)') \
 	$(if $(SCENARIO),--scenario '$(SCENARIO)')
 
+.PHONY: conformance-identity
+conformance-identity:
+	$(CONFORMANCE) identity
+
 conformance-prepare:
 	$(CONFORMANCE) prepare $(CONFORMANCE_ARGS)
 
