@@ -289,14 +289,18 @@ impl<R: Runtime> Dialogs<R> for TestDialogs {
     }
 }
 
-/// The built app as the worker, with deadlines that are long enough for any
-/// machine.
-fn hooks(dialogs: Arc<TestDialogs>) -> Hooks<MockRuntime> {
+/// The built app as the worker.
+fn own_worker() -> WorkerCommand {
+    WorkerCommand {
+        program: env!("CARGO_BIN_EXE_signxline-desktop").into(),
+        args: vec![OsString::from(WORKER_FLAG)],
+    }
+}
+
+/// With deadlines that are long enough for any machine.
+fn hooks(dialogs: Arc<TestDialogs>, worker: WorkerCommand) -> Hooks<MockRuntime> {
     Hooks {
-        worker: WorkerCommand {
-            program: env!("CARGO_BIN_EXE_signxline-desktop").into(),
-            args: vec![OsString::from(WORKER_FLAG)],
-        },
+        worker,
         deadlines: Deadlines::all(Duration::from_secs(600)),
         dialogs,
     }
@@ -345,11 +349,15 @@ impl TestApp {
         })
     }
 
+    fn start_with(change: impl FnOnce(&mut Config)) -> Self {
+        Self::start_with_worker(change, own_worker())
+    }
+
     #[expect(
         deprecated,
         reason = "`run_iteration` is the way to run the setup hook without waiting for the end"
     )]
-    fn start_with(change: impl FnOnce(&mut Config)) -> Self {
+    fn start_with_worker(change: impl FnOnce(&mut Config), worker: WorkerCommand) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("config");
 
@@ -379,7 +387,7 @@ impl TestApp {
             key: Mutex::new(None),
             shown: AtomicUsize::new(0),
         });
-        let hooks = hooks(dialogs.clone());
+        let hooks = hooks(dialogs.clone(), worker);
         let builder = signxline_desktop_lib::configure(mock_builder(), open_url, hooks);
 
         // One after the other, so that nothing is logged while the first app
@@ -864,6 +872,47 @@ fn the_seal_key_never_replaces_the_open_document() {
     assert_eq!(export(&other), Ok(json!("done")));
     assert!(fs::read(&other).unwrap() != b"old");
     assert!(fs::read(&pdf).unwrap() == before);
+}
+
+/// The same while the document is only being opened. Its worker is a script that waits
+/// until the test is done.
+#[cfg(unix)]
+#[test]
+fn the_seal_key_never_replaces_a_document_that_is_being_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let (begun, done) = (dir.path().join("begun"), dir.path().join("done"));
+    // It ends after some minutes too, or it would outlive a test that was stopped.
+    let script = r#": > "$0"; i=0
+        until [ -e "$1" ] || [ $i -ge 6000 ]; do /bin/sleep 0.1; i=$((i + 1)); done"#;
+    let worker = WorkerCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into(), (&begun).into(), (&done).into()],
+    };
+    let app = TestApp::start_with_worker(|_| {}, worker);
+    let args = json!({ "name": "A Test", "email": null, "passphrase": "0123456789" });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+
+    let pdf = app.dialogs.pdf.clone();
+    let before = fs::read(&pdf).unwrap();
+    *app.dialogs.key.lock().unwrap() = Some(pdf.clone());
+    let window = app.window();
+    let open = move || call(&window, OWN_ADDRESS, "open_document", json!({}));
+    let opening = std::thread::spawn(open);
+    // The app knows the file before it starts the worker. An app that never starts one
+    // answers instead.
+    while !begun.exists() && !opening.is_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = app.call("export_seal_key", json!({}));
+    let after = fs::read(&pdf).unwrap();
+    // Before anything can fail, or the thread would wait on.
+    fs::write(&done, "").unwrap();
+    let opened = opening.join().unwrap();
+
+    assert!(begun.exists());
+    assert_eq!(result, Err(r#"{"kind":"isOriginal"}"#.to_owned()));
+    assert!(after == before);
+    assert_eq!(opened, Err(r#"{"kind":"crashed"}"#.to_owned()));
 }
 
 /// With a file that the person chooses. No path, name or passphrase gets into the

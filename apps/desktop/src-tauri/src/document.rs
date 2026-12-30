@@ -491,6 +491,12 @@ impl State {
         self.open.as_ref().is_some_and(|open| open.unsaved)
     }
 
+    /// Whether this is the file of the open document, or of one that is being opened.
+    fn is_open_file(&self, file: &Handle) -> bool {
+        let open = self.open.iter().map(|open| &open.original);
+        open.chain(self.opening.values()).any(|own| own == file)
+    }
+
     fn may_close(&self) -> bool {
         !self.saving && !self.is_unsaved()
     }
@@ -534,11 +540,12 @@ impl Drop for Opening<'_> {
 }
 
 impl Copying<'_> {
+    /// Whether the copy would replace the original, or a file that is being opened
+    /// meanwhile.
     pub(crate) fn is_original(&self, file: &Handle) -> bool {
         let state = self.documents.lock();
         // There is always a document. If not, better no copy than a lost original.
-        let open = state.open.as_ref();
-        open.is_none_or(|open| open.original == *file)
+        state.open.is_none() || state.is_open_file(file)
     }
 
     /// The copy was written. The document counts as saved unless the person went
@@ -744,9 +751,7 @@ impl Documents {
     /// what is written to a place that the person chose; a copy has
     /// `Copying::is_original`.
     pub(crate) fn is_open_file(&self, file: &Handle) -> bool {
-        let state = self.lock();
-        let open = state.open.iter().map(|open| &open.original);
-        open.chain(state.opening.values()).any(|own| own == file)
+        self.lock().is_open_file(file)
     }
 
     /// Remembers the file until the result is dropped or the document is open.

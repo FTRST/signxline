@@ -25,6 +25,7 @@ use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePrivateKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use signxline_seal::{OperatorError, PrivateKey, SealIdentity};
 use time::{Duration, OffsetDateTime};
@@ -324,7 +325,14 @@ impl SealKeys {
     }
 
     /// Copies the PKCS#12 file as it is, so the copy has the same passphrase.
-    pub(crate) fn export(&self, target: &Path) -> Result<(), KeyError> {
+    /// `is_open` tells whether a file is that of a document. It is asked last, right
+    /// before the target is written: waiting for the lock can take a while, and the
+    /// person can open a document meanwhile.
+    pub(crate) fn export_unless(
+        &self,
+        target: &Path,
+        is_open: impl FnOnce(&Handle) -> bool,
+    ) -> Result<(), KeyError> {
         let (dir, _guard) = self.locked()?;
         let bytes = read_key(dir)?;
         let look = |path: &Path| look_at(path).map_err(|_| KeyError::Io);
@@ -335,6 +343,9 @@ impl SealKeys {
                 if look(&dir.join(own))?.is_some_and(|own| own == found) {
                     return Err(KeyError::IsOwnFile);
                 }
+            }
+            if is_open(&found) {
+                return Err(KeyError::IsOriginal);
             }
         } else if is_own_place(dir, target) {
             return Err(KeyError::IsOwnFile);
@@ -722,6 +733,13 @@ mod tests {
         made.unwrap();
         folder.files()
     });
+
+    impl SealKeys {
+        /// While no document is open.
+        fn export(&self, target: &Path) -> Result<(), KeyError> {
+            self.export_unless(target, |_| false)
+        }
+    }
 
     impl Folder {
         fn empty() -> Self {
@@ -1492,6 +1510,30 @@ mod tests {
         assert!(folder.files() == [OWN[0].clone(), None]);
         // Elsewhere, the name is free.
         assert_eq!(folder.keys.export(&folder.path("seal-key.pem")), Ok(()));
+    }
+
+    /// The question comes under the key's lock and right before the file is written, so
+    /// a document that was opened while the export waited is seen.
+    #[test]
+    fn export_refuses_an_open_document() {
+        let folder = Folder::with_key();
+        let target = folder.path("form.pdf");
+        fs::write(&target, "a document").unwrap();
+        let result = folder.keys.export_unless(&target, |file| {
+            assert!(folder.keys.lock.try_lock().is_err());
+            *file == Handle::from_path(&target).unwrap()
+        });
+        assert_eq!(result, Err(KeyError::IsOriginal));
+        assert_eq!(fs::read(&target).unwrap(), b"a document");
+
+        // Nothing can be open where there is no file, and the own files are refused
+        // whatever is open.
+        let none = |_: &Handle| -> bool { panic!("nothing to ask") };
+        let free = folder.path("free.p12");
+        assert_eq!(folder.keys.export_unless(&free, none), Ok(()));
+        let result = folder.keys.export_unless(&folder.p12(), none);
+        assert_eq!(result, Err(KeyError::IsOwnFile));
+        assert!(folder.files() == *OWN);
     }
 
     #[test]

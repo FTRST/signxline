@@ -152,7 +152,8 @@ export const strings = {
     tooLarge: "Nothing was saved, because the copy would be too large.",
     tooComplex: "Nothing was saved, because the copy would be too complex.",
     crashed: "Nothing was saved, because the copy could not be made. Please try again.",
-    isOriginal: "Nothing was saved. The original is never replaced, so choose another name.",
+    isOriginal:
+      "Nothing was saved. The original is never replaced, and neither is a file that is just being opened, so choose another name.",
     unwritable:
       "The copy could not be written there. Choose another folder, or make sure that there is enough space.",
     other: "Nothing was saved, because something went wrong. Please try again.",

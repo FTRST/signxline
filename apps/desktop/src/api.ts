@@ -150,7 +150,7 @@ export type SaveError =
         | "tooLarge"
         | "tooComplex"
         | "crashed"
-        // The user chose the original, which is never replaced.
+        // The user chose the original, or a file that is being opened. Neither is replaced.
         | "isOriginal"
         | "unwritable"
         // The copy couldn't be sealed, or a check found that more than the seal

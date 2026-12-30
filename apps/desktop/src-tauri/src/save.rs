@@ -71,7 +71,7 @@ pub(crate) enum SaveError {
     /// The worker didn't answer.
     #[error("Crashed")]
     Crashed,
-    /// The person chose the original.
+    /// The person chose the original, or a file that is being opened.
     #[error("IsOriginal")]
     IsOriginal,
     /// The system doesn't let the app write there.
@@ -580,8 +580,11 @@ fn with_mode(mode: u32) -> fs::Permissions {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{Future, poll_fn};
     use std::ops::Range;
+    use std::pin::pin;
     use std::sync::{Arc, LazyLock};
+    use std::task::Poll;
 
     use cms::cert::CertificateChoices;
     use cms::content_info::ContentInfo;
@@ -769,6 +772,30 @@ mod tests {
         }
         assert_eq!(is_original(&copy), Some(false));
         assert_eq!(is_original(&opened.path("missing.pdf")), None);
+    }
+
+    /// The person can choose another document while a copy is made.
+    #[tokio::test]
+    async fn a_file_that_is_being_opened_counts_as_the_original() {
+        let opened = opened(one_page()).await;
+        let other = opened.path("other.pdf");
+        fs::copy(&opened.original, &other).unwrap();
+        let documents = &opened.documents;
+        let copying = documents.begin_copy(id(documents)).unwrap();
+        let is_original = || copying.is_original(&look_at(&other).unwrap().unwrap());
+        assert!(!is_original());
+
+        let workers = workers();
+        {
+            let mut opening = pin!(documents.open_file(&workers, other.clone()));
+            // The file is read on another thread first.
+            while !is_original() {
+                let once = poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx).is_pending()));
+                assert!(once.await, "it was open before it was seen");
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(!is_original());
     }
 
     #[tokio::test]
