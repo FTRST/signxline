@@ -18,10 +18,16 @@ import {
   type DocumentField,
   type DocumentView,
   type FieldValue,
+  type KeyError,
   type Placed,
   type Rect,
   type SaveError,
+  type SaveOutcome,
 } from "../api";
+import { isBehind, openDialogs } from "../parts/Modal.vue";
+import SaveDialog from "../save/SaveDialog.vue";
+import type { KeyState } from "../settings/SealKey.vue";
+import type { Images, Which } from "../sign/images";
 import { strings } from "../strings";
 import FieldInput from "./FieldInput.vue";
 import { inside, margins, scale, toPixels, toPoints } from "./geometry";
@@ -54,6 +60,7 @@ const SAVE_ERRORS: Partial<Record<SaveError["kind"], string>> = {
   ...strings.saveErrors,
   refused: strings.refused,
 };
+const SEAL_ERRORS: Partial<Record<KeyError["kind"], string>> = strings.sealErrors;
 
 // The parent makes a new one of these for each document, so `view` doesn't change.
 const props = defineProps<{
@@ -62,11 +69,24 @@ const props = defineProps<{
   loadedAgain: boolean;
   // A file is being opened, or the document closed. What was changed now could be lost.
   busy: boolean;
+  // The images of the signature and of the initials, which outlive the document.
+  images?: Images;
+  // With one, the person chooses whether a copy is sealed.
+  sealKey?: KeyState;
+  // Until then, `sealKey` can be missing or wrong.
+  untilKeyRead?: () => Promise<void>;
+  // A question about unsaved work is open. Nothing may be changed or saved meanwhile.
+  asked?: boolean;
 }>();
 const emit = defineEmits<{
   press: [action: "open" | "close"];
-  // At the end also whether it failed. Then the message says why.
-  saving: [isSaving: boolean, hasFailed?: boolean];
+  // At the end also whether it failed. Then the last message says why, or `reason` if that
+  // was only said in a dialog.
+  saving: [isSaving: boolean, hasFailed?: boolean, reason?: string];
+  // A copy that was to be sealed was made, or not. There can be no key any more.
+  sealed: [];
+  // The person needs an image that the app doesn't have.
+  edit: [which: Which];
   saved: [];
   message: [text: string];
   // What the app didn't take, and why.
@@ -78,10 +98,15 @@ const { fields, items, unsaved, unusable } = values;
 const saving = ref(false);
 // Whether to save although a required field is empty.
 const asking = ref(false);
-const locked = computed(() => values.locked.value || props.busy);
+// An update is being installed, and the app didn't take the last values or an image.
+const isHeld = computed(() => values.locked.value || (props.images?.locked ?? false));
+const locked = computed(() => isHeld.value || props.busy);
+// Also while a dialog is open whose page could still be used. That doesn't stop `write`,
+// because `SaveDialog` is such a dialog.
+const isPageLocked = computed(() => locked.value || isBehind());
 
 const trouble = computed<"updating" | "refused" | undefined>(() => {
-  if (values.locked.value) return "updating";
+  if (isHeld.value) return "updating";
   return values.refused.value ? "refused" : undefined;
 });
 watch(trouble, (kind) => emit("trouble", kind));
@@ -162,6 +187,70 @@ function uses(entry: Entry, which: "signature" | "initials") {
   if (!entry.field) return entry.item.kind === which;
   const { group, kind } = entry.field;
   return which === "signature" && kind === "signature" && fields[group].value === true;
+}
+
+const usesImage = (which: Which) => inOrder.value.some((entry) => uses(entry, which));
+
+function pictureOf(entry: Entry): ImageBitmap | undefined {
+  if (uses(entry, "signature")) return props.images?.picture.signature;
+  if (uses(entry, "initials")) return props.images?.picture.initials;
+  return undefined;
+}
+
+// A new image changes what a copy would show, but only of a document that uses it. In the
+// same step, so that no copy and no question comes in between.
+for (const which of ["signature", "initials"] as const) {
+  watch(
+    () => props.images?.changes(which),
+    () => {
+      if (usesImage(which)) values.noteOtherChange();
+    },
+    { flush: "sync" },
+  );
+}
+
+// ------------------------------------------------------------ what the app has already
+
+// The values and the images. What was changed while one of them was waited for counts too.
+async function settled(): Promise<boolean> {
+  for (;;) {
+    const count = values.changeCount();
+    const all = await Promise.all([values.settled(), props.images?.settled(usesImage) ?? true]);
+    if (count === values.changeCount()) return all.every(Boolean);
+  }
+}
+
+// The same before a copy. What the app may lack is sent again first.
+async function readyToCopy(): Promise<boolean> {
+  const all = await Promise.all([
+    values.readyToCopy(),
+    props.images?.readyToCopy(usesImage) ?? true,
+  ]);
+  return all.every(Boolean) && (await settled());
+}
+
+// The app may not know that there is work.
+function isUnheard() {
+  return values.isUnheard() || (props.images?.isUnheard(usesImage) ?? false);
+}
+
+// ---------------------------------------------------------------------------- changes
+
+async function setField(entry: FieldEntry, value: FieldValue) {
+  if (props.asked) return;
+  values.setField(entry.field.group, value);
+  if (value.kind === "signature" && value.value) await askForImage("signature", entry.key);
+}
+
+function changeItem(id: number, change: Partial<Pick<Placed, "rect" | "kind">>) {
+  if (!props.asked) values.changeItem(id, change);
+}
+
+// The focus is on the place first, because it comes back to where it was before the editor.
+async function askForImage(which: Which, key: string) {
+  if (!props.images || props.images.has(which)) return;
+  await focusEntry(key);
+  emit("edit", which);
 }
 
 const missing = computed(() =>
@@ -296,8 +385,8 @@ function twoDigits(part: number) {
   return String(part).padStart(2, "0");
 }
 
-function place(name: ItemName) {
-  if (locked.value) return;
+async function place(name: ItemName) {
+  if (locked.value || props.asked) return;
   const { number, size, x, y } = middleOfView();
   const [itemWidth, itemHeight] = ITEM_SIZES[name];
   const middle = {
@@ -319,10 +408,12 @@ function place(name: ItemName) {
     rect = inside({ ...rect, x: rect.x + SHIFT, y: rect.y + SHIFT }, size);
   }
   const id = values.addItem({ page: number, rect, kind: newKind(name) });
-  void focusEntry(itemKey(id));
+  await focusEntry(itemKey(id));
+  if (name === "signature" || name === "initials") await askForImage(name, itemKey(id));
 }
 
 async function remove(id: number) {
+  if (props.asked) return;
   const index = inOrder.value.findIndex(({ item }) => item?.id === id);
   const next = inOrder.value[index + 1] ?? inOrder.value[index - 1];
   values.removeItem(id);
@@ -331,8 +422,17 @@ async function remove(id: number) {
 
 // ---------------------------------------------------------------------------- saving
 
+// `SaveDialog` is open.
+const isChoosing = ref(false);
+// Why the last copy couldn't be sealed.
+const sealError = ref<KeyError["kind"]>();
+// The same as the dialog says.
+const sealReason = computed(() =>
+  sealError.value ? (SEAL_ERRORS[sealError.value] ?? strings.sealErrors.other) : undefined,
+);
+
 async function save() {
-  if (saving.value || locked.value) return;
+  if (saving.value || locked.value || props.asked) return;
   emit("message", "");
   asking.value = false;
   const marked = inOrder.value.find(isMarked);
@@ -347,15 +447,37 @@ async function save() {
     question.value?.focus();
     return;
   }
-  await write();
+  await begin();
 }
 
 async function saveAnyway() {
-  if (locked.value) return;
+  if (locked.value || props.asked) return;
   asking.value = false;
   await nextTick();
   toolbar.value?.focusSave();
-  await write();
+  await begin();
+}
+
+// With a key, the person chooses first whether the copy is sealed.
+async function begin() {
+  if (props.untilKeyRead) await props.untilKeyRead();
+  if (!props.sealKey || props.sealKey.state === "none") {
+    await write(false, null);
+    return;
+  }
+  if (saving.value || locked.value || props.asked || openDialogs.value > 0) return;
+  // On macOS, a click doesn't give a button the focus, which comes back to it later.
+  toolbar.value?.focusSave();
+  sealError.value = undefined;
+  isChoosing.value = true;
+}
+
+// Until it is gone, nothing behind it can have the focus or is read out.
+async function closeDialog() {
+  if (!isChoosing.value) return;
+  isChoosing.value = false;
+  sealError.value = undefined;
+  await nextTick();
 }
 
 async function goBack() {
@@ -363,39 +485,67 @@ async function goBack() {
   if (missing.value) await focusEntry(missing.value.key);
 }
 
-async function write() {
-  if (saving.value || locked.value) return;
+async function write(seal: boolean, passphrase: string | null) {
+  if (saving.value || props.asked) return;
+  if (locked.value) {
+    // An update has begun since the dialog was opened, and the page says so.
+    await closeDialog();
+    return;
+  }
+  sealError.value = undefined;
   saving.value = true;
   emit("saving", true);
   let hasFailed = true;
   try {
-    if (await values.readyToCopy()) hasFailed = !(await copy());
-    else emit("message", strings.refused);
+    if (await readyToCopy()) {
+      const answer = copy(seal, passphrase);
+      // The call has it, and nothing else needs it any more.
+      passphrase = null;
+      hasFailed = !(await answer);
+    } else {
+      await closeDialog();
+      emit("message", strings.refused);
+    }
   } finally {
+    // In the same step as the error, or the dialog wouldn't announce the same one again.
     saving.value = false;
-    emit("saving", false, hasFailed);
+    emit("saving", false, hasFailed, sealReason.value);
   }
 }
 
 // False if it failed.
-async function copy(): Promise<boolean> {
+async function copy(seal: boolean, passphrase: string | null): Promise<boolean> {
   // What is in the copy. `unusable` names an item by its position in this moment.
   const inCopy = { fields: { ...fields }, items: items.value };
   const before = values.changeCount();
+  let outcome: SaveOutcome | undefined;
+  let error: SaveError | undefined;
   try {
-    const outcome = await saveCopy(props.view.id, false, null);
-    if (outcome === "saved") await noteSaved(before);
-    return true;
-  } catch (error) {
-    await explain(knownError<SaveError>(error, "save_copy"), inCopy);
+    const answer = saveCopy(props.view.id, seal, passphrase);
+    passphrase = null;
+    outcome = await answer;
+  } catch (reason) {
+    error = knownError<SaveError>(reason, "save_copy");
+  }
+  if (seal) emit("sealed");
+  if (seal && error?.kind === "sealKey") {
+    // The dialog stays open and says why.
+    sealError.value = error.error.kind;
     return false;
   }
+  await closeDialog();
+  if (!outcome) {
+    await explain(error, inCopy, seal);
+    return false;
+  }
+  if (outcome === "saved") await noteSaved(before);
+  return true;
 }
 
 // The person can have gone on working while the copy was written. What they changed is
 // on its way to the app then, which has to have it before it is asked.
 async function noteSaved(before: number) {
-  const hasAll = await values.settled();
+  const hasAll = await settled();
   const count = values.changeCount();
   // Without an answer, everything after the beginning of the copy isn't in it.
   let isUnsaved = count !== before;
@@ -414,6 +564,7 @@ async function noteSaved(before: number) {
 async function explain(
   error: SaveError | undefined,
   inCopy: { fields: Record<string, FieldValue>; items: readonly Item[] },
+  isSealed: boolean,
 ) {
   if (error?.kind === "updating") {
     // This locks everything, and says why.
@@ -442,6 +593,8 @@ async function explain(
     const { which } = error;
     text = strings.noImage[which];
     place = inOrder.value.find((entry) => uses(entry, which))?.key;
+  } else if (isSealed && error?.kind === "badSeal") {
+    text = strings.sealErrors.badSeal;
   }
   emit("message", text);
   if (place) await focusEntry(place);
@@ -453,9 +606,12 @@ const heading = useTemplateRef<HTMLElement>("heading");
 const question = useTemplateRef<HTMLElement>("question");
 const toolbar = useTemplateRef<InstanceType<typeof Toolbar>>("toolbar");
 
-// An item itself, or the input of a field.
+// An item itself, or the input of a field. Never while a dialog is open, which has the focus
+// then, nor later: the person is somewhere else by then.
 async function focusEntry(key: string) {
+  if (openDialogs.value > 0) return;
   await nextTick();
+  if (openDialogs.value > 0) return;
   const entry = root.value?.querySelector<HTMLElement>(`[data-entry="${key}"]`);
   const target = entry?.hasAttribute("tabindex")
     ? entry
@@ -468,13 +624,46 @@ async function focusEntry(key: string) {
 let focused: HTMLElement | null = null;
 // What had the focus when the inputs were locked.
 let lockedOut: HTMLElement | null = null;
+// A dialog is open, or it has just closed and still gives the focus back.
+let isInDialog = openDialogs.value > 0;
+
+function refocus(element: HTMLElement | null) {
+  element?.focus({ preventScroll: true });
+}
+
+function giveBack() {
+  if (isPageLocked.value || !lockedOut) return;
+  const back = lockedOut.isConnected ? lockedOut : heading.value;
+  lockedOut = null;
+  // Not if the person has gone somewhere else.
+  if ([null, document.body, heading.value].includes(document.activeElement as HTMLElement)) {
+    refocus(back);
+  }
+}
+
+watch(
+  openDialogs,
+  async (count) => {
+    isInDialog = true;
+    if (count > 0) return;
+    await nextTick();
+    // Another one can have opened in its place.
+    if (openDialogs.value > 0) return;
+    isInDialog = false;
+    giveBack();
+  },
+  { flush: "sync" },
+);
+
 onBeforeUpdate(() => {
   const element = document.activeElement;
-  focused = element instanceof HTMLElement && root.value?.contains(element) ? element : null;
+  // The dialog for saving is in here too, and sees to its focus itself.
+  const isMine = root.value?.contains(element) && !element?.closest("dialog");
+  focused = element instanceof HTMLElement && isMine ? element : null;
 });
 onUpdated(() => {
-  const refocus = (element: HTMLElement | null) => element?.focus({ preventScroll: true });
-  if (locked.value) {
+  if (isInDialog) return;
+  if (isPageLocked.value) {
     const isLocked = focused?.matches("input, textarea, select, button");
     if (isLocked && pageList.value?.contains(focused)) {
       lockedOut = focused;
@@ -482,12 +671,7 @@ onUpdated(() => {
       return;
     }
   } else if (lockedOut) {
-    const back = lockedOut.isConnected ? lockedOut : heading.value;
-    lockedOut = null;
-    // Not if the person has gone somewhere else.
-    if ([null, document.body, heading.value].includes(document.activeElement as HTMLElement)) {
-      refocus(back);
-    }
+    giveBack();
     return;
   }
   if (focused && document.activeElement !== focused) {
@@ -496,8 +680,13 @@ onUpdated(() => {
 });
 
 defineExpose({
-  settled: values.settled,
-  isUnheard: values.isUnheard,
+  settled,
+  readyToCopy,
+  isUnheard,
+  sendAgain: values.sendAgain,
+  lastSent: values.lastSent,
+  lastAccepted: values.lastAccepted,
+  changeCount: values.changeCount,
   focusHeading: () => heading.value?.focus(),
 });
 </script>
@@ -510,7 +699,7 @@ defineExpose({
         ref="toolbar"
         :unsaved="unsaved"
         :saving="saving"
-        :locked="locked"
+        :locked="isPageLocked"
         @press="$event === 'save' ? save() : emit('press', $event)"
         @place="place"
       />
@@ -526,7 +715,7 @@ defineExpose({
     </div>
     <p v-if="hasRequired">{{ strings.requiredNote }}</p>
     <p v-if="hasMultiSelect">{{ strings.firstValueNote }}</p>
-    <fieldset ref="pageList" class="pages" :disabled="locked" :aria-label="strings.pages">
+    <fieldset ref="pageList" class="pages" :disabled="isPageLocked" :aria-label="strings.pages">
       <PageCanvas
         v-for="sheet in sheets"
         :key="sheet.number"
@@ -550,7 +739,8 @@ defineExpose({
             :value="fields[entry.field.group]"
             :group="entry.group"
             :unusable="unusable.groups.has(entry.field.group)"
-            @change="values.setField(entry.field.group, $event)"
+            :picture="pictureOf(entry)"
+            @change="setField(entry, $event)"
           />
           <PlacedItem
             v-else
@@ -558,14 +748,23 @@ defineExpose({
             :item="entry.item"
             :size="sheet.size"
             :width="width"
-            :locked="locked"
+            :locked="isPageLocked"
             :unusable="unusable.items.has(entry.item.id)"
-            @change="values.changeItem(entry.item.id, $event)"
+            :picture="pictureOf(entry)"
+            @change="changeItem(entry.item.id, $event)"
             @remove="remove(entry.item.id)"
           />
         </template>
       </PageCanvas>
     </fieldset>
+    <SaveDialog
+      v-if="isChoosing && sealKey"
+      :seal-key="sealKey"
+      :saving="saving"
+      :error="sealError"
+      @save="write"
+      @close="closeDialog"
+    />
   </section>
 </template>
 

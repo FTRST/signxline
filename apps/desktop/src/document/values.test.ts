@@ -287,6 +287,84 @@ test("a copy that has everything leaves nothing unsaved", () => {
   expect(values.unsaved.value).toBe(true);
 });
 
+test("values that the app has are sent once more when it is asked for", async () => {
+  const values = useValues(view);
+  expect(await values.sendAgain()).toBe(true);
+  expect(sent()).toHaveLength(1);
+  // It is no change.
+  expect(values.unsaved.value).toBe(false);
+  expect(values.changeCount()).toBe(0);
+
+  set = refuse("refused");
+  expect(await values.sendAgain()).toBe(false);
+  expect(sent()).toHaveLength(2);
+});
+
+test("sending once more waits for the call in flight, and for its own", async () => {
+  const [first, second] = [later<null>(), later<null>()];
+  const answers = [first.promise, second.promise];
+  set = () => answers.shift();
+  const values = useValues(view);
+  values.setField("=a", textValue("1"));
+  const seen = result(values.sendAgain());
+  await settle();
+  expect(sent()).toHaveLength(1);
+  first.resolve(null);
+  await settle();
+  expect(sent()).toHaveLength(2);
+  expect(seen.value).toBeUndefined();
+  second.resolve(null);
+  await settle();
+  expect(seen.value).toBe(true);
+});
+
+test("says the number of the last call that was sent, and of the last that was accepted", async () => {
+  const first = later<null>();
+  set = () => first.promise;
+  const values = useValues(view);
+  const numbers = () => [values.lastSent(), values.lastAccepted()];
+  expect(numbers()).toEqual([0, 0]);
+  values.setField("=a", textValue("1"));
+  await settle();
+  // It is on its way.
+  expect(numbers()).toEqual([1, 0]);
+  // This one waits, so it isn't sent yet.
+  values.setField("=a", textValue("2"));
+  expect(numbers()).toEqual([1, 0]);
+
+  const second = later<null>();
+  set = () => second.promise;
+  first.resolve(null);
+  await settle();
+  expect(numbers()).toEqual([2, 1]);
+  second.reject({ kind: "refused" });
+  await settle();
+  expect(numbers()).toEqual([2, 1]);
+
+  // The refused one between them keeps its number.
+  set = () => null;
+  await values.sendAgain();
+  expect(numbers()).toEqual([3, 3]);
+  // Nothing is sent, so nothing is counted.
+  await values.readyToCopy();
+  values.noteOtherChange();
+  expect(numbers()).toEqual([3, 3]);
+});
+
+test("another change of the copy counts, but sends nothing", async () => {
+  const values = useValues(view);
+  const count = values.changeCount();
+  values.noteOtherChange();
+  await settle();
+  expect(values.unsaved.value).toBe(true);
+  expect(values.changeCount()).toBe(count + 1);
+  expect(sent()).toHaveLength(0);
+  expect(await values.settled()).toBe(true);
+  // It came after the copy was begun.
+  values.noteSaved(false, count);
+  expect(values.unsaved.value).toBe(true);
+});
+
 test("marks go with a change of what they are on", () => {
   const marked = [textField("a", { unusable: true }), textField("b", { unusable: true })];
   // The second one was cleared before the page was loaded again.

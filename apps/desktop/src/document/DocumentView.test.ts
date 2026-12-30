@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp, h, shallowReactive } from "vue";
 import type { DocumentView as View, Placed, Rect, UpdateState, Values } from "../api";
+import type { KeyState } from "../settings/SealKey.vue";
+import { useImages, type Images } from "../sign/images";
 import { strings } from "../strings";
 import {
   checkBox,
@@ -77,11 +79,19 @@ async function settle() {
   await vi.advanceTimersByTimeAsync(0);
 }
 
-async function mount(view: View, loadedAgain = false) {
+interface Extra {
+  images?: Images;
+  sealKey?: KeyState;
+  asked?: boolean;
+}
+
+async function mount(view: View, loadedAgain = false, extra: Extra = {}) {
   answers.document ??= () => ({ ...view, unsaved: false });
-  const state = shallowReactive({ view, loadedAgain, busy: false });
+  const state = shallowReactive({ view, loadedAgain, busy: false, ...extra });
   // What the parent hears, in order.
   const heard: unknown[][] = [];
+  // How each copy ended.
+  const ended: unknown[][] = [];
   const root = document.createElement("div");
   document.body.append(root);
   const app = createApp({
@@ -89,8 +99,13 @@ async function mount(view: View, loadedAgain = false) {
       h(DocumentView, {
         ...state,
         onPress: (action: string) => heard.push(["press", action]),
-        onSaving: (isSaving: boolean) => heard.push(["saving", isSaving]),
+        onSaving: (isSaving: boolean, hasFailed?: boolean, reason?: string) => {
+          heard.push(["saving", isSaving]);
+          if (!isSaving) ended.push([hasFailed, reason]);
+        },
         onSaved: () => heard.push(["saved"]),
+        onSealed: () => heard.push(["sealed"]),
+        onEdit: (which: string) => heard.push(["edit", which, document.activeElement]),
         onMessage: (text: string) => heard.push(["message", text]),
         onTrouble: (kind?: string) => heard.push(["trouble", kind]),
       }),
@@ -109,6 +124,8 @@ async function mount(view: View, loadedAgain = false) {
     root,
     state,
     heard,
+    ended,
+    dialog: () => root.querySelector("dialog"),
     button,
     heading: root.querySelector("h2")!,
     fieldset: root.querySelector("fieldset")!,
@@ -633,6 +650,373 @@ describe("saving", () => {
   });
 });
 
+// ---------------------------------------------------------------------------- the images
+
+describe("the images", () => {
+  const png = new Uint8Array([1]);
+  const bitmap = () => ({ width: 40, height: 20, close: () => {} }) as unknown as ImageBitmap;
+  const isOn = { "=sign": { kind: "signature", value: true } as const };
+  const signed = () => openView([signatureField("sign"), textField("name")], isOn);
+  const initials: Placed = { ...check(10, 700), kind: "initials" };
+
+  beforeEach(() => {
+    answers.set_signature = () => null;
+  });
+
+  test("a new image makes a document unsaved only if it uses it", async () => {
+    for (const [view, uses, other] of [
+      [signed(), "signature", "initials"],
+      [openView([signatureField("sign")], {}, { placed: [initials] }), "initials", "signature"],
+    ] as const) {
+      const images = useImages();
+      const { root } = await mount(view, false, { images });
+      await images.set(other, png, bitmap());
+      await settle();
+      expect(root.textContent).toContain(strings.toolbar.saved);
+      await images.set(uses, png, bitmap());
+      await settle();
+      expect(root.textContent).toContain(strings.toolbar.unsaved);
+      // The values are the same.
+      expect(calls("set_values")).toEqual([]);
+      unmount();
+    }
+  });
+
+  test("one that comes during a copy leaves the document unsaved", async () => {
+    const copy = later<string>();
+    answers.save_copy = () => copy.promise;
+    // So only the page knows it.
+    answers.document = refuse({ kind: "crashed" });
+    const images = useImages();
+    const { message, press, root } = await mount(signed(), false, { images });
+    await press(strings.toolbar.save);
+    await images.set("signature", png, bitmap());
+    copy.resolve("saved");
+    await settle();
+    expect(message()).toBe(strings.savedNotAll);
+    expect(root.textContent).toContain(strings.toolbar.unsaved);
+  });
+
+  test("one that never reached the app leaves it unsaved after a copy", async () => {
+    const copy = later<string>();
+    answers.save_copy = () => copy.promise;
+    const images = useImages();
+    const { message, press, root } = await mount(signed(), false, { images });
+    await press(strings.toolbar.save);
+    answers.set_signature = () => {
+      throw "no answer from the app";
+    };
+    void images.set("signature", png, bitmap());
+    copy.resolve("saved");
+    await settle();
+    // The app says that there is no unsaved work, because it doesn't know of any.
+    expect(calls("document")).toHaveLength(1);
+    expect(message()).toBe(strings.savedNotAll);
+    expect(root.textContent).toContain(strings.toolbar.unsaved);
+  });
+
+  test("a copy waits for the image in flight, and for a value that comes meanwhile", async () => {
+    const [image, sent] = [later<null>(), later<null>()];
+    answers.set_signature = () => image.promise;
+    answers.set_values = () => sent.promise;
+    const images = useImages();
+    const { field, press } = await mount(signed(), false, { images });
+    void images.set("signature", png, bitmap());
+    await press(strings.toolbar.save);
+    expect(commands()).toEqual(["set_signature"]);
+    enter(field("name"), "Ada");
+    image.resolve(null);
+    await settle();
+    expect(commands()).toEqual(["set_signature", "set_values"]);
+    sent.resolve(null);
+    await settle();
+    expect(commands().slice(0, 3)).toEqual(["set_signature", "set_values", "save_copy"]);
+  });
+
+  test("there is no copy without the image, which is sent again before one", async () => {
+    answers.set_signature = () => {
+      throw "no answer from the app";
+    };
+    const images = useImages();
+    const { message, press } = await mount(signed(), false, { images });
+    await images.set("signature", png, bitmap());
+    await press(strings.toolbar.save);
+    expect(calls("set_signature")).toHaveLength(2);
+    expect(calls("save_copy")).toEqual([]);
+    expect(message()).toBe(strings.refused);
+    answers.set_signature = () => null;
+    await press(strings.toolbar.save);
+    expect(calls("set_signature")).toHaveLength(3);
+    expect(calls("save_copy")).toHaveLength(1);
+  });
+
+  test("placing one asks for the editor only without an image", async () => {
+    const images = useImages();
+    const { heard, items, press } = await mount(openView(), false, { images });
+    const edits = () => heard.filter(([event]) => event === "edit");
+    await press(strings.items.check);
+    expect(edits()).toEqual([]);
+    await press(strings.items.signature);
+    // The new item has the focus already, which comes back to it after the editor.
+    const placed = items().find((item) => item.textContent?.includes(strings.items.signature));
+    expect(placed).toBeDefined();
+    expect(edits()).toEqual([["edit", "signature", placed]]);
+    await images.set("signature", png, bitmap());
+    await press(strings.items.signature);
+    expect(edits()).toHaveLength(1);
+    await press(strings.items.initials);
+    expect(edits().map(([, which]) => which)).toEqual(["signature", "initials"]);
+  });
+
+  test("switching a signature field on asks for the editor only without an image", async () => {
+    const images = useImages();
+    const { heard, field } = await mount(openView([signatureField("sign")]), false, { images });
+    const edits = () => heard.filter(([event]) => event === "edit");
+    const button = field(strings.signField("sign"));
+    button.click();
+    await settle();
+    expect(edits()).toEqual([["edit", "signature", button]]);
+    button.click();
+    await settle();
+    expect(edits()).toHaveLength(1);
+    await images.set("signature", png, bitmap());
+    button.click();
+    await settle();
+    expect(edits()).toHaveLength(1);
+  });
+
+  test("they are drawn in the places that use them", async () => {
+    const images = useImages();
+    const fields = [signatureField("sign"), signatureField("other")];
+    const placed: Placed[] = [initials, { ...check(200, 600), kind: "signature" }];
+    const { root } = await mount(openView(fields, isOn, { placed }), false, { images });
+    const drawn = () => root.querySelectorAll("[data-entry] canvas").length;
+    expect(drawn()).toBe(0);
+    await images.set("signature", png, bitmap());
+    await settle();
+    // The field that is on, and the item.
+    expect(drawn()).toBe(2);
+    await images.set("initials", png, bitmap());
+    await settle();
+    expect(drawn()).toBe(3);
+  });
+
+  test("after `updating`, everything is locked until the image is accepted", async () => {
+    state = { state: "installing" };
+    answers.set_signature = refuse({ kind: "updating" });
+    const images = useImages();
+    const { fieldset, press, trouble } = await mount(signed(), false, { images });
+    void images.set("signature", png, bitmap());
+    await settle();
+    expect(trouble()).toBe("updating");
+    expect(fieldset.disabled).toBe(true);
+    await press(strings.toolbar.save);
+    expect(calls("save_copy")).toEqual([]);
+    state = { state: "idle" };
+    answers.set_signature = () => null;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(trouble()).toBeUndefined();
+    expect(fieldset.disabled).toBe(false);
+  });
+});
+
+// -------------------------------------------------------------------- the copy with a seal
+
+describe("a seal", () => {
+  const info = { subject: "Ada", issuer: "Ada", notAfter: "2031-01-15T12:00:00Z" };
+  const KNOWN: KeyState = { state: "known", info: { ...info, selfSigned: true } };
+  const PASSPHRASE = "correct horse";
+  const texts = strings.saveDialog;
+  const save = strings.toolbar.save;
+  const own = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
+
+  afterEach(() => {
+    unmount();
+    unmount = () => {};
+    if (own) Object.defineProperty(HTMLDialogElement.prototype, "showModal", own);
+  });
+
+  // The page with the dialog open, and the passphrase in it.
+  async function choose(view = openView([textField("name")]), sealKey: KeyState = KNOWN) {
+    const page = await mount(view, false, { sealKey });
+    await page.press(save);
+    const input = () => page.root.querySelector<HTMLInputElement>("input[type=password]")!;
+    const alert = () => page.dialog()?.querySelector("[role=alert]")?.textContent;
+    enter(input(), PASSPHRASE);
+    return { ...page, input, alert };
+  }
+
+  test("without a key, there is no dialog", async () => {
+    const { dialog, press } = await mount(openView(), false, { sealKey: { state: "none" } });
+    await press(save);
+    expect(dialog()).toBeNull();
+    expect(calls("save_copy")).toEqual([{ document: 1, seal: false, passphrase: null }]);
+  });
+
+  test.each<KeyState>([KNOWN, { state: "unusable" }])(
+    "with a key, the copy gets the choice and the passphrase ($state)",
+    async (sealKey) => {
+      const page = await choose(undefined, sealKey);
+      const { button, dialog, ended, heard, message, press, root } = page;
+      expect(dialog()?.textContent).toContain(texts.title);
+      expect(commands()).toEqual([]);
+      expect(heard.filter(([event]) => event === "saving")).toEqual([]);
+      const copy = later<string>();
+      answers.save_copy = () => copy.promise;
+      await press(texts.save);
+      expect(calls("save_copy")).toEqual([{ document: 1, seal: true, passphrase: PASSPHRASE }]);
+      // It stays until the copy is there, and nothing can be sent twice.
+      expect(dialog()?.textContent).toContain(texts.saving);
+      await press(texts.save);
+      expect(calls("save_copy")).toHaveLength(1);
+      expect(root.innerHTML).not.toContain(PASSPHRASE);
+
+      copy.resolve("saved");
+      await settle();
+      expect(dialog()).toBeNull();
+      expect(message()).toBe(strings.saved);
+      expect(ended).toEqual([[false, undefined]]);
+      expect(heard.filter(([event]) => event === "sealed")).toHaveLength(1);
+      expect(document.activeElement).toBe(button(save));
+    },
+  );
+
+  test("the copy waits for the last values", async () => {
+    const sent = later<null>();
+    answers.set_values = () => sent.promise;
+    const page = await mount(openView([textField("name")]), false, { sealKey: KNOWN });
+    enter(page.field("name"), "Ada");
+    await page.press(save);
+    enter(page.root.querySelector<HTMLInputElement>("input[type=password]")!, PASSPHRASE);
+    await page.press(texts.save);
+    expect(commands()).toEqual(["set_values"]);
+    sent.resolve(null);
+    await settle();
+    expect(commands().slice(0, 2)).toEqual(["set_values", "save_copy"]);
+  });
+
+  test("an empty field is asked about first", async () => {
+    const view = openView([textField("name", { required: true })]);
+    const { dialog, press } = await mount(view, false, { sealKey: KNOWN });
+    await press(save);
+    expect(dialog()).toBeNull();
+    await press(strings.missing.save);
+    expect(dialog()).not.toBeNull();
+    expect(commands()).toEqual([]);
+  });
+
+  test("a copy without a seal is as without a key", async () => {
+    answers.save_copy = refuse({ kind: "badSeal" });
+    const { dialog, heard, message, press, root } = await choose();
+    root.querySelector<HTMLInputElement>("dialog input[type=checkbox]")!.click();
+    await settle();
+    await press(texts.save);
+    expect(calls("save_copy")).toEqual([{ document: 1, seal: false, passphrase: null }]);
+    expect(dialog()).toBeNull();
+    // This kind can't come without a seal.
+    expect(message()).toBe(strings.saveErrors.other);
+    expect(heard.filter(([event]) => event === "sealed")).toEqual([]);
+  });
+
+  test("an error of the key keeps the dialog open, each time", async () => {
+    answers.save_copy = refuse({ kind: "sealKey", error: { kind: "wrongPassphrase" } });
+    const { alert, dialog, ended, heard, input, press, state } = await choose();
+    for (let time = 1; time <= 2; time++) {
+      enter(input(), PASSPHRASE);
+      await press(texts.save);
+      expect(alert()).toBe(strings.sealErrors.wrongPassphrase);
+      expect(input().value).toBe("");
+      expect(document.activeElement).toBe(input());
+      expect(ended).toHaveLength(time);
+      expect(heard.filter(([event]) => event === "sealed")).toHaveLength(time);
+    }
+    expect(ended[1]).toEqual([true, strings.sealErrors.wrongPassphrase]);
+    // Only the dialog says it.
+    expect(heard.filter(([event, text]) => event === "message" && text)).toEqual([]);
+
+    // The key goes, and what is left is a copy without a seal.
+    answers.save_copy = refuse({ kind: "sealKey", error: { kind: "noKey" } });
+    enter(input(), PASSPHRASE);
+    await press(texts.save);
+    state.sealKey = { state: "none" };
+    await settle();
+    expect(alert()).toBe(strings.sealErrors.noKey);
+    expect(input()).toBeNull();
+    answers.save_copy = () => "saved";
+    await press(texts.save);
+    expect(calls("save_copy")[3]).toEqual({ document: 1, seal: false, passphrase: null });
+    expect(dialog()).toBeNull();
+  });
+
+  test.each<[object, string]>([
+    [{ kind: "badSeal" }, strings.sealErrors.badSeal],
+    [{ kind: "unwritable" }, strings.saveErrors.unwritable],
+    [{ kind: "refused" }, strings.refused],
+  ])("%j closes it, and is said on the page", async (error, text) => {
+    answers.save_copy = refuse(error);
+    const { dialog, ended, heard, message, press } = await choose();
+    await press(texts.save);
+    expect(dialog()).toBeNull();
+    expect(message()).toBe(text);
+    expect(ended).toEqual([[true, undefined]]);
+    expect(heard.filter(([event]) => event === "sealed")).toHaveLength(1);
+  });
+
+  test("after it has closed, the focus can go to what can't be drawn", async () => {
+    answers.save_copy = refuse({ kind: "unusable", field: "=name" });
+    const { field, press } = await choose();
+    await press(texts.save);
+    expect(document.activeElement).toBe(field("name"));
+  });
+
+  test("values that the app doesn't take close it too", async () => {
+    answers.set_values = refuse({ kind: "refused" });
+    const page = await mount(openView([textField("name")]), false, { sealKey: KNOWN });
+    enter(page.field("name"), "Ada");
+    await page.press(save);
+    enter(page.root.querySelector<HTMLInputElement>("input[type=password]")!, PASSPHRASE);
+    await page.press(texts.save);
+    expect(page.dialog()).toBeNull();
+    expect(page.message()).toBe(strings.refused);
+    expect(calls("save_copy")).toEqual([]);
+  });
+
+  test("cancelling it saves nothing", async () => {
+    const { button, dialog, heard, press } = await choose();
+    await press(strings.dialog.cancel);
+    expect(dialog()).toBeNull();
+    expect(commands()).toEqual([]);
+    expect(heard.filter(([event]) => event === "saving")).toEqual([]);
+    expect(document.activeElement).toBe(button(save));
+  });
+
+  test("without `showModal`, the page behind it is locked, but it still saves", async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+      value: undefined,
+      configurable: true,
+    });
+    const view = openView([textField("name")], {}, { placed: [check(10, 300)] });
+    const { button, dialog, fieldset, items, press } = await choose(view);
+    expect(fieldset.disabled).toBe(true);
+    expect(items()[0].getAttribute("aria-disabled")).toBe("true");
+    items()[0].dispatchEvent(key("ArrowDown"));
+    button(strings.items.check).click();
+    await settle();
+    expect(items()).toHaveLength(1);
+    expect(commands()).toEqual([]);
+    expect(dialog()!.contains(document.activeElement)).toBe(true);
+    await press(texts.save);
+    expect(calls("save_copy")).toHaveLength(1);
+    expect(dialog()).toBeNull();
+    expect(fieldset.disabled).toBe(false);
+  });
+
+  test("with `showModal`, the inputs behind it aren't disabled", async () => {
+    const { fieldset } = await choose();
+    expect(fieldset.disabled).toBe(false);
+  });
+});
+
 // ------------------------------------------------------------------------------ locking
 
 describe("locking", () => {
@@ -714,6 +1098,36 @@ describe("locking", () => {
       expect(document.activeElement).toBe(place);
     }
     expect(commands()).toEqual([]);
+  });
+
+  test("while a question is open, nothing changes, is placed or saved", async () => {
+    const view = openView([textField("name", { required: true }), signatureField("sign")], {}, {
+      placed: [check(10, 300)],
+    });
+    const { state, field, items, press, root } = await mount(view, false, { images: useImages() });
+    // So that "Save anyway" is there too.
+    await press(strings.toolbar.save);
+    state.asked = true;
+    await settle();
+    enter(field("name"), "Ada");
+    field(strings.signField("sign")).click();
+    items()[0].dispatchEvent(key("ArrowDown"));
+    items()[0].dispatchEvent(key("Delete"));
+    await press(strings.items.check);
+    await press(strings.toolbar.save);
+    await press(strings.missing.save);
+    expect(items()).toHaveLength(1);
+    expect(commands()).toEqual([]);
+    expect(root.textContent).toContain(strings.toolbar.saved);
+
+    state.asked = false;
+    await settle();
+    items()[0].dispatchEvent(key("ArrowDown"));
+    await settle();
+    expect(lastValues()).toEqual({
+      fields: { "=name": textValue(""), "=sign": { kind: "signature", value: false } },
+      placed: [check(10, 301)],
+    });
   });
 
   test("the focus isn't taken from somewhere else", async () => {

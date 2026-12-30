@@ -26,7 +26,12 @@ const MAX_NOTES = 5000;
 
 // Undefined until the app has said it. The notice is there before that, because
 // a screen reader only announces a change in a region that it already knows.
-const props = defineProps<{ updates?: AppInfo["updates"] }>();
+const props = defineProps<{
+  updates?: AppInfo["updates"];
+  // Asked before an installation, which ends the app. If it answers false, nothing is
+  // installed: the page has work that the app may not know of, and says so itself.
+  beforeInstall?: () => Promise<boolean>;
+}>();
 
 // What the app said last. Nothing else decides what is shown, except the few
 // things below that the app doesn't keep.
@@ -175,6 +180,10 @@ async function install() {
   const shown = state.value;
   if (busy.value || shown.state !== "available") return;
   installing.value = true;
+  if (props.beforeInstall && !(await props.beforeInstall())) {
+    installing.value = false;
+    return;
+  }
   openPageFailed.value = false;
   // The app installs what it found last. That can be newer than what the user
   // has just agreed to, so look again. If it is, the user sees it now and can

@@ -214,7 +214,7 @@ export type OpenOutcome =
 export type CloseOutcome = "closed" | "unsaved" | "saving";
 
 export type Notice =
-  // The user wants to end the app, and there is unsaved work.
+  // The user wants to end the app, and there is unsaved work or a copy is being saved.
   | { kind: "closeAsked" }
   // A file came from the file manager, from a second start of the app, or was dropped
   // on the window. The page calls openDropped with the token.
@@ -345,8 +345,9 @@ export function deleteSealKey(): Promise<KeyOutcome> {
   return invoke("delete_seal_key");
 }
 
-// Without `force`, unsaved work stays. After "closeAsked", this is also the
-// answer: with `force` the app ends, without it the app goes on.
+// Without `force`, unsaved work stays. After "closeAsked", the app also ends if this
+// answers "closed". It forgets that the user wanted that as soon as it accepts values,
+// opens a document, or answers "unsaved" or "saving" to a call without `force`.
 export function closeDocument(force: boolean): Promise<CloseOutcome> {
   return invoke("close_document", { force });
 }

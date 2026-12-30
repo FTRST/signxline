@@ -71,6 +71,9 @@ export function useValues(view: DocumentView, mayLack = false) {
   // The last call failed in a way that isn't the app's. So it may not know that there is
   // work, and would close the document.
   let unheard = false;
+  // The numbers of the last call that was sent, and of the last one that was accepted.
+  let lastSent = 0;
+  let lastAccepted = 0;
   let stopped = false;
   const waiting: ((hasAll: boolean) => void)[] = [];
 
@@ -93,8 +96,11 @@ export function useValues(view: DocumentView, mayLack = false) {
       }
       // Together with the snapshot: what is changed after it is sent by the next call.
       dirty = false;
+      lastSent += 1;
       try {
         await setValues(view.id, snapshot());
+        // One call at a time, so this is still the number of this one.
+        lastAccepted = lastSent;
         accepted = true;
         unheard = false;
         refused.value = false;
@@ -155,6 +161,10 @@ export function useValues(view: DocumentView, mayLack = false) {
     settled,
     readyToCopy,
     isUnheard: () => unheard,
+    // The calls of `set_values` have numbers from 1, and 0 is none. So the page can tell
+    // whether the app has accepted values that were sent after some moment.
+    lastSent: () => lastSent,
+    lastAccepted: () => lastAccepted,
 
     setField(group: string, value: FieldValue) {
       fields[group] = value;
@@ -176,6 +186,18 @@ export function useValues(view: DocumentView, mayLack = false) {
       items.value = items.value.filter((item) => item.id !== id);
       unusable.items.delete(id);
       noteChange();
+    },
+
+    // Something else that a copy draws has changed: an image. The app knows it already.
+    noteOtherChange() {
+      changes += 1;
+      unsaved.value = true;
+    },
+    // Sends all values once more, also if the app has them, and answers as `settled`.
+    // They are no work for the app then, but it forgets that the user wanted to end it.
+    sendAgain(): Promise<boolean> {
+      void send();
+      return settled();
     },
 
     // How often something was changed.

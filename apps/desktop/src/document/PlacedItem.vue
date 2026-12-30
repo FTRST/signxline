@@ -1,7 +1,8 @@
 <!-- An item that the user placed, with its keys, its corner and its button. -->
 <script setup lang="ts">
-import { computed, shallowRef, useTemplateRef, watch } from "vue";
+import { computed, shallowRef, useTemplateRef, watch, watchEffect } from "vue";
 import type { PageSize, Placed, Rect } from "../api";
+import { drawPicture } from "../sign/images";
 import { strings } from "../strings";
 import { inside, scale, toPixels, toPoints } from "./geometry";
 import { nameOf, type Item } from "./values";
@@ -23,6 +24,8 @@ const props = defineProps<{
   width: number;
   locked: boolean;
   unusable: boolean;
+  // The image of this signature or of these initials. Without it, the name is shown.
+  picture?: ImageBitmap;
 }>();
 const emit = defineEmits<{
   change: [change: Partial<Pick<Placed, "rect" | "kind">>];
@@ -41,6 +44,11 @@ const text = computed(() =>
 );
 const name = computed(() => strings.items[nameOf(props.item.kind)]);
 const sign = computed(() => (props.item.kind === "check" ? strings.checked : name.value));
+const hasPicture = computed(
+  () => ["signature", "initials"].includes(nameOf(props.item.kind)) && !!props.picture,
+);
+const canvas = useTemplateRef<HTMLCanvasElement>("canvas");
+watchEffect(() => drawPicture(canvas.value, props.picture), { flush: "post" });
 const attributes = computed(() => ({
   "aria-label": strings.itemOn(name.value, props.item.page),
   "aria-description": props.unusable
@@ -191,6 +199,7 @@ watch(
       spellcheck="false"
       @input="onText"
     />
+    <canvas v-else-if="hasPicture" ref="canvas" aria-hidden="true"></canvas>
     <span v-else class="sign" aria-hidden="true">{{ sign }}</span>
     <span v-if="unusable" class="mark" aria-hidden="true">{{ strings.unusableMark }}</span>
     <button type="button" :aria-label="strings.removeItem(name)" @click="remove">
@@ -256,6 +265,14 @@ watch(
   overflow: hidden;
   font-size: min(1rem, calc(0.7 * var(--side)));
   line-height: 1;
+}
+/* As in the copy: whole, and at the bottom left of its place. */
+.item canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: left bottom;
 }
 /* Above the item, where it hides nothing of it. */
 .item button {

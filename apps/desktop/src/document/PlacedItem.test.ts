@@ -18,11 +18,12 @@ afterEach(() => {
 });
 
 // Shows an item on a page of 600 points and 1200 pixels, and keeps what it changes.
-function mount(kind: Placed["kind"] = "check", rect = RECT) {
+function mount(kind: Placed["kind"] = "check", rect = RECT, picture?: ImageBitmap) {
   const state = shallowReactive({
     item: { id: 1, page: 2, rect, kind },
     locked: false,
     unusable: false,
+    picture,
   });
   const changes: Partial<Placed>[] = [];
   const removed = vi.fn();
@@ -153,6 +154,42 @@ describe("text", () => {
     expect(input.getAttribute("aria-label")).toBe(strings.items.date);
     enter(input, "29.12.2026");
     expect(changes).toEqual([{ kind: { text: { value: "29.12.2026", multiline: false } } }]);
+  });
+});
+
+describe("the image", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test.each(["signature", "initials"] as const)("is drawn for the %s", async (kind) => {
+    const drawImage = vi.fn();
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    getContext.mockReturnValue({ drawImage } as unknown as null);
+    const { root, item, state } = mount(kind);
+    expect(root.querySelector("canvas")).toBeNull();
+    expect(root.querySelector(".sign")?.textContent).toBe(strings.items[kind]);
+
+    const picture = { width: 40, height: 20 } as unknown as ImageBitmap;
+    state.picture = picture;
+    await nextTick();
+    const canvas = root.querySelector("canvas")!;
+    expect(canvas.getAttribute("aria-hidden")).toBe("true");
+    expect([canvas.width, canvas.height]).toEqual([40, 20]);
+    expect(drawImage).toHaveBeenLastCalledWith(picture, 0, 0);
+    expect(root.querySelector(".sign")).toBeNull();
+    // A screen reader hears the same as before.
+    expect(item.getAttribute("aria-label")).toBe(strings.itemOn(strings.items[kind], 2));
+
+    state.picture = undefined;
+    await nextTick();
+    expect(root.querySelector(".sign")?.textContent).toBe(strings.items[kind]);
+  });
+
+  test("is for no other kind", () => {
+    const { root } = mount("check", RECT, { width: 40, height: 20 } as unknown as ImageBitmap);
+    expect(root.querySelector("canvas")).toBeNull();
+    expect(root.querySelector(".sign")?.textContent).toBe(strings.checked);
   });
 });
 

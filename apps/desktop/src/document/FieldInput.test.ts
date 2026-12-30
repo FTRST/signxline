@@ -23,9 +23,14 @@ afterEach(() => {
 });
 
 // Shows the places of a field, and keeps what they change, as the page does.
-function mount(places: DocumentField | DocumentField[], value: FieldValue, unusable = false) {
+function mount(
+  places: DocumentField | DocumentField[],
+  value: FieldValue,
+  unusable = false,
+  picture?: ImageBitmap,
+) {
   const fields = Array.isArray(places) ? places : [places];
-  const state = shallowReactive({ value, unusable });
+  const state = shallowReactive({ value, unusable, picture });
   const changes: FieldValue[] = [];
   const onChange = (next: FieldValue) => {
     changes.push(next);
@@ -40,7 +45,7 @@ function mount(places: DocumentField | DocumentField[], value: FieldValue, unusa
   unmount = () => app.unmount();
   const all = <T extends HTMLElement>(selector: string) => [...root.querySelectorAll<T>(selector)];
   const one = <T extends HTMLElement>(selector: string) => all<T>(selector)[0];
-  return { root, changes, all, one };
+  return { root, state, changes, all, one };
 }
 
 describe("each kind", () => {
@@ -156,6 +161,50 @@ describe("each kind", () => {
       { kind: "signature", value: true },
       { kind: "signature", value: false },
     ]);
+  });
+});
+
+describe("the image of the signature", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  const bitmap = (width: number) => ({ width, height: 20 }) as unknown as ImageBitmap;
+
+  test("is drawn in the place of the word where the field is on", async () => {
+    const drawImage = vi.fn();
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    getContext.mockReturnValue({ drawImage } as unknown as null);
+    const picture = bitmap(40);
+    const off = { kind: "signature", value: false } as const;
+    const { root, state, one } = mount(signatureField("sign"), off, false, picture);
+    const button = one("button");
+    expect(root.querySelector("canvas")).toBeNull();
+    expect(button.textContent?.trim()).toBe(strings.signHere);
+    button.click();
+    await nextTick();
+    const canvas = one<HTMLCanvasElement>("canvas");
+    expect(canvas.getAttribute("aria-hidden")).toBe("true");
+    expect(drawImage).toHaveBeenLastCalledWith(picture, 0, 0);
+    expect(canvas.width).toBe(40);
+    expect(button.textContent?.trim()).toBe("");
+    // A screen reader hears the same as before.
+    expect(button.getAttribute("aria-label")).toBe(strings.signField("sign"));
+
+    const newer = bitmap(60);
+    state.picture = newer;
+    await nextTick();
+    expect(drawImage).toHaveBeenLastCalledWith(newer, 0, 0);
+    expect(canvas.width).toBe(60);
+    button.click();
+    await nextTick();
+    expect(root.querySelector("canvas")).toBeNull();
+  });
+
+  test("without it, a field that is on has the word", () => {
+    const { root, one } = mount(signatureField("sign"), { kind: "signature", value: true });
+    expect(root.querySelector("canvas")).toBeNull();
+    expect(one("button").textContent).toContain(strings.signHere);
+    expect(one("button").textContent).toContain(strings.checked);
   });
 });
 

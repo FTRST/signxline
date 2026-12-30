@@ -2,8 +2,9 @@
      apps/signing-ui/src/fields/FieldControl.vue, and the styles from
      apps/signing-ui/src/screens/PageView.vue. -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, useTemplateRef, watchEffect } from "vue";
 import type { DocumentField, FieldValue } from "../api";
+import { drawPicture } from "../sign/images";
 import { strings } from "../strings";
 
 const props = defineProps<{
@@ -13,6 +14,8 @@ const props = defineProps<{
   // The number of the group in this document. Its name can have any character in it.
   group: number;
   unusable: boolean;
+  // The signature, for a field where it is drawn. Without it, the field has only words.
+  picture?: ImageBitmap;
 }>();
 const emit = defineEmits<{ change: [value: FieldValue] }>();
 
@@ -39,6 +42,9 @@ const isOn = computed(() => {
   if (field.kind === "checkBox" || field.kind === "radio") return value.value === field.onState;
   return value.value === true;
 });
+
+const canvas = useTemplateRef<HTMLCanvasElement>("canvas");
+watchEffect(() => drawPicture(canvas.value, props.picture), { flush: "post" });
 
 // Which option is chosen. The value in the file can be one that isn't in the list.
 const OTHER = "other";
@@ -100,8 +106,11 @@ function onChoice(event: Event) {
       :disabled="field.readOnly"
       @click="change({ kind: 'signature', value: !isOn })"
     >
-      <span v-if="isOn" aria-hidden="true">{{ strings.checked }}</span>
-      {{ strings.signHere }}
+      <canvas v-if="isOn && picture" ref="canvas" aria-hidden="true"></canvas>
+      <template v-else>
+        <span v-if="isOn" aria-hidden="true">{{ strings.checked }}</span>
+        {{ strings.signHere }}
+      </template>
     </button>
     <input
       v-else-if="field.kind === 'checkBox'"
@@ -241,6 +250,14 @@ function onChoice(event: Event) {
 }
 .field button[aria-pressed="true"] {
   outline: 2px solid var(--accent);
+}
+/* As in the copy: whole, and at the bottom left of its place. */
+.field canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: left bottom;
 }
 .field.fixed :is(input, textarea, select, button) {
   outline: 1px dotted var(--border);
