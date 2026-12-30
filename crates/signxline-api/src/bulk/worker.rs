@@ -158,6 +158,24 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         let mut rows = Gathered::read_in(&mut *tx, &source)
             .await?
             .ok_or(ApiError::Busy)?;
+        // A document with a reflowed view takes its resolved document along:
+        // the listing leaves it out (Plan 2.4 spec §13.2).
+        for d in &mut rows.fresh.documents {
+            if let Some(reflow) = d.reflow.as_mut().filter(|r| r.document.is_none()) {
+                let stored = tx
+                    .document_reflow(
+                        owner.account,
+                        &source.viewer(),
+                        batch.source,
+                        d.document_id,
+                        signxline_store::EnvelopeKind::Envelope,
+                    )
+                    .await
+                    .map_err(store_error)?
+                    .ok_or(ApiError::Busy)?;
+                reflow.document = Some(stored.document);
+            }
+        }
         let copy: ListCopy =
             serde_json::from_str(&row.copy).map_err(|e| ApiError::internal("bulk copy", &e))?;
         overlay(&mut rows, child, &copy)?;

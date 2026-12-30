@@ -54,11 +54,14 @@ use signxline_store::{Account, BlobMeta, Blobs};
 
 use crate::config::ApiConfig;
 use crate::error::ApiError;
+use crate::html_definition::{HtmlSpec, Intake};
 use crate::model::{DocumentInput, check_count};
 use crate::prepare::PDF_HEADER;
 
 /// The file extension of documents that need no conversion.
 pub const PDF: &str = "pdf";
+/// The extension of an HTML source kept as sent (Plan 2.4).
+pub const HTML: &str = "html";
 
 /// The endings of a document's name that are read as its file extension.
 /// Any other text after a dot is part of the name, as in "Acme Inc.
@@ -136,6 +139,17 @@ pub struct DocumentSpec {
     /// The `documentBase64` text, when the definition has one that is not
     /// empty.
     base64: Option<String>,
+    /// `htmlDefinition`, checked; whether it applies depends on the bytes
+    /// (Plan 2.4 spec §3).
+    html: Option<Intake>,
+}
+
+impl DocumentSpec {
+    /// Whether the document is an HTML source (`htmlDefinition` with HTML
+    /// code), which has no bytes of its own.
+    pub fn has_html_source(&self) -> bool {
+        matches!(self.html, Some(Intake::Source(_)))
+    }
 }
 
 impl fmt::Debug for DocumentSpec {
@@ -147,6 +161,7 @@ impl fmt::Debug for DocumentSpec {
             .field("order", &self.order)
             .field("transform_pdf_fields", &self.transform_pdf_fields)
             .field("base64_len", &self.base64.as_ref().map(String::len))
+            .field("html", &self.html)
             .finish()
     }
 }
@@ -161,6 +176,11 @@ pub struct Received {
     pub order: u32,
     pub transform_pdf_fields: bool,
     pub bytes: Bytes,
+    /// An HTML source (`htmlDefinition`): `bytes` are its HTML until
+    /// [`crate::html_intake::read_sources`] reads it.
+    pub html: Option<HtmlSpec>,
+    /// Set by [`crate::html_intake::read_sources`] for an HTML source.
+    pub reflow: Option<signxline_store::DocumentReflow>,
 }
 
 impl fmt::Debug for Received {
@@ -172,6 +192,8 @@ impl fmt::Debug for Received {
             .field("order", &self.order)
             .field("transform_pdf_fields", &self.transform_pdf_fields)
             .field("bytes_len", &self.bytes.len())
+            .field("html", &self.html)
+            .field("reflow", &self.reflow)
             .finish()
     }
 }
@@ -191,8 +213,29 @@ pub fn check_documents(
             return Err(ApiError::DuplicateDocumentId { document_id });
         }
         let name = doc.name.unwrap_or_default();
-        let file_extension = file_extension(doc.file_extension.as_deref(), &name);
-        check_extension(converter, &file_extension)?;
+        let html = doc
+            .html_definition
+            .map(|def| crate::html_definition::check(i, document_id, def))
+            .transpose()?;
+        let base64 = doc.document_base64.filter(|text| !text.is_empty());
+        // An HTML source has no bytes of its own: it is laid out as a PDF.
+        let file_extension = if let Some(Intake::Source(_)) = &html {
+            if base64.is_some() {
+                return Err(crate::html_definition::with_bytes(i));
+            }
+            if doc
+                .file_extension
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+            {
+                return Err(crate::html_definition::beside(i, "fileExtension"));
+            }
+            PDF.to_owned()
+        } else {
+            let file_extension = file_extension(doc.file_extension.as_deref(), &name);
+            check_extension(converter, &file_extension)?;
+            file_extension
+        };
         let order = match doc.order.as_deref() {
             None | Some("") => {
                 u32::try_from(i + 1).map_err(|_| ApiError::InvalidRequestParameter)?
@@ -205,7 +248,8 @@ pub fn check_documents(
             file_extension,
             order,
             transform_pdf_fields: doc.transform_pdf_fields.unwrap_or(false),
-            base64: doc.document_base64.filter(|text| !text.is_empty()),
+            base64,
+            html,
         });
     }
     Ok(specs)
@@ -295,8 +339,32 @@ pub async fn receive(
             order,
             transform_pdf_fields,
             base64,
+            html,
         } = spec;
-        let bytes = match (base64, from_parts.remove(&document_id)) {
+        let part = from_parts.remove(&document_id);
+        if let Some(intake) = html {
+            let has_bytes = base64.is_some() || part.is_some();
+            if let Some(spec) = intake.resolve(i, has_bytes)? {
+                // Read and laid out in the render worker by the caller
+                // (`html_intake::read_sources`); the source's own limit
+                // (2 MiB) is the reader's.
+                received.push(Received {
+                    document_id,
+                    name,
+                    file_extension: HTML.to_owned(),
+                    order,
+                    transform_pdf_fields,
+                    bytes: Bytes::from(spec.source.clone().into_bytes()),
+                    html: Some(HtmlSpec {
+                        source: String::new(),
+                        ..spec
+                    }),
+                    reflow: None,
+                });
+                continue;
+            }
+        }
+        let bytes = match (base64, part) {
             (Some(text), _) => Bytes::from(decode(&text, i)?),
             (None, Some(bytes)) => bytes,
             (None, None) => return Err(ApiError::NoDocumentReceived { document_id }),
@@ -313,6 +381,8 @@ pub async fn receive(
             order,
             transform_pdf_fields,
             bytes,
+            html: None,
+            reflow: None,
         });
     }
     Ok(received)
@@ -905,6 +975,8 @@ mod tests {
         let shown = format!("{specs:?}");
         assert!(!shown.contains("SECRET-MARKER"), "{shown}");
         let received = Received {
+            html: None,
+            reflow: None,
             document_id: 1,
             name: "a".into(),
             file_extension: PDF.into(),

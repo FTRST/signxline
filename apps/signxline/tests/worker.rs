@@ -550,6 +550,7 @@ async fn pool_runs_purge_and_sweep() {
         size: meta.size,
         sha256: meta.sha256,
         source: None,
+        reflow: None,
     };
     assert!(
         tx.insert_document(
@@ -706,6 +707,7 @@ async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, Job
         size: meta.size,
         sha256: meta.sha256,
         source: None,
+        reflow: None,
     };
     assert!(
         tx.insert_document(

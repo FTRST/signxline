@@ -101,6 +101,15 @@ pub fn parse(json: &[u8]) -> Result<Template, Problems> {
     })
 }
 
+/// `name` as a document's title, when it can be one: trimmed and cut to the
+/// 200 characters a title may have; `None` when nothing is left or it holds
+/// control or direction characters.
+pub fn document_title(name: &str) -> Option<String> {
+    let title: String = name.trim().chars().take(200).collect();
+    let title = title.trim_end();
+    (!title.is_empty() && safe(title, false)).then(|| title.to_owned())
+}
+
 pub(crate) fn safe(s: &str, multi: bool) -> bool {
     // Like drawn values, reject invisible-only text but keep joiners in words.
     if s.chars().all(signxline_core::layout::is_blank) && s.chars().any(|c| !c.is_whitespace()) {

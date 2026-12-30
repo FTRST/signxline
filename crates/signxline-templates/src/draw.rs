@@ -38,6 +38,8 @@ impl std::fmt::Debug for Rendered {
     }
 }
 /// Whole points from the top left of the page, with pages numbered from one.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlacedSpot {
     pub id: String,
     pub role: String,

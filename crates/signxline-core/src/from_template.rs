@@ -86,6 +86,23 @@ pub struct DocumentSource {
     pub document_id: String,
     /// What it was.
     pub from: DocumentFrom,
+    /// For a document of a composite item, the recipients of that item
+    /// only: each one's `recipientId` in the resolved definition, with the
+    /// IDs and roles the item named it by. An HTML source's tags name its
+    /// item's recipients by those (Plan 2.4, PR #124 review 1 and 2.3).
+    /// `None` outside `compositeTemplates`.
+    pub recipients: Option<BTreeMap<String, ItemRecipient>>,
+}
+
+/// A recipient of a composite item, as the item named it. An ID or role
+/// the item gives several recipients names none of them, so it is in
+/// neither set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemRecipient {
+    /// The item's `recipientId`s for it.
+    pub ids: BTreeSet<String>,
+    /// The item's `roleName`s for it.
+    pub roles: BTreeSet<String>,
 }
 
 /// The origin of a resolved document.
@@ -239,6 +256,7 @@ pub fn resolve(
                 template_id: id.to_owned(),
                 document_id: d,
             },
+            recipients: None,
         })
         .collect();
     Ok(Resolved {
@@ -762,16 +780,27 @@ fn resolve_composite(
         let first_doc = documents.len();
         for (mut d, from) in built.documents {
             let new_id = (documents.len() + 1).to_string();
-            if let Some(old) = text(d.get("documentId")) {
+            let old = text(d.get("documentId"));
+            let doc = d
+                .as_object_mut()
+                .ok_or_else(|| invalid(format!("{at}.document")))?;
+            // `htmlDefinition.documentId` names the document itself (Plan
+            // 2.4 spec §3): it follows the new ID when it named the old one.
+            if let Some(Value::Object(html)) = doc.get_mut("htmlDefinition")
+                && old.is_some()
+                && text(html.get("documentId")) == old
+            {
+                html.insert("documentId".to_owned(), Value::String(new_id.clone()));
+            }
+            doc.insert("documentId".to_owned(), Value::String(new_id.clone()));
+            if let Some(old) = old {
                 map.insert(old, new_id.clone());
             }
-            d.as_object_mut()
-                .ok_or_else(|| invalid(format!("{at}.document")))?
-                .insert("documentId".to_owned(), Value::String(new_id.clone()));
             documents.push(d);
             sources.push(DocumentSource {
                 document_id: new_id.clone(),
                 from,
+                recipients: None,
             });
             ids.push(new_id);
         }
@@ -791,6 +820,8 @@ fn resolve_composite(
                 .unwrap_or_else(|| text(r.get("recipientId")).into_iter().collect())
         };
         let mut local = BTreeMap::<String, BTreeSet<Option<String>>>::new();
+        // Each role the item gives, with the recipients it was given to.
+        let mut local_roles = BTreeMap::<String, BTreeSet<String>>::new();
         for list in RECIPIENT_LISTS {
             let (name, email) = person_fields(list);
             for r in recipients[list].as_array().into_iter().flatten() {
@@ -817,6 +848,11 @@ fn resolve_composite(
             for mut r in people {
                 place_documents(&mut r, &map, all_to.as_deref(), sole.as_deref(), &at)?;
                 let old_ids = local_ids(&r);
+                let role = r
+                    .get("roleName")
+                    .and_then(Value::as_str)
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_owned);
                 let new = join(
                     &mut joined,
                     &list,
@@ -828,7 +864,33 @@ fn resolve_composite(
                 for old in old_ids {
                     local.entry(old).or_default().insert(Some(new.clone()));
                 }
+                if let Some(role) = role {
+                    local_roles.entry(role).or_default().insert(new.clone());
+                }
             }
+        }
+        // The item's recipients, by the IDs the item named them: an ID that
+        // names several (or one left out) names none.
+        let mut scope = BTreeMap::<String, ItemRecipient>::new();
+        for (old, news) in &local {
+            for new in news.iter().flatten() {
+                let names = scope.entry(new.clone()).or_default();
+                if news.len() == 1 {
+                    names.ids.insert(old.clone());
+                }
+            }
+        }
+        for (role, news) in &local_roles {
+            if let [new] = &news.iter().collect::<Vec<_>>()[..] {
+                scope
+                    .entry((*new).clone())
+                    .or_default()
+                    .roles
+                    .insert(role.clone());
+            }
+        }
+        for source in &mut sources[first_doc..] {
+            source.recipients = Some(scope.clone());
         }
         for (j, d) in documents[first_doc..].iter_mut().enumerate() {
             let field = "assignTabsToRecipientId";

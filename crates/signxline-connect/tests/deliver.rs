@@ -182,6 +182,7 @@ impl Env {
             size: meta.size,
             sha256: meta.sha256,
             source: None,
+            reflow: None,
         };
         let mut tx = self.store.begin().await.unwrap();
         tx.insert_envelope(account, &row).await.unwrap();

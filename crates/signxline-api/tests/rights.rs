@@ -161,6 +161,10 @@ async fn rights_matrix() {
         (PagesGetTemplatePageImage, None),
         (DocumentsPutDocuments, Some(Right::Upload)),
         (DocumentsGetDocument, None),
+        (ResponsiveHtmlGetEnvelopeHtmlDefinitions, None),
+        (ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions, None),
+        (ResponsiveHtmlPostResponsiveHtmlPreview, None),
+        (ResponsiveHtmlPostDocumentResponsiveHtmlPreview, None),
         (DocumentsPutDocument, Some(Right::Upload)),
         (RecipientsDeleteRecipients, Some(Right::Send)),
         (RecipientsGetRecipients, None),
@@ -288,7 +292,11 @@ async fn rights_matrix() {
             let eligible = (path.starts_with("/envelopes") || path.starts_with("/folders"))
                 && !path.contains("/consumer_disclosure")
                 && !path.contains("/views/");
-            let read = method == Method::GET || *op == EnvelopesPutStatus;
+            // The two responsive HTML previews are posts that change nothing (Plan 2.4).
+            let read = method == Method::GET
+                || *op == EnvelopesPutStatus
+                || *op == ResponsiveHtmlPostResponsiveHtmlPreview
+                || *op == ResponsiveHtmlPostDocumentResponsiveHtmlPreview;
             let allowed = eligible
                 && match level {
                     "manage" => read || *op == FoldersPutFolderById,

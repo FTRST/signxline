@@ -2064,7 +2064,7 @@ fault_tx! {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow, kind: EnvelopeKind,
-    ) -> Result<Option<BlobMeta>, StoreError>;
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError>;
     store_converted_document(
         account: AccountId,
         viewer: &Viewer,
@@ -2072,7 +2072,9 @@ fault_tx! {
         document: &DocumentRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
-        -> Result<Option<BlobMeta>, StoreError>;
+        -> Result<Option<Vec<BlobMeta>>, StoreError>;
+    document_reflow(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
+        -> Result<Option<signxline_store::StoredReflow>, StoreError>;
     custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<CustomFieldRow>, StoreError>;
     insert_custom_field(

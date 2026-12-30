@@ -173,8 +173,12 @@ email:
     }
     await call("PUT", "/consumer_disclosure/en", { esignAgreement: "I agree to sign these documents electronically." });
 
-    /** @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean}} [options] */
-    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false } = {}) {
+    /**
+     * `html`: document 1 is made from this HTML (Plan 2.4) and carries the
+     * fields itself; the signers get no positioned fields on it.
+     * @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean, html?: string}} [options]
+     */
+    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false, html = undefined } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
@@ -182,7 +186,7 @@ email:
         return {
           recipientId: number, routingOrder: String(firstOrder + index), name: "Test Signer", email: id + number + "@example.test",
           accessCode, clientUserId: embedded ? "42" : undefined,
-          tabs: {
+          tabs: html !== undefined ? undefined : {
             signHereTabs: [{ ...at, yPosition: String(210 + index * 140), tabLabel: "Mark" + number }],
             textTabs: text ? [{ ...at, yPosition: "120", tabLabel: "Terms", width: "160", height: "24",
               required: "true", locked: "false" }] : [],
@@ -195,9 +199,9 @@ email:
         : { signers };
       const made = await call("POST", "/envelopes", {
         status: "sent", emailSubject: "Test agreement", recipients,
-        documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) => ({
-          documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document(),
-        })),
+        documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) =>
+          html !== undefined && i === 0 ? { documentId: "1", name, htmlDefinition: { source: html } }
+            : { documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document() }),
       });
       const path = "/envelopes/" + made.envelopeId;
       return {

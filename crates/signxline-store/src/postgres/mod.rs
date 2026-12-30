@@ -29,7 +29,8 @@ use uuid::Uuid;
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
     envelope_kind, envelope_status, folder, purge_cutoff, purge_miss, recipient_kind,
-    recipient_status, source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
+    recipient_status, reflow_from_db, reflow_to_write, source_from_db, u32_from_db, u32_to_i32,
+    u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -200,6 +201,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 29,
         name: "identity",
         sql: include_str!("../../migrations/postgres/0029_identity.sql"),
+    },
+    Migration {
+        version: 30,
+        name: "reflow",
+        sql: include_str!("../../migrations/postgres/0030_reflow.sql"),
     },
 ];
 
@@ -851,7 +857,9 @@ const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version,
      purge_state, transform_pdf_fields, kind";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
-     d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
+     d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension,
+     d.reflow_kind, d.reflow_max_screen_width, d.reflow_toggle, d.reflow_header_label,
+     d.reflow_remove_empty_tags";
 
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
@@ -949,7 +957,47 @@ fn document_row(r: &PgRow) -> Result<DocumentRow, StoreError> {
         size: u64_from_db(r.try_get("size")?)?,
         sha256: hash32(r.try_get("sha256")?)?,
         source: source_from_db(r.try_get("source_blob_id")?, r.try_get("source_extension")?)?,
+        reflow: reflow_settings(r)?.map(|settings| crate::DocumentReflow {
+            settings,
+            document: None,
+        }),
     })
+}
+
+/// The reflow settings of a row with [`DOCUMENT_COLUMNS`].
+fn reflow_settings(r: &PgRow) -> Result<Option<crate::ReflowSettings>, StoreError> {
+    reflow_from_db(
+        r.try_get("reflow_kind")?,
+        r.try_get::<Option<i32>, _>("reflow_max_screen_width")?
+            .map(i64::from),
+        r.try_get("reflow_toggle")?,
+        r.try_get("reflow_header_label")?,
+        r.try_get("reflow_remove_empty_tags")?,
+    )
+}
+
+/// A document's six reflow column values, in their order, or six NULLs.
+type ReflowBinds = (
+    Option<&'static str>,
+    Option<Vec<u8>>,
+    Option<i32>,
+    Option<bool>,
+    Option<String>,
+    Option<String>,
+);
+
+fn reflow_binds(reflow: Option<(&crate::ReflowSettings, &[u8])>) -> ReflowBinds {
+    match reflow {
+        None => (None, None, None, None, None, None),
+        Some((s, doc)) => (
+            Some(s.kind.as_str()),
+            Some(doc.to_vec()),
+            s.max_screen_width.map(i32::from),
+            s.toggle,
+            s.header_label.clone(),
+            s.remove_empty_tags.clone(),
+        ),
+    }
 }
 
 fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
@@ -1069,6 +1117,37 @@ async fn document_blob(
              JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
              WHERE {VISIBLE} AND d.document_id = $6
              FOR UPDATE OF d"
+        ),
+        account,
+        envelope,
+        viewer,
+        kind,
+    )
+    .bind(u32_to_i32(document_id)?)
+    .fetch_optional(&mut *conn)
+    .await?
+    .as_ref()
+    .map(blob_row)
+    .transpose()
+}
+
+/// The `blob` row of the document's source, if it has one. The caller holds
+/// the document's lock ([`document_blob`]).
+async fn document_source_blob(
+    conn: &mut PgConnection,
+    account: AccountId,
+    viewer: &Viewer,
+    envelope: EnvelopeId,
+    document_id: u32,
+    kind: EnvelopeKind,
+) -> Result<Option<BlobMeta>, StoreError> {
+    visible_query(
+        format!(
+            "SELECT {BLOB_COLUMNS}
+             FROM document d
+             JOIN envelope e ON e.id = d.envelope_id
+             JOIN blob b ON b.id = d.source_blob_id AND b.account_id = e.account_id
+             WHERE {VISIBLE} AND d.document_id = $6"
         ),
         account,
         envelope,
@@ -3438,12 +3517,17 @@ impl Tx for PgTx {
         kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
+        let r = reflow_binds(reflow_to_write(d)?);
         let done = visible_query(
             format!(
                 "INSERT INTO document (envelope_id, document_id, doc_order, name,
                                        file_extension, blob_id, size, sha256,
-                                       source_blob_id, source_extension)
-                 SELECT e.id, $6, $7, $8, $9, b.id, $10, $11, $13, $14
+                                       source_blob_id, source_extension,
+                                       reflow_kind, reflow_document, reflow_max_screen_width,
+                                       reflow_toggle, reflow_header_label,
+                                       reflow_remove_empty_tags)
+                 SELECT e.id, $6, $7, $8, $9, b.id, $10, $11, $13, $14,
+                        $15, $16, $17, $18, $19, $20
                  FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $12
                  WHERE {VISIBLE}
                    AND ($13 IS NULL OR EXISTS (SELECT 1 FROM blob s
@@ -3463,6 +3547,12 @@ impl Tx for PgTx {
         .bind(d.blob_id.to_string())
         .bind(d.source.as_ref().map(|s| s.blob_id.to_string()))
         .bind(d.source.as_ref().map(|s| &s.file_extension))
+        .bind(r.0)
+        .bind(r.1)
+        .bind(r.2)
+        .bind(r.3)
+        .bind(r.4)
+        .bind(r.5)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -3503,8 +3593,10 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         d: &DocumentRow,
         kind: EnvelopeKind,
-    ) -> Result<Option<BlobMeta>, StoreError> {
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
+        let r = reflow_binds(reflow_to_write(d)?);
+        // Locks the document's row (`FOR UPDATE OF d`).
         let Some(old) =
             document_blob(&mut self.tx, account, viewer, envelope, d.document_id, kind).await?
         else {
@@ -3515,15 +3607,23 @@ impl Tx for PgTx {
                 "a replaced document needs a new blob".into(),
             ));
         }
+        let old_source =
+            document_source_blob(&mut self.tx, account, viewer, envelope, d.document_id, kind)
+                .await?;
         let done = visible_query(
             format!(
                 "UPDATE document SET
                     doc_order = $6, name = $7, file_extension = $8, blob_id = $9,
-                    size = $10, sha256 = $11
+                    size = $10, sha256 = $11, source_blob_id = $13, source_extension = $14,
+                    reflow_kind = $15, reflow_document = $16, reflow_max_screen_width = $17,
+                    reflow_toggle = $18, reflow_header_label = $19,
+                    reflow_remove_empty_tags = $20
                  WHERE envelope_id = $2 AND document_id = $12
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $9 AND b.account_id = $1)"
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $9 AND b.account_id = $1)
+                   AND ($13::text IS NULL OR EXISTS (SELECT 1 FROM blob s
+                                                     WHERE s.id = $13 AND s.account_id = $1))"
             ),
             account,
             envelope,
@@ -3537,13 +3637,27 @@ impl Tx for PgTx {
         .bind(u64_to_db(d.size)?)
         .bind(d.sha256.to_vec())
         .bind(u32_to_i32(d.document_id)?)
+        .bind(d.source.as_ref().map(|s| s.blob_id.to_string()))
+        .bind(d.source.as_ref().map(|s| &s.file_extension))
+        .bind(r.0)
+        .bind(r.1)
+        .bind(r.2)
+        .bind(r.3)
+        .bind(r.4)
+        .bind(r.5)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {
             return Ok(None);
         }
         delete_blob_row(&mut self.tx, account, old.id).await?;
-        Ok(Some(old))
+        let mut metas = vec![old];
+        if let Some(s) = old_source.filter(|s| d.source.as_ref().is_none_or(|n| n.blob_id != s.id))
+        {
+            delete_blob_row(&mut self.tx, account, s.id).await?;
+            metas.push(s);
+        }
+        Ok(Some(metas))
     }
 
     async fn store_converted_document(
@@ -3587,12 +3701,15 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         document_id: u32,
         kind: EnvelopeKind,
-    ) -> Result<Option<BlobMeta>, StoreError> {
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError> {
         let Some(old) =
             document_blob(&mut self.tx, account, viewer, envelope, document_id, kind).await?
         else {
             return Ok(None);
         };
+        let old_source =
+            document_source_blob(&mut self.tx, account, viewer, envelope, document_id, kind)
+                .await?;
         let done = visible_query(
             format!(
                 "DELETE FROM document
@@ -3612,7 +3729,47 @@ impl Tx for PgTx {
             return Ok(None);
         }
         delete_blob_row(&mut self.tx, account, old.id).await?;
-        Ok(Some(old))
+        let mut metas = vec![old];
+        if let Some(s) = old_source {
+            delete_blob_row(&mut self.tx, account, s.id).await?;
+            metas.push(s);
+        }
+        Ok(Some(metas))
+    }
+
+    async fn document_reflow(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        kind: EnvelopeKind,
+    ) -> Result<Option<crate::StoredReflow>, StoreError> {
+        let Some(r) = visible_query(
+            format!(
+                "SELECT d.reflow_kind, d.reflow_document, d.reflow_max_screen_width,
+                        d.reflow_toggle, d.reflow_header_label, d.reflow_remove_empty_tags
+                 FROM document d JOIN envelope e ON e.id = d.envelope_id
+                 WHERE {VISIBLE} AND d.document_id = $6 AND d.reflow_kind IS NOT NULL"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(u32_to_i32(document_id)?)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(settings) = reflow_settings(&r)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::StoredReflow {
+            settings,
+            document: r.try_get("reflow_document")?,
+        }))
     }
 
     async fn custom_fields(
@@ -5163,6 +5320,23 @@ impl Tx for PgTx {
         .iter()
         .map(blob_row)
         .collect::<Result<Vec<_>, _>>()?;
+        // The sources of converted and HTML-source documents.
+        metas.extend(
+            blob_metas(
+                &mut self.tx,
+                format!(
+                    "SELECT {BLOB_COLUMNS}
+                     FROM document d
+                     JOIN envelope e ON e.id = d.envelope_id
+                     JOIN blob b ON b.id = d.source_blob_id AND b.account_id = e.account_id
+                     WHERE e.account_id = $1 AND e.id = $2
+                     ORDER BY d.document_id"
+                ),
+                account,
+                envelope,
+            )
+            .await?,
+        );
         // The documents' working copies and cached page images, read after
         // the documents' lock (the lock order of `take_derived_blobs`): an
         // image insert racing the purge committed first and is seen here,

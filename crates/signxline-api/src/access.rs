@@ -37,6 +37,10 @@ pub(crate) fn least(op: Operation) -> Need {
         | CustomFieldsGetCustomFields
         | DocumentsGetDocuments
         | DocumentsGetDocument
+        | ResponsiveHtmlGetEnvelopeHtmlDefinitions
+        | ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions
+        | ResponsiveHtmlPostResponsiveHtmlPreview
+        | ResponsiveHtmlPostDocumentResponsiveHtmlPreview
         | RecipientsGetRecipients
         | ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId
         | ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode
@@ -175,6 +179,10 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | CustomFieldsGetCustomFields
         | DocumentsGetDocuments
         | DocumentsGetDocument
+        | ResponsiveHtmlGetEnvelopeHtmlDefinitions
+        | ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions
+        | ResponsiveHtmlPostResponsiveHtmlPreview
+        | ResponsiveHtmlPostDocumentResponsiveHtmlPreview
         | RecipientsGetRecipients
         | FoldersGetFolders
         | FoldersGetFolderItems

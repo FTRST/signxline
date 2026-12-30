@@ -38,6 +38,10 @@ The desktop app has versions and releases of its own.
   older server ignores them: it doesn't add the account's custom fields to envelopes,
   and lets through what an admin has turned off. An older `signxline seed` can also undo
   changes. Going back to an older version keeps the settings, without their effect.
+- **Responsive signing: stop all servers and workers for its migration.** It adds
+  empty columns to the document table. An older server that replaced a document
+  sent as HTML would keep its reflowed text beside the new file, so older
+  versions must not run beside the new one. Existing documents are unchanged.
 - The operator can't set a password of less than six characters any more. Existing
   passwords stay valid, and a seed file that holds one can run again.
 
@@ -101,6 +105,20 @@ The desktop app has versions and releases of its own.
 
   If a seed file has a `date_format`, each run of `signxline seed` puts that value back
   over the admin's.
+- **Responsive signing.** These work as in DocuSign's API, unless
+  [the matrix](docs/compat/matrix.md) or the
+  [decisions](docs/compat/decisions.md) (D-0240 to D-0249) say otherwise:
+  - Send a document as HTML with `documents[].htmlDefinition`, on envelope
+    create and on a draft's `PUT …/documents`. It is laid out as a US Letter
+    PDF at once; fields come from `data-ds-type` tags and from markers that a
+    request tab names.
+  - Signers read such a document as text that fits the screen (with
+    `maxScreenWidth`, only up to that width), and can switch to the pages
+    unless the sender turned the switch off. Envelopes made from a template keep this.
+  - Read the HTML and settings back, and preview them, with the four
+    `htmlDefinitions` and `responsive_html_preview` operations of envelopes.
+  - Images, merged cells, hidden text and the field kinds `list`,
+    `radioGroup` and `note` are refused by name in HTML sources for now.
 - **Workflows over the API.** These work as in DocuSign's API, unless
   [the matrix](docs/compat/matrix.md) or the
   [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:

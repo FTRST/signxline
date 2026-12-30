@@ -557,6 +557,7 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
             size: blob.size,
             sha256: blob.sha256,
             source: None,
+            reflow: None,
         };
     let (a, v) = (account.id, viewer);
     storetest::legacy_account(url, &account).await;
@@ -725,6 +726,85 @@ async fn stored_change(store: &dyn Store, account_id: AccountId) -> AccountChang
     tx.commit().await.unwrap();
     change
 }
+
+/// The reflow columns of Plan 2.4: NULL on every existing document; a kind
+/// only with its resolved document and the reverse; settings only with a
+/// kind and in range.
+#[tokio::test]
+async fn reflow_columns_checked() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    let store = PgStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let (_, _, envelopes) = transform_drafts(&store, &url).await;
+    let e = envelopes[2].to_string();
+
+    let mut raw = PgConnection::connect(&url).await.unwrap();
+    let nulls: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM document WHERE reflow_kind IS NOT NULL
+            OR reflow_document IS NOT NULL OR reflow_max_screen_width IS NOT NULL
+            OR reflow_toggle IS NOT NULL OR reflow_header_label IS NOT NULL
+            OR reflow_remove_empty_tags IS NOT NULL",
+    )
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    assert_eq!(nulls.0, 0, "existing documents have no reflow");
+    for sql in REFLOW_REFUSED {
+        let sql = sql.replace("x'7b7d'", "decode('7b7d', 'hex')");
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&e)
+            .execute(&mut raw)
+            .await
+            .expect_err(&sql);
+        assert!(err.to_string().contains("document_reflow_"), "{sql}: {err}");
+    }
+    for sql in REFLOW_TAKEN {
+        let sql = sql.replace("x'7b7d'", "decode('7b7d', 'hex')");
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&e)
+            .execute(&mut raw)
+            .await
+            .expect(&sql);
+        assert_eq!(done.rows_affected(), 1, "{sql}");
+    }
+    raw.close().await.unwrap();
+    drop(store);
+    drop_schema(&base, &schema).await;
+}
+
+/// Updates of the one document of an envelope (`$1`) that the reflow
+/// columns' CHECKs refuse, from a document without a reflow.
+const REFLOW_REFUSED: [&str; 10] = [
+    "UPDATE document SET reflow_kind = 'pdf', reflow_document = x'7b7d' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_document = x'7b7d' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_max_screen_width = 800 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_toggle = TRUE WHERE envelope_id = $1",
+    "UPDATE document SET reflow_header_label = 'Order' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_remove_empty_tags = 'p' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_max_screen_width = 0 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_max_screen_width = 10001 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_header_label = '' WHERE envelope_id = $1",
+];
+
+/// Updates the CHECKs take, in order, ending without a reflow.
+const REFLOW_TAKEN: [&str; 5] = [
+    "UPDATE document SET reflow_kind = 'html', reflow_document = x'7b7d',
+        reflow_max_screen_width = 1, reflow_toggle = FALSE,
+        reflow_header_label = 'Order', reflow_remove_empty_tags = 'p,div'
+     WHERE envelope_id = $1",
+    "UPDATE document SET reflow_max_screen_width = 10000 WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = 'template' WHERE envelope_id = $1",
+    "UPDATE document SET reflow_max_screen_width = NULL, reflow_toggle = NULL,
+        reflow_header_label = NULL, reflow_remove_empty_tags = NULL
+     WHERE envelope_id = $1",
+    "UPDATE document SET reflow_kind = NULL, reflow_document = NULL WHERE envelope_id = $1",
+];
 
 mod rights;
 

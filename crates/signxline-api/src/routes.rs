@@ -111,6 +111,10 @@ pub enum Operation {
     DocumentsPutDocuments,
     DocumentsGetDocument,
     DocumentsPutDocument,
+    ResponsiveHtmlGetEnvelopeHtmlDefinitions,
+    ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions,
+    ResponsiveHtmlPostResponsiveHtmlPreview,
+    ResponsiveHtmlPostDocumentResponsiveHtmlPreview,
     RecipientsDeleteRecipients,
     RecipientsGetRecipients,
     RecipientsPostRecipients,
@@ -318,6 +322,18 @@ impl Operation {
             Operation::DocumentsPutDocuments => "Documents_PutDocuments",
             Operation::DocumentsGetDocument => "Documents_GetDocument",
             Operation::DocumentsPutDocument => "Documents_PutDocument",
+            Operation::ResponsiveHtmlGetEnvelopeHtmlDefinitions => {
+                "ResponsiveHtml_GetEnvelopeHtmlDefinitions"
+            }
+            Operation::ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions => {
+                "ResponsiveHtml_GetEnvelopeDocumentHtmlDefinitions"
+            }
+            Operation::ResponsiveHtmlPostResponsiveHtmlPreview => {
+                "ResponsiveHtml_PostResponsiveHtmlPreview"
+            }
+            Operation::ResponsiveHtmlPostDocumentResponsiveHtmlPreview => {
+                "ResponsiveHtml_PostDocumentResponsiveHtmlPreview"
+            }
             Operation::RecipientsDeleteRecipients => "Recipients_DeleteRecipients",
             Operation::RecipientsGetRecipients => "Recipients_GetRecipients",
             Operation::RecipientsPostRecipients => "Recipients_PostRecipients",
@@ -718,6 +734,26 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         Method::PUT,
         "/envelopes/{envelopeId}/documents/{documentId}",
         Operation::DocumentsPutDocument,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/html_definitions",
+        Operation::ResponsiveHtmlGetEnvelopeHtmlDefinitions,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/html_definitions",
+        Operation::ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/responsive_html_preview",
+        Operation::ResponsiveHtmlPostResponsiveHtmlPreview,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/documents/{documentId}/responsive_html_preview",
+        Operation::ResponsiveHtmlPostDocumentResponsiveHtmlPreview,
     ),
     (
         Method::DELETE,
@@ -1293,6 +1329,18 @@ fn handler_for(
         Operation::DocumentsPutDocuments => put(documents::put_documents),
         Operation::DocumentsGetDocument => get(crate::download::get_document),
         Operation::DocumentsPutDocument => put(documents::put_document).layer(one_document),
+        Operation::ResponsiveHtmlGetEnvelopeHtmlDefinitions => {
+            get(crate::responsive::get_envelope_definitions)
+        }
+        Operation::ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions => {
+            get(crate::responsive::get_document_definitions)
+        }
+        Operation::ResponsiveHtmlPostResponsiveHtmlPreview => {
+            post(crate::responsive::post_envelope_preview).layer(small)
+        }
+        Operation::ResponsiveHtmlPostDocumentResponsiveHtmlPreview => {
+            post(crate::responsive::post_document_preview).layer(small)
+        }
         Operation::RecipientsDeleteRecipients => delete(recipients::remove_recipients).layer(small),
         Operation::RecipientsGetRecipients => get(recipients::get_recipients),
         Operation::RecipientsPostRecipients => post(recipients::add_recipients).layer(small),

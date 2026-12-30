@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createApp, type App } from "vue";
 
 import Sample from "./Sample.vue";
+import TextSample from "./TextSample.vue";
+import tree from "./tree.json";
 
 const page = {
   name: "A page",
@@ -54,4 +56,25 @@ test("an image that fails marks nothing", async () => {
   place.querySelector("img")?.dispatchEvent(new Event("error"));
   await later();
   expect(marked()).toBe(0);
+});
+
+test("the text sample is marked usable once its fields are drawn and painted", async () => {
+  let give = () => {};
+  vi.stubGlobal("fetch", () => new Promise((resolve) => {
+    give = () => resolve({ json: async () => tree });
+  }));
+  performance.clearMarks();
+  const where = document.createElement("div");
+  const text = createApp(TextSample);
+  text.mount(where);
+  try {
+    await later();
+    expect(marked()).toBe(0);
+    give();
+    await vi.waitFor(() => expect(where.querySelectorAll("input")).toHaveLength(50));
+    expect(where.querySelector("[lang='en'] h3")?.textContent).toBe("Sample agreement");
+    await vi.waitFor(() => expect(marked()).toBe(1));
+  } finally {
+    text.unmount();
+  }
 });

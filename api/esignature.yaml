@@ -7542,6 +7542,29 @@ definitions:
       source:
         type: string
     type: object
+  documentHtmlDefinitionOriginal:
+    properties:
+      documentId:
+        type: string
+      documentIdGuid:
+        type: string
+      htmlDefinition:
+        $ref: '#/definitions/documentHtmlDefinition'
+    type: object
+  documentHtmlDefinitionOriginals:
+    properties:
+      htmlDefinitions:
+        items:
+          $ref: '#/definitions/documentHtmlDefinitionOriginal'
+        type: array
+    type: object
+  documentHtmlDefinitions:
+    properties:
+      htmlDefinitions:
+        items:
+          type: string
+        type: array
+    type: object
   documentHtmlDisplayAnchor:
     properties:
       caseSensitive:
@@ -21220,6 +21243,35 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/html_definitions:
+    get:
+      operationId: ResponsiveHtml_GetEnvelopeDocumentHtmlDefinitions
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/documentHtmlDefinitionOriginals'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopedocumenthtmldefinitions/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/pages:
     get:
       operationId: Pages_GetPageImages
@@ -21326,6 +21378,40 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/responsive_html_preview:
+    post:
+      operationId: ResponsiveHtml_PostDocumentResponsiveHtmlPreview
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: documentHtmlDefinition
+        required: false
+        schema:
+          $ref: '#/definitions/documentHtmlDefinition'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/documentHtmlDefinitions'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/documentresponsivehtmlpreview/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents/{documentId}/tabs:
     get:
       operationId: Tabs_GetDocumentTabs
@@ -21384,6 +21470,31 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeformdata/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/html_definitions:
+    get:
+      operationId: ResponsiveHtml_GetEnvelopeHtmlDefinitions
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/documentHtmlDefinitionOriginals'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopehtmldefinitions/list/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
@@ -21909,6 +22020,36 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipienttabs/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/responsive_html_preview:
+    post:
+      operationId: ResponsiveHtml_PostResponsiveHtmlPreview
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: documentHtmlDefinition
+        required: false
+        schema:
+          $ref: '#/definitions/documentHtmlDefinition'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/documentHtmlDefinitions'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/responsivehtmlpreview/create/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
