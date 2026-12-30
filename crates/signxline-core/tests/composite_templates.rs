@@ -592,3 +592,18 @@ fn two_groups_of_one_name_differ() {
     let r = ok(json!({"compositeTemplates":[item("1"),item("2"),item("1")]}));
     assert_eq!(signers(&r).len(), 2);
 }
+
+#[test]
+fn signers_are_numbered_before_copies() {
+    let people = json!({
+        "carbonCopies": [{"name": "Cora", "email": "cora@example.org", "recipientId": "2"}],
+        "signers": [{"name": "Sam", "email": "sam@example.org", "recipientId": "1"}],
+    });
+    let r = ok(json!({"compositeTemplates": [{
+        "inlineTemplates": [{"sequence": "1", "recipients": people}],
+        "document": {"documentId": "1", "name": "a.pdf"},
+    }]}));
+    let recipients = &r.definition["recipients"];
+    assert_eq!(recipients["signers"][0]["recipientId"], "1");
+    assert_eq!(recipients["carbonCopies"][0]["recipientId"], "2");
+}

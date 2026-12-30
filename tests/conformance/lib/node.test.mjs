@@ -7,6 +7,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inRunner } from "./fixture.mjs";
 import { parsePins } from "./pins.mjs";
+import { SCENARIOS } from "./results.mjs";
+
+const unknown = String(SCENARIOS.length + 1);
 
 const harness = fileURLToPath(new URL("..", import.meta.url));
 
@@ -26,18 +29,18 @@ test("each suite of Node runs exactly the pinned test, and doesn't pass without 
 });
 
 test("Node's driver tells an error as its answer", async (t) => {
-  const { status, lines } = await inRunner(t, "node", ["driver", "29", "{}"]);
-  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 29" }]);
+  const { status, lines } = await inRunner(t, "node", ["driver", unknown, "{}"]);
+  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario " + unknown }]);
 });
 
-test("Node supplies the page inputs to each workflow example", async () => {
+test("Node supplies the page inputs to the later examples", async () => {
   const { runInNewContext } = await import("node:vm");
   const { createRequire } = await import("node:module");
   const builtin = createRequire(import.meta.url);
   const code = readFileSync(join(harness, "node/driver.js"), "utf8");
   const person = name => ({ name, email: name + "@example.test" });
   const page = {
-    startingView: "tagging",
+    templateId: "stored", startingView: "tagging",
     profileName: "Team", profileId: "7", groupId: "9", step: "invite", accessCode: "example", userName: "Agent",
     returnUrl: "https://app.example.test/ds-return", envelopeId: "paused", date: "2030-04-05",
     signer: person("one"), second: person("two"), alternate: person("three"),
@@ -48,6 +51,7 @@ test("Node supplies the page inputs to each workflow example", async () => {
     "scheduleEnvelope", "SendEnvelopeWithDelayedRouting", "sendEnvelopeForInPersonSigning", "sendEnvelope",
     "sendEnvelopeUsingEmbeddedSending", "createEmbeddedConsoleView",
     "createPermission", "setPermission", "updatePermissionProfile", "deletePermission", "createAgent",
+    "createTemplate", "sendEnvelopeFromTemplate", "addDocToTemplate", "setTemplateTabValues", "sendEnvelope",
   ];
   const inputs = [];
   for (const [i, method] of methods.entries()) {
@@ -80,4 +84,10 @@ test("Node supplies the page inputs to each workflow example", async () => {
   assert.equal(inputs[12].selectedId, "7");
   assert.equal(inputs[13].profileId, "7");
   assert.equal(inputs[14].activation, "example");
+  assert.match(inputs[15].docFile, /World_Wide_Corp_fields.pdf$/);
+  assert.equal(inputs[15].templateName, "Example Signer and CC template v2");
+  for (const { envelopeArgs } of inputs.slice(16, 19)) assert.equal(envelopeArgs.templateId, "stored");
+  assert.equal(inputs[17].envelopeArgs.quantity, "20");
+  assert.equal(inputs[18].envelopeArgs.signerClientId, 1000);
+  assert.match(inputs[19].envelopeArgs.docFile, /order_form.html$/);
 });

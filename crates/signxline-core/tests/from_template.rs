@@ -415,3 +415,50 @@ fn documents_name_their_template() {
             .to_vec()
     );
 }
+
+#[test]
+fn a_role_selects_a_stored_list_item_by_value() {
+    let mut stored = templates();
+    let options = &mut stored.get_mut(ID).unwrap()["recipients"]["signers"][0]["tabs"]["listTabs"];
+    *options = json!([{"tabLabel":"size","listItems":[
+        {"value":"Small","selected":"true"},{"value":"Large"}
+    ]}]);
+    let choose = |value: &str| {
+        let mut role = buyer();
+        role["tabs"] = json!({"listTabs":[{"tabLabel":"size","value":value}]});
+        request(json!([role]))
+    };
+    for value in ["Large", "large"] {
+        let result = resolve(&choose(value), &stored).unwrap();
+        let list = &signer(&result.definition, "Buyer")["tabs"]["listTabs"][0];
+        assert_eq!(
+            list["listItems"],
+            json!([
+                {"value":"Small","selected":"false"},{"value":"Large","selected":"true"}
+            ])
+        );
+    }
+    assert!(resolve(&choose("missing"), &stored).is_err());
+    stored.get_mut(ID).unwrap()["recipients"]["signers"][0]["tabs"]["listTabs"][0]["listItems"]
+        [0]["value"] = json!("LARGE");
+    assert!(resolve(&choose("large"), &stored).is_err());
+    assert!(resolve(&choose("Large"), &stored).is_ok());
+}
+
+#[test]
+fn an_empty_value_clears_a_list() {
+    for empty in 0..3 {
+        let mut options = vec![json!({"value":"Large","selected":"true"})];
+        options.extend((0..empty).map(|_| json!({"value":""})));
+        let mut stored = templates();
+        stored.get_mut(ID).unwrap()["recipients"]["signers"][0]["tabs"]["listTabs"] =
+            json!([{"tabLabel":"size","listItems":options}]);
+        let mut role = buyer();
+        role["tabs"] = json!({"listTabs":[{"tabLabel":"size","value":""}]});
+        let result = resolve(&request(json!([role])), &stored).unwrap();
+        let list = &signer(&result.definition, "Buyer")["tabs"]["listTabs"][0];
+        let items = list["listItems"].as_array().unwrap();
+        assert_eq!(items.len(), empty + 1);
+        assert!(items.iter().all(|o| o["selected"] == "false"), "{items:?}");
+    }
+}

@@ -7,6 +7,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { folder, inRunner } from "./fixture.mjs";
 import { parsePins } from "./pins.mjs";
+import { SCENARIOS } from "./results.mjs";
+
+const unknown = String(SCENARIOS.length + 1);
 
 const { tests } = parsePins(readFileSync(fileURLToPath(new URL("../pins.toml", import.meta.url)), "utf8")).sources.python;
 
@@ -99,10 +102,10 @@ EnvelopesApi.create_envelope_with_http_info = lambda self, account_id, envelope_
 EnvelopesApi.create_recipient_view_with_http_info = lambda self, account_id, envelope_id, recipient_view_request: (
     SimpleNamespace(url="https://x.example.test/?to=" + recipient_view_request.return_url), 201, {})
 `;
-  for (const scenario of ["1", "10", "20"]) {
+  for (const scenario of ["1", "10", "20", "31", "32"]) {
     const page = {
       envelopeId: undefined, host: input.copy, second: input.copy, alternate: input.copy,
-      copy2: input.copy, date: "2030-01-01",
+      templateId: "stored", copy2: input.copy, date: "2030-01-01",
     };
     assert.deepEqual(await answer(t, code, scenario, page), {
       status: 0, envelopeId: "new", url: `https://x.example.test/?to=${input.returnUrl}`,
@@ -141,8 +144,8 @@ test("every package in the image of Python is in the list with its hash, and not
 });
 
 test("Python's driver tells an error as its answer", async (t) => {
-  const { status, lines } = await inRunner(t, "python", ["driver", "29", "{}"]);
-  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 29" }]);
+  const { status, lines } = await inRunner(t, "python", ["driver", unknown, "{}"]);
+  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario " + unknown }]);
   // The answer of a server that refuses, as the SDK and as Requests have it.
   const refused = await answer(t, `
 from docusign_esign import EnvelopesApi

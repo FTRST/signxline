@@ -184,6 +184,32 @@ sealed class Driver
                 return new { url = InPersonSigning.SendEnvelopeForInPersonSigning(
                     (string)page["host"]["email"], (string)page["host"]["name"], name,
                     token, basePath, account, Pdf, returnUrl, PingUrl()) };
+            case "29":
+                var template = CreateNewTemplate.CreateTemplate(token, basePath, account, Pdf);
+                return Read(new { template.templateId, template.createdNewTemplate, templateName = template.resultsTemplateName });
+            case "30":
+                return new { envelopeId = CreateEnvelopeFromTemplate.SendEnvelopeFromTemplate(
+                    email, name, ccEmail, ccName, token, basePath, account, (string)page["templateId"]) };
+            case "31":
+                return new { url = CreateEnvelopeUsingCompositeTemplate.CreateEnvelopeFromCompositeTemplate(
+                    email, name, ccEmail, ccName, token, basePath, account, "Avocados", "20",
+                    returnUrl, "1000", (string)page["templateId"]) };
+            case "32":
+                return View(SetTemplateTabValues.CreateEnvelopeFromTempalteAndUpdateTabValues(
+                    email, name, ccEmail, ccName, "1000", token, basePath, account,
+                    (string)page["templateId"], returnUrl, PingUrl()));
+            case "33":
+                // The example reads order_form.html relative to the launcher.
+                Directory.SetCurrentDirectory(Source);
+                try
+                {
+                    return new { url = ResponsiveSigning.CreateEnvelopeFromHtml(
+                        email, name, ccEmail, ccName, "1000", token, basePath, account, returnUrl, PingUrl()) };
+                }
+                catch (DocuSign.eSign.Client.ApiException error)
+                {
+                    return Read(JObject.Parse(error.ErrorContent.ToString()));
+                }
             case "24":
                 // The form posts the name and a hidden AllowApiAccess. The other switches keep their defaults.
                 var role = new CreatePermissionProfile.AccountRoleSettingsExtension

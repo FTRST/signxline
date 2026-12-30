@@ -85,16 +85,23 @@ export async function readCheckout(root, harness = false) {
   return { commit, changed, content: all.digest("hex") };
 }
 
-// The list of a language's packages, with a hash for each. One whose examples
-// have such a list of their own needs none.
+// Files in the build context. A language whose examples
+// already list their packages needs none.
 export function listsOf(dockerfile) {
-  const file = join(dirname(dockerfile), "packages.lock");
+  const folder = dirname(dockerfile);
+  if (existsSync(join(folder, "composer.json"))) {
+    return ["composer.json", "composer.lock", "smoke.php"].map(name => join(folder, name));
+  }
+  if (existsSync(join(folder, "Gemfile"))) {
+    return ["Gemfile", "Gemfile.lock", "smoke.rb"].map(name => join(folder, name));
+  }
+  const file = join(folder, "packages.lock");
   return existsSync(file) ? [file] : [];
 }
 
 // What the image of a language is made from: its Dockerfile, whose base has a
-// digest, that list, and the pinned commit. It is given nothing else.
-export async function recipeOf(dockerfile, commit) {
+// digest, the context and the commit or SDK version. It is given nothing else.
+export async function recipeOf(dockerfile, pin) {
   const files = await Promise.all([dockerfile, ...listsOf(dockerfile)].map((file) => readFile(file, "utf8")));
-  return createHash("sha256").update(JSON.stringify([...files, commit])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([...files, pin])).digest("hex");
 }

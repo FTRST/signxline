@@ -41,6 +41,34 @@ function pair({ signer, second }) {
 }
 
 const SCENARIOS = {
+  29: ({ session }) => read(example('createTemplate').createTemplate({
+    ...session, templateName: 'Example Signer and CC template v2', docFile: demo('World_Wide_Corp_fields.pdf'),
+  })),
+  30: async ({ session, signer, copy }, { templateId }) =>
+    made(await example('useTemplate').sendEnvelopeFromTemplate({
+      ...session, envelopeArgs: { ...signer, ...copy, templateId },
+    })),
+  31: async ({ session, signer, copy, embedded, pingUrl }, { templateId }) =>
+    made(await example('addDocToTemplate').addDocToTemplate({
+      ...session, envelopeArgs: { ...signer, ...copy, ...embedded, templateId,
+        item: 'Avocados', quantity: '20', dsPingUrl: pingUrl },
+    })),
+  32: async ({ session, signer, copy, embedded }, { templateId }) =>
+    made(await example('setTemplateTabValues').setTemplateTabValues({
+      ...session, envelopeArgs: { ...signer, ...copy, ...embedded, templateId },
+    })),
+  33: async ({ session, signer, copy, embedded, pingUrl }) => {
+    try {
+      return made(await example('responsiveSigning').sendEnvelope({
+        ...session, envelopeArgs: { ...signer, ...copy, ...embedded, status: 'sent',
+          docFile: demo('order_form.html'), dsPingUrl: pingUrl },
+      }));
+    } catch (error) {
+      const { data, body } = error.response ?? {};
+      if (!(data ?? body)?.errorCode) throw error;
+      return { data: data ?? body };
+    }
+  },
   24: ({ session }, { profileName }) => read(example('createPermission').createPermission({ ...session, profileName })),
   25: ({ session }, { profileId, groupId }) => read(example('permissionSetUserGroup').setPermission({
     ...session, permissionProfileId: profileId, userGroupId: groupId,

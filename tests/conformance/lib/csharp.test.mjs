@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { builtRunner, inRunner } from "./fixture.mjs";
 import { parsePins } from "./pins.mjs";
+import { SCENARIOS } from "./results.mjs";
+
+const unknown = String(SCENARIOS.length + 1);
 
 const { tests } = parsePins(readFileSync(new URL("../pins.toml", import.meta.url), "utf8")).sources.csharp;
 
@@ -34,9 +37,9 @@ test("C# runs the pinned tests and refuses missing and skipped tests", async (t)
     assert.equal(result.name, name);
     assert.equal(result.result, status ? "fail" : "pass");
   }
-  const answer = run(["driver", "29", "{}"]);
+  const answer = run(["driver", unknown, "{}"]);
   assert.equal(answer.status, 1);
-  assert.match(JSON.parse(answer.lines.join("\n")).error, /scenario 29/);
+  assert.match(JSON.parse(answer.lines.join("\n")).error, new RegExp("scenario " + unknown));
 });
 
 test("the C# image contains exactly the packages in the list with their hashes", async (t) => {
@@ -82,4 +85,34 @@ test("C# in-person signing returns only a URL, so check the newly created guest 
   };
   await runScenario(20, call, api, null, browser, returnUrl, "csharp");
   assert.ok(signed);
+});
+
+test("the composite view alone needs a new envelope with a signature on the appendix", async () => {
+  const { answerOf, runScenario } = await import("./scenarios.mjs");
+  const url = "https://sign.example.test/signing/view/" + "x".repeat(43);
+  const made = { templateId: "template", tabs: { signHereTabs: [{ documentId: "1", tabLabel: "signHere" }] } };
+  const tabs = structuredClone(made.tabs);
+  tabs.signHereTabs.push({ documentId: "2", tabLabel: "signHere" });
+  const docs = [{ documentId: "1", name: "Lorem Ipsum" }, { documentId: "2", name: "Appendix 1--Sales order" }];
+  const run = () => {
+    let signer;
+    const call = async input => {
+      signer = input.signer;
+      return answerOf(JSON.stringify({ url }), 0, 31);
+    };
+    const api = { get: async path => {
+      if (path.startsWith("/envelopes?")) return { envelopes: signer ? [{ envelopeId: "new" }] : [] };
+      if (path.endsWith("include_tabs=true")) return { signers: [{ ...signer, tabs }] };
+      if (path.endsWith("/documents")) return { envelopeDocuments: docs };
+      assert.equal(path, "/envelopes/new");
+      return { status: "completed" };
+    } };
+    return runScenario(31, call, api, made, async () => ({ finished: true }), undefined, "csharp");
+  };
+  await run();
+  docs.reverse();
+  await assert.rejects(run(), /documents/);
+  docs.reverse();
+  tabs.signHereTabs.pop();
+  await assert.rejects(run(), /appendix signature/);
 });

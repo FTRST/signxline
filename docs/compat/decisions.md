@@ -1222,7 +1222,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     may pre-select a list item (`listItems[].selected`), as the spec file's
     `listItem` allows, although the index page contradicts itself on lists.
     A list's `value` is answered as its selected item's `value`, and a sent
-    `value` is ignored. A `numberTabs` value is a decimal number, an
+    `value` is ignored, except in a template role (D-0214). A `numberTabs` value is a decimal number, an
     `emailTabs` value an address of the shape recipients have.
   - **`numericalTabs`.**
     - `numericalValue` is an optional `-`, digits either plain or in comma
@@ -2793,6 +2793,10 @@ explicit opt-out.
   matches nothing and has a place (a position or an anchor) is added; one with
   a label but no place is `INVALID_REQUEST_PARAMETER` with its path; one with
   neither is left out and logged. A label with `*` is compared as written.
+  A list tab's `value` without `listItems` selects the stored option with that
+  value: the same spelling first, else the only one that differs in letter
+  case. A value that fits no option or several is `INVALID_REQUEST_PARAMETER`,
+  and an empty one selects none (Plan 2.6).
 - **Rationale:** A mistyped label must not lose its value without a word. The
   Node example sends a tab whose label and place its SDK drops, and it must
   still work.
@@ -2816,7 +2820,8 @@ explicit opt-out.
   most. A later template's recipient with a known `roleName` changes it; a
   role in another recipient list is `INVALID_REQUEST_PARAMETER`. Then documents
   are numbered from 1 in item order and recipients from 1 in the order they
-  first appear. Recipients of one type with the same name, email and routing
+  first appear, within an item signers first, then carbon copies, certified
+  deliveries and in-person signers (Plan 2.6). Recipients of one type with the same name, email and routing
   order (1 when absent) become one. In-person signers must also agree on
   `signerName` and `signerEmail`. Two different values of `clientUserId`,
   `accessCode`, `note` or `emailNotification` are `INVALID_REQUEST_PARAMETER`.
@@ -3614,6 +3619,42 @@ the guest's turn. Reminders go to the host until the guest has signed.
 
 The sender, admins and authorized agents can manage workflow within their
 rights (D-0326). Only the sender sends in bulk. The first dispatch checks the sender again (D-0323).
+
+## D-0260: DocuSign's template examples
+
+- **Basis:** The composite templates page, the how-to pages on templates and
+  tab values, and the example programs at the commits of
+  `tests/conformance/pins.toml`.
+- **Status:** Built in Plan 2.6.
+- **Decision:** Examples 8, 9, 13, 17 and 38 are scenarios 29 to 33 in Node,
+  Python, Java and C#. 30 to 32 use the template that 29 made. The harness
+  reads the stored template and envelope with plain requests, and its browser
+  signs. One seal level is enough for them, since templates change nothing
+  about sealing.
+- **Differences found:** Two, both settled in the server and not for an
+  example alone. A role's value for a list tab selects the stored option
+  (D-0214). Within a composite item signers get their recipient IDs before
+  carbon copies (D-0215): Python asks for the view of recipient 1.
+
+## D-0261: "Not offered"
+
+- **Basis:** signxline's own rule for its harness.
+- **Status:** Built in Plan 2.6.
+- **Decision:** A scenario can be named as not offered, with the exact refusal
+  that is expected. The example still runs. Only
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming that field gives the result; any
+  other answer fails, success too. So the entry can't outlive the gap. It
+  isn't a pass, and the table says why. Example 38 has it: it needs
+  `formulaTabs` (#127) and merged table cells (#116).
+
+## D-0262: The PHP and Ruby SDKs
+
+- **Basis:** The roadmap asks for smoke tests of these two SDKs.
+- **Status:** Built in Plan 2.6.
+- **Decision:** A small client of our own per SDK takes eight steps: a token,
+  a draft that is sent, reading back, the PDF, a template, an HTML document
+  signed in the browser, an error and the recycle bin. The harness checks each
+  with a plain request. DocuSign's PHP and Ruby example programs don't run.
 
 ## D-0310: One login provider for a server
 

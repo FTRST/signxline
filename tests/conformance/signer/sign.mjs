@@ -14,6 +14,35 @@ function trust() {
   }
 }
 
+async function templateFields(page, values, seen) {
+  if (values) {
+    seen.values = {};
+    for (const name of Object.keys(values)) {
+      if (name === "radio1") {
+        const radio = page.locator('input[type="radio"]:checked:visible');
+        seen.values[name] = (await radio.getAttribute("aria-label")).split(", ").at(-1);
+        continue;
+      }
+      const field = page.getByLabel(new RegExp("^" + name + ", ")).filter({ visible: true });
+      seen.values[name] = await field.evaluate(f => {
+        if (f.type === "checkbox") return String(f.checked);
+        if (f.tagName === "SELECT") return f.selectedOptions[0].text;
+        return f.value ?? f.textContent;
+      });
+    }
+  }
+  for (const field of await page.locator("select:required:visible").all()) {
+    if (await field.inputValue() === "-1") await field.selectOption({ index: 1 });
+  }
+  for (const field of await page.locator('input[type="radio"]:required:visible').all()) {
+    if (await field.evaluate(f => f.validity.valueMissing)) await field.check();
+  }
+  // The number is optional and no example gives it. Typed here, it has to arrive.
+  for (const field of await page.locator('input[inputmode="decimal"]:visible').all()) {
+    if (!await field.inputValue()) await field.fill("10");
+  }
+}
+
 export async function sign({ url, accessCode, wrongCode, values = {}, expect }) {
   trust();
   const browser = await chromium.launch({ timeout: 300_000 });
@@ -46,10 +75,13 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
       if (await docs.count() !== 1) throw new Error("wrong document count");
     }
     await button("Continue").click();
-    const empty = page.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
+    const fields = expect.reflow ? page.locator("[data-reflow='1']") : page;
+    const empty = fields.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
     await empty.first().waitFor();
+    if (expect.reflow) await fields.getByRole("textbox").fill(expect.reflow);
     const seen = {};
     if (content) seen.documents = (await (await content).json()).documents.map(d => String(d.id));
+    if (expect.template) await templateFields(page, expect.values, seen);
     if (expect.checked !== undefined) await page.getByRole("checkbox").setChecked(expect.checked);
     if (expect.salary) {
       // The examples call the field "Salary", and Java's "salary".

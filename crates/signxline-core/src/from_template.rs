@@ -528,6 +528,47 @@ fn list_in<'a>(
     entry.as_array_mut().ok_or_else(|| invalid(path))
 }
 
+/// A role may choose an option without repeating the template's list.
+/// Keep the stored spelling. Never guess between two possible choices.
+fn select_option(tab: &mut Value, item: &Value, path: &str) -> Result<(), FromTemplateError> {
+    let Some(value) = item.get("value").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if item.get("listItems").is_some() {
+        return Ok(());
+    }
+    let bad = || invalid(format!("{path}.value"));
+    let options = tab
+        .get_mut("listItems")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(bad)?;
+    let exact = options.iter().any(|o| o["value"] == value);
+    let mut found = false;
+    for option in options {
+        // An empty value clears the choice, also when an option has none.
+        let selected = !value.is_empty()
+            && option["value"].as_str().is_some_and(|v| {
+                if exact {
+                    v == value
+                } else {
+                    v.eq_ignore_ascii_case(value)
+                }
+            });
+        if selected && found {
+            return Err(bad());
+        }
+        found |= selected;
+        option
+            .as_object_mut()
+            .ok_or_else(bad)?
+            .insert("selected".into(), Value::String(selected.to_string()));
+    }
+    if !found && !value.is_empty() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 /// Applies a role's tabs to its recipient (spec §5.2, D-0214).
 fn apply_tabs(
     recipient: &mut Map<String, Value>,
@@ -569,6 +610,9 @@ fn apply_tabs(
             };
             if !matched.is_empty() {
                 for i in matched {
+                    if list == "listTabs" {
+                        select_option(&mut current[i], item, &path)?;
+                    }
                     overlay(&mut current[i], item);
                 }
             } else if has_place(item) {
@@ -877,10 +921,16 @@ fn resolve_composite(
             }
         }
         leave_out_unfilled(&mut recipients, &mut out)?;
-        let Value::Object(recipients) = recipients else {
+        let Value::Object(mut recipients) = recipients else {
             return Err(invalid(at));
         };
-        for (list, value) in recipients {
+        // Numbered in this order, not in the alphabetical one of the map: a
+        // sender who names one signer and a copy expects the signer to be 1.
+        let known: Vec<_> = RECIPIENT_LISTS
+            .iter()
+            .filter_map(|list| recipients.remove_entry(*list))
+            .collect();
+        for (list, value) in known.into_iter().chain(recipients) {
             if !RECIPIENT_LISTS.contains(&list.as_str()) {
                 // Not one this step knows: the create checks it as sent.
                 joined.insert(list, value);

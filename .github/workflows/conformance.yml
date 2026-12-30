@@ -181,10 +181,10 @@ jobs:
       matrix:
         task: >-
           ${{ fromJSON(inputs.image-artifact == 'image-arm64' && '["arm"]' ||
-              github.event_name == 'schedule' && '["node","python","java","csharp"]' ||
-              github.event_name == 'pull_request' && '["node","identity","selftest"]' ||
-              inputs.image-artifact && '["node","python","java","csharp","prod","identity"]' ||
-              '["node","python","java","csharp","prod","identity","selftest"]') }}
+              github.event_name == 'schedule' && '["node","python","java","csharp","php","ruby"]' ||
+              github.event_name == 'pull_request' && '["node","php","ruby","identity","selftest"]' ||
+              inputs.image-artifact && '["node","python","java","csharp","php","ruby","prod","identity"]' ||
+              '["node","python","java","csharp","php","ruby","prod","identity","selftest"]') }}
     env:
       TASK: ${{ matrix.task }}
       SIGNXLINE_IMAGE: conformance-server:ci
@@ -279,7 +279,7 @@ jobs:
           path: reports
           merge-multiple: true
       - run: |
-          languages=(node)
+          languages=(node php ruby)
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             languages+=(python java csharp)
           fi
