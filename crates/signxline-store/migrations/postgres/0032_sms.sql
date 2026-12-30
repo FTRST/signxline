@@ -16,13 +16,18 @@ ALTER TABLE email_outbox ADD COLUMN channel TEXT NOT NULL DEFAULT 'email';
 ALTER TABLE signing_session ADD COLUMN phone_proved_at TIMESTAMPTZ;
 ALTER TABLE download_session ADD COLUMN phone_proved_at TIMESTAMPTZ;
 
+ALTER TABLE signing_session ADD COLUMN phone_proof TEXT;
+
 CREATE TABLE phone_code (
     session_id TEXT PRIMARY KEY,
     recipient_guid TEXT NOT NULL REFERENCES recipient(recipient_id_guid) ON DELETE CASCADE,
     auth_version BIGINT NOT NULL,
     number TEXT NOT NULL,
     channel TEXT NOT NULL,
-    encrypted_code TEXT NOT NULL,
+    encrypted_code TEXT,
+    job_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    download_hash BYTEA,
     expires_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX phone_code_recipient ON phone_code(recipient_guid);

@@ -3551,6 +3551,8 @@ impl Tx for SqliteTx {
         if done.rows_affected() != 1 {
             return Ok(false);
         }
+        sqlx::query("DELETE FROM phone_code WHERE recipient_guid=$1 AND auth_version <> (SELECT auth_version FROM recipient WHERE recipient_id_guid=$1)")
+            .bind(r.recipient_id_guid.to_string()).execute(&mut *self.tx).await?;
         if let Some(person) = person.filter(|person| person.is_replaced_by(r)) {
             signing::delete_entered(&mut self.tx, account, &person.guid).await?;
         }

@@ -58,6 +58,15 @@ fn key(s: &SigningState, h: &HeaderMap) -> Result<[u8; 32], Error> {
 #[serde(tag = "step", rename_all = "snake_case")]
 pub(crate) enum Page {
     AccessCode,
+    Phone(signxline_api::entry::phone::Challenge),
+    PhoneCode(signxline_api::entry::phone::Challenge),
+    #[serde(rename = "locked")]
+    PhoneLock {
+        #[serde(rename = "lockedUntil")]
+        locked_until: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        redirect: Option<String>,
+    },
     Locked,
     OwnCopy,
     Ready {
@@ -142,6 +151,10 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
             return Err(gone);
         }
     }
+    let now = s.api.oauth.clock.now();
+    if session.expires_at <= now {
+        return Err(gone);
+    }
     let e = tx
         .get_envelope(a, id, &viewer, signxline_store::EnvelopeKind::Envelope)
         .await
@@ -204,7 +217,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     auth_version: *version,
                 },
             };
-            if !own && r.access_code_hash.is_some() {
+            if !own && (r.access_code_hash.is_some() || r.check.is_some()) {
                 if link.is_some() {
                     tx.download_challenge(&grant, now).await.map_err(fault)?;
                 }
@@ -213,7 +226,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     .await
                     .map_err(fault)?
                     .ok_or(Error::SessionOver)?;
-                if !row.access_ok {
+                if r.access_code_hash.is_some() && !row.access_ok {
                     challenge = Some(
                         if tx
                             .code_locked_until(&grant.at, now)
@@ -227,6 +240,35 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                         },
                     );
                 }
+            }
+            if challenge.is_none()
+                && let Some(check) = &r.check
+                && !tx.download_proved(&hash).await.map_err(fault)?
+            {
+                if own {
+                    return Err(gone);
+                }
+                let c =
+                    signxline_api::entry::phone::challenge(&mut *tx, &s.api, &grant, check).await?;
+                challenge = Some(if let Some(until) = &c.locked_until {
+                    let redirect = if let Some(key) = e.brand {
+                        tx.brand(a, key).await.map_err(fault)?.and_then(|b| {
+                            b.landing_pages
+                                .get(&signxline_store::LandingPage::AuthenticationFailure)
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    Page::PhoneLock {
+                        locked_until: until.clone(),
+                        redirect,
+                    }
+                } else if c.expires_at.is_some() {
+                    Page::PhoneCode(c)
+                } else {
+                    Page::Phone(c)
+                });
             }
             let actor = match member {
                 Some(id) => Some(tx.member(id).await.map_err(fault)?.ok_or(gone.clone())?),
@@ -315,6 +357,12 @@ pub(crate) async fn code(
 ) -> Result<Json<Page>, Error> {
     let hash = key(&s, &h)?;
     let v = visit(&s, hash, None).await?;
+    if matches!(
+        v.page,
+        Page::Phone(_) | Page::PhoneCode(_) | Page::PhoneLock { .. }
+    ) {
+        return Err(Error::WrongStep);
+    }
     if !matches!(v.page, Page::AccessCode) {
         return Ok(Json(v.page));
     }
@@ -357,4 +405,55 @@ pub(crate) async fn file(
         peer.map(|p| p.ip().to_string()),
     );
     Ok(signxline_api::download::session_file(target, &v.session, &file).await?)
+}
+
+use signxline_api::entry::phone::{self, Choice, Request};
+pub(crate) async fn phone(
+    State(s): State<Arc<SigningState>>,
+    Peer(peer): Peer,
+    h: HeaderMap,
+    body: Result<Json<Choice>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Page>, Error> {
+    let Ok(Json(body)) = body else {
+        return Err(Error::InvalidValue);
+    };
+    challenge(&s, h, peer.map(|p| p.ip().to_string()), Request::Send(body)).await
+}
+pub(crate) async fn phone_code(
+    State(s): State<Arc<SigningState>>,
+    Peer(peer): Peer,
+    h: HeaderMap,
+    body: Result<Json<Code>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Page>, Error> {
+    let Ok(Json(body)) = body else {
+        return Err(Error::InvalidValue);
+    };
+    challenge(
+        &s,
+        h,
+        peer.map(|p| p.ip().to_string()),
+        Request::Check(body.code),
+    )
+    .await
+}
+async fn challenge(
+    s: &SigningState,
+    h: HeaderMap,
+    ip: Option<String>,
+    request: Request,
+) -> Result<Json<Page>, Error> {
+    let hash = key(s, &h)?;
+    let v = visit(s, hash, None).await?;
+    if !matches!(
+        v.page,
+        Page::Phone(_) | Page::PhoneCode(_) | Page::PhoneLock { .. }
+    ) {
+        return Err(Error::WrongStep);
+    }
+    let result = phone::enter(&s.api, &v.writer, Some(hash), request, ip).await?;
+    let page = visit(s, hash, None).await?.page;
+    if result == CodeEntry::Wrong && matches!(page, Page::PhoneCode(_)) {
+        return Err(Error::WrongCode);
+    }
+    Ok(Json(page))
 }

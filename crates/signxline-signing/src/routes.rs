@@ -87,12 +87,25 @@ pub fn router(state: Arc<SigningState>) -> Router {
             "/signing/api/sessions/{id}/confirm",
             post(crate::hosted::confirm),
         )
+        .route(
+            "/signing/api/sessions/{id}/phone",
+            post(crate::access::phone),
+        )
+        .route(
+            "/signing/api/sessions/{id}/phone-code",
+            post(crate::access::phone_code),
+        )
         .route("/signing/api/sessions/{id}", get(look))
         .route("/signing/api/sessions/{id}/access-code", post(access_code))
         .route_layer(middleware::from_fn_with_state(state.clone(), with_way_back));
     let api = Router::new()
         .route("/signing/api/download/open", post(crate::download::open))
         .route("/signing/api/download/code", post(crate::download::code))
+        .route("/signing/api/download/phone", post(crate::download::phone))
+        .route(
+            "/signing/api/download/phone-code",
+            post(crate::download::phone_code),
+        )
         .route("/signing/api/download", get(crate::download::look))
         .route(
             "/signing/api/download/files/{file}",

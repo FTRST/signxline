@@ -1840,6 +1840,19 @@ macro_rules! forward_tx {
     };
 }
 
+forward_tx! { PhoneTx,
+phone_place(session:Uuid)->Result<Option<(RecipientAt,[u8;32])>,StoreError>;
+phone_limits(at:&RecipientAt)->Result<signxline_store::PhoneLimits,StoreError>;
+save_phone_limits(at:&RecipientAt,limits:&signxline_store::PhoneLimits)->Result<(),StoreError>;
+phone_code(session:Uuid)->Result<Option<signxline_store::PhoneCode>,StoreError>;
+save_phone_code(session:Uuid,code:&signxline_store::PhoneCode)->Result<(),StoreError>;
+forget_phone_code(session:Uuid)->Result<(),StoreError>;
+forget_phone_codes(at:&RecipientAt)->Result<(),StoreError>;
+prove_phone(session:Uuid,now:OffsetDateTime,proof:&str)->Result<(),StoreError>;
+keep_phone_proof(session:Uuid,at:&RecipientAt,download:Option<[u8;32]>,finish:bool)->Result<(),StoreError>;
+download_proved(hash:&[u8;32])->Result<bool,StoreError>;
+authentication_result(at:&RecipientAt,phone:bool,result:&str)->Result<(),StoreError>;
+}
 forward_tx! { BulkTx,
 lock_bulk_account(account:AccountId)->Result<(),StoreError>;
 insert_batch(batch:&signxline_store::BulkBatch)->Result<(),StoreError>;

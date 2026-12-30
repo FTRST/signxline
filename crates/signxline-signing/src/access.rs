@@ -18,7 +18,7 @@ use crate::state::{SigningState, State, Step};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Code {
-    code: Secret,
+    pub(crate) code: Secret,
 }
 
 /// The limit per address comes on top of the lock, which counts per recipient:
@@ -33,7 +33,7 @@ pub(crate) async fn access_code(
     let Ok(Json(body)) = body else {
         return Err(SigningError::InvalidValue);
     };
-    if visit.is_host() {
+    if visit.needs_phone() || visit.is_host() {
         return Err(SigningError::WrongStep);
     }
     let writer = visit.writer;
@@ -74,4 +74,61 @@ pub(crate) async fn check(
         .map_err(SigningError::TooManyRequests)?;
     let client_ip = peer.map(|peer| peer.ip().to_string());
     Ok(enter_code(state.api.clone(), writer, client_ip, code).await?)
+}
+
+use signxline_api::entry::phone::{self, Choice, Request};
+pub(crate) async fn phone(
+    Shared(s): Shared<Arc<SigningState>>,
+    Peer(peer): Peer,
+    h: axum::http::HeaderMap,
+    v: Visit,
+    body: Result<Json<Choice>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<State>, SigningError> {
+    let Ok(Json(body)) = body else {
+        return Err(SigningError::InvalidValue);
+    };
+    challenge(
+        &s,
+        h,
+        peer.map(|p| p.ip().to_string()),
+        v,
+        Request::Send(body),
+    )
+    .await
+}
+pub(crate) async fn phone_code(
+    Shared(s): Shared<Arc<SigningState>>,
+    Peer(peer): Peer,
+    h: axum::http::HeaderMap,
+    v: Visit,
+    body: Result<Json<Code>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<State>, SigningError> {
+    let Ok(Json(body)) = body else {
+        return Err(SigningError::InvalidValue);
+    };
+    challenge(
+        &s,
+        h,
+        peer.map(|p| p.ip().to_string()),
+        v,
+        Request::Check(body.code),
+    )
+    .await
+}
+async fn challenge(
+    s: &SigningState,
+    h: axum::http::HeaderMap,
+    ip: Option<String>,
+    v: Visit,
+    request: Request,
+) -> Result<Json<State>, SigningError> {
+    if !v.needs_phone() {
+        return Err(SigningError::WrongStep);
+    }
+    let result = phone::enter(&s.api, &v.writer, None, request, ip).await?;
+    let page = Visit::of(s, v.writer, &h).await?.state(s).await?;
+    if result == CodeEntry::Wrong && page.step == Step::PhoneCode {
+        return Err(SigningError::WrongCode);
+    }
+    Ok(Json(page))
 }

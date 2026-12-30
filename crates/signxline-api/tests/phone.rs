@@ -343,10 +343,7 @@ async fn embedded() {
 }
 
 async fn phone_gate() {
-    use signxline_api::{
-        ApiError,
-        write::{Fresh, Target, WriteError},
-    };
+    use signxline_api::write::{Fresh, SignerView, Target};
     let mut e = enabled().await;
     let t = e.token_a(&e.sender_a).await;
     let mut r = email();
@@ -360,7 +357,7 @@ async fn phone_gate() {
         let target = Target::new(&e.api, &writer, id, None);
         assert!(matches!(
             Fresh::load_for_signer(&target).await,
-            Err(WriteError::Refused(ApiError::UserLacksPermissions))
+            Ok(SignerView::Phone(_))
         ));
     }
 }

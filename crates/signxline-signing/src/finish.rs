@@ -325,6 +325,9 @@ pub(crate) async fn later(
     visit: Visit,
 ) -> Result<Json<State>, Error> {
     let grant = visit.writer.signer().ok_or(Error::SessionOver)?;
+    if visit.needs_phone() {
+        return Err(Error::WrongStep);
+    }
     let redirect = visit.redirect(&state, "cancel").await?;
     let target = Target::new(&state.api, &visit.writer, grant.at.envelope, None);
     signxline_api::entry::leave(&target).await?;

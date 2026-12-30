@@ -213,6 +213,7 @@ pub enum Barred {
     Waiting,
     /// There is an access code, and the session has not given it.
     AccessCode,
+    Phone,
     /// A guest has not said yet that they are the one named.
     Guest,
 }
@@ -492,6 +493,7 @@ pub struct Fresh {
 /// What a signer may be told, by the first steps of the spec's table (Plan 1.5
 /// spec §6). Until they have given the code, nothing of the envelope is in it.
 pub enum SignerView {
+    Phone(crate::entry::phone::Challenge),
     Held,
     /// It isn't their turn: someone was put before them.
     Waiting,
@@ -721,6 +723,18 @@ impl Fresh {
                     .await
                     .map_err(store_error)?,
             },
+            Err(WriteError::Barred(Barred::Phone)) => {
+                let r = crate::entry::recipient(&mut *tx, &grant.at).await?;
+                SignerView::Phone(
+                    crate::entry::phone::challenge(
+                        &mut *tx,
+                        target.state,
+                        grant,
+                        r.check.as_ref().ok_or(ApiError::Internal)?,
+                    )
+                    .await?,
+                )
+            }
             Err(WriteError::Barred(Barred::Guest)) => {
                 let fresh = Fresh::read_held(&mut *tx, target).await?;
                 SignerView::Guest(in_person(signer_row(&fresh, grant)?)?)
@@ -750,7 +764,7 @@ impl Fresh {
             return Err(WriteError::Barred(Barred::AccessCode));
         }
         if signer.check.is_some() && session.phone_proved_at.is_none() {
-            return Err(WriteError::Refused(ApiError::UserLacksPermissions));
+            return Err(WriteError::Barred(Barred::Phone));
         }
         if signer
             .host
@@ -3480,6 +3494,16 @@ async fn write_signing(
         }
         done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
+    if row.check.is_some()
+        && matches!(
+            row.status,
+            RecipientStatus::Completed | RecipientStatus::Declined
+        )
+    {
+        tx.keep_phone_proof(grant.session, &grant.at, None, true)
+            .await
+            .map_err(store_error)?;
+    }
     match signing.session {
         SessionChange::OwnCopy(hash) => {
             use signxline_store::{DownloadKind, DownloadSession, DownloadTarget};
@@ -3498,6 +3522,11 @@ async fn write_signing(
             })
             .await
             .map_err(store_error)?;
+            if row.check.is_some() {
+                tx.keep_phone_proof(grant.session, &grant.at, Some(hash), false)
+                    .await
+                    .map_err(store_error)?;
+            }
         }
         SessionChange::Keep => {}
         SessionChange::ReadOnly => done.push(tx.grant_read_only(&grant, idle, now).await),

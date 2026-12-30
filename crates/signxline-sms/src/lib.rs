@@ -41,6 +41,15 @@ impl Number {
             phone.format().mode(phonenumber::Mode::E164).to_string(),
         )))
     }
+    pub fn international(value: &str) -> Result<Self, BadNumber> {
+        let digits = value.strip_prefix('+').ok_or(BadNumber)?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BadNumber);
+        }
+        let n = phonenumber::parse(None, value).map_err(|_| BadNumber)?;
+        let country = n.code().value().to_string();
+        Self::parse(&country, digits.strip_prefix(&country).ok_or(BadNumber)?)
+    }
     pub fn e164(&self) -> &str {
         self.0.expose()
     }

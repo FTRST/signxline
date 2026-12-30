@@ -4191,3 +4191,27 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - Stop texting an opted-out number for this envelope, even for another
   recipient. Other envelopes ask the provider again. Report `optedout` on
   the additional number and `limitreached` when the envelope runs out of texts.
+
+## D-0345: Phone Authentication
+
+- **Basis:** The published identity verification workflow and the older
+  SMS and phone authentication fields. The number limit is ours.
+- **Decision:** A signer or certified delivery recipient can choose among
+  one to five numbers supplied by the sender. Show only the last two
+  digits. SMS Auth $ allows texts only. Phone Auth $ and the workflow
+  also allow calls when the provider supports them.
+- Ask after the access code, including for embedded signing. Ask again
+  for downloads except for the signer's own copy for 20 minutes.
+  A sender needs neither check. Changing the check ends existing sessions.
+
+## D-0346: Codes and their limits
+
+- **Basis:** The documented ten-minute lifetime. We chose the limits to
+  bound guessing and the cost of repeated requests.
+- **Decision:** Keep one encrypted six-digit code per session. A new
+  request replaces it. Count requests across sessions for the recipient,
+  at least 30 seconds apart, up to five in any 15 minutes and 20 in any
+  24 hours. Count even if delivery fails. An uncertain send stays final.
+- Five consecutive wrong answers clear all outstanding codes and lock
+  the recipient for 15 minutes. A correct answer clears the failure count
+  and proves only that session. Asking again keeps the count.

@@ -8,6 +8,7 @@
 //! audit chain can't fork, since the store locks the envelope's row before the
 //! session's.
 
+pub mod phone;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -336,6 +337,16 @@ async fn try_code(
     // The right code can take the place over from another member.
     let discard = write::without_row(&mut *tx, grant.at.account, images).await?;
     let at = &grant.at;
+    if !matches!(settled, Settled::Refused) {
+        phone::result(
+            &mut *tx,
+            at,
+            false,
+            matches!(settled, Settled::Right | Settled::Over),
+            target.now,
+        )
+        .await?;
+    }
     match settled {
         Settled::Right => record(&mut *tx, &target, at, "access_code_accepted", []).await?,
         // It let nobody in, but it was given.
@@ -646,7 +657,10 @@ fn anyone() -> Viewer {
     Viewer::new(UserId::new(), true)
 }
 
-async fn recipient(tx: &mut (dyn Tx + '_), at: &RecipientAt) -> Result<RecipientRow, ApiError> {
+pub(crate) async fn recipient(
+    tx: &mut (dyn Tx + '_),
+    at: &RecipientAt,
+) -> Result<RecipientRow, ApiError> {
     let rows = tx
         .recipients(
             at.account,

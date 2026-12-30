@@ -29,9 +29,11 @@ pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;
 pub use rights::{Builtin, Held, MemberStatus, Permission, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
+mod phone;
 pub mod postgres;
 mod seal;
 mod signing;
+pub use phone::*;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
@@ -211,6 +213,7 @@ pub trait Tx:
     + RightsTx
     + ConnectTx
     + SigningTx
+    + PhoneTx
     + SealTx
     + CompletionTx
     + WorkflowTx

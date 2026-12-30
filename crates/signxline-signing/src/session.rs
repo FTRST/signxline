@@ -173,6 +173,24 @@ impl Visit {
     pub(crate) async fn state(&self, state: &SigningState) -> Result<State, SigningError> {
         let only = |step| self.only(step, state);
         let fresh = match &self.view {
+            SignerView::Phone(c) => {
+                if let Some(until) = &c.locked_until {
+                    return Ok(State {
+                        locked_until: Some(until.clone()),
+                        redirect: self.redirect(state, "access_code_failed").await?,
+                        ..only(Step::Locked)
+                    });
+                }
+                let step = if c.expires_at.is_some() {
+                    Step::PhoneCode
+                } else {
+                    Step::Phone
+                };
+                return Ok(State {
+                    phone: Some(c.clone()),
+                    ..only(step)
+                });
+            }
             SignerView::Held => return Ok(State::only(Step::Held, state.api.session_idle)),
             SignerView::Waiting => return Ok(only(Step::Waiting)),
             SignerView::AccessCode { locked_until: None } => return Ok(only(Step::AccessCode)),
@@ -278,7 +296,7 @@ impl Visit {
         if let Some(b) = &self.brand {
             let links = !matches!(
                 self.view,
-                SignerView::AccessCode { .. } | SignerView::Waiting
+                SignerView::Phone(_) | SignerView::AccessCode { .. } | SignerView::Waiting
             );
             out.brand = Some(crate::brand::page(b, &self.writer.account().name, links));
             if let SignerView::Envelope(f) = &self.view
@@ -307,6 +325,9 @@ impl Visit {
         Self::of(state, writer, headers).await
     }
 
+    pub(crate) fn needs_phone(&self) -> bool {
+        matches!(self.view, SignerView::Phone(_))
+    }
     pub(crate) fn is_host(&self) -> bool {
         matches!(self.view, SignerView::Host(..))
     }
@@ -368,6 +389,9 @@ impl Visit {
             return Ok(None);
         };
         let read_only = match &self.view {
+            SignerView::Phone(c) if c.locked_until.is_some() && event == "access_code_failed" => {
+                false
+            }
             SignerView::Envelope(f) => f.session.as_ref().is_some_and(|s| s.read_only),
             SignerView::AccessCode {
                 locked_until: Some(_),
@@ -569,6 +593,9 @@ pub(crate) async fn logo(
     Shared(state): Shared<Arc<SigningState>>,
     visit: Visit,
 ) -> Result<Response, SigningError> {
+    if visit.needs_phone() {
+        return Err(SigningError::WrongStep);
+    }
     let Some(image) = visit.brand.as_ref().and_then(|b| b.logos[0].as_ref()) else {
         return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
     };

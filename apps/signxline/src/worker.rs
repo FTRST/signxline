@@ -451,6 +451,11 @@ impl MailHandler {
 #[async_trait]
 impl JobHandler for MailHandler {
     async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        if matches!(job.kind.as_str(), entry::phone::SEND | entry::phone::EXPIRE) {
+            return entry::phone::run(&self.state.api, job)
+                .await
+                .map_err(job_error);
+        }
         if job.kind == signxline_store::INVITATION_KIND {
             return self.invite(app, job).await;
         } else if job.kind == signxline_store::AUTHORIZATION_KIND {
@@ -512,7 +517,8 @@ impl JobHandler for MailHandler {
     }
 
     async fn failed(&self, _app: &App, job: &Job) {
-        if job.kind == signxline_store::INVITATION_KIND
+        if matches!(job.kind.as_str(), entry::phone::SEND | entry::phone::EXPIRE)
+            || job.kind == signxline_store::INVITATION_KIND
             || job.kind == signxline_store::AUTHORIZATION_KIND
         {
             return;
@@ -588,6 +594,8 @@ pub fn mail_handlers(app: &App) -> anyhow::Result<HashMap<&'static str, Arc<dyn 
         mailer: signxline_mail::mailer(&email_config(&app.config)?)?,
     });
     Ok(HashMap::from([
+        (entry::phone::SEND, handler.clone()),
+        (entry::phone::EXPIRE, handler.clone()),
         (DELIVER_MAIL_KIND, handler.clone()),
         (signxline_store::AUTHORIZATION_KIND, handler.clone()),
         (signxline_store::INVITATION_KIND, handler),

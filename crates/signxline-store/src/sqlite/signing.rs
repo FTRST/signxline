@@ -1615,3 +1615,131 @@ impl SigningTx for SqliteTx {
 }
 
 crate::signing::group_hold!(SqliteTx, "", millis);
+
+use crate::{PhoneCode, PhoneLimits, PhoneTx};
+
+#[async_trait]
+impl PhoneTx for SqliteTx {
+    async fn phone_place(
+        &mut self,
+        session: Uuid,
+    ) -> Result<Option<(RecipientAt, [u8; 32])>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {AT_COLUMNS}, s.secret_hash FROM signing_session s
+ JOIN recipient r ON r.recipient_id_guid=s.recipient_guid JOIN envelope e ON e.id=r.envelope_id WHERE s.id=$1")))
+ .bind(session.to_string()).fetch_optional(&mut *self.tx).await?.as_ref().map(|r|Ok((at_row(r)?,hash32(r.try_get("secret_hash")?)?))).transpose()
+    }
+    async fn phone_limits(&mut self, at: &RecipientAt) -> Result<PhoneLimits, StoreError> {
+        let r=sqlx::query("SELECT phone_failures,phone_locked_until,phone_requests FROM recipient WHERE recipient_id_guid=$1 AND auth_version=$2")
+ .bind(at.guid.to_string()).bind(i64::from(at.auth_version)).fetch_one(&mut *self.tx).await?;
+        Ok(PhoneLimits {
+            failures: r.try_get("phone_failures")?,
+            locked_until: opt_time(&r, "phone_locked_until")?,
+            requests: crate::time_text::json(r.try_get("phone_requests")?)?,
+        })
+    }
+    async fn save_phone_limits(
+        &mut self,
+        at: &RecipientAt,
+        limits: &PhoneLimits,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE recipient SET phone_failures=$2,phone_locked_until=$3,phone_requests=$4 WHERE recipient_id_guid=$1")
+ .bind(at.guid.to_string()).bind(limits.failures).bind(opt_millis(limits.locked_until)).bind(crate::time_text::to_json(&limits.requests)).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+    async fn phone_code(&mut self, session: Uuid) -> Result<Option<PhoneCode>, StoreError> {
+        sqlx::query("SELECT * FROM phone_code WHERE session_id=$1")
+            .bind(session.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(|r| {
+                Ok(PhoneCode {
+                    guid: crate::time_text::id(r.try_get("recipient_guid")?)?,
+                    version: u32_from_db(r.try_get("auth_version")?)?,
+                    number: r.try_get("number")?,
+                    way: r.try_get("channel")?,
+                    status: r.try_get("status")?,
+                    encrypted: r
+                        .try_get::<Option<&str>, _>("encrypted_code")?
+                        .map(crate::time_text::json)
+                        .transpose()?,
+                    expires: from_millis(r.try_get("expires_at")?)?,
+                    job: crate::time_text::id(r.try_get("job_id")?)?,
+                    download: r
+                        .try_get::<Option<Vec<u8>>, _>("download_hash")?
+                        .map(hash32)
+                        .transpose()?,
+                })
+            })
+            .transpose()
+    }
+    async fn save_phone_code(&mut self, session: Uuid, code: &PhoneCode) -> Result<(), StoreError> {
+        self.forget_phone_code(session).await?;
+        sqlx::query("INSERT INTO phone_code(session_id,recipient_guid,auth_version,number,channel,encrypted_code,expires_at,job_id,status,download_hash)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)").bind(session.to_string()).bind(code.guid.to_string()).bind(i64::from(code.version)).bind(&code.number).bind(&code.way)
+ .bind(code.encrypted.as_ref().map(crate::time_text::to_json)).bind(millis(code.expires)).bind(code.job.to_string()).bind(&code.status).bind(code.download.map(|h|h.to_vec())).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+    async fn forget_phone_code(&mut self, session: Uuid) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM phone_code WHERE session_id=$1")
+            .bind(session.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn forget_phone_codes(&mut self, at: &RecipientAt) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM phone_code WHERE recipient_guid=$1")
+            .bind(at.guid.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn prove_phone(
+        &mut self,
+        session: Uuid,
+        now: OffsetDateTime,
+        proof: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE signing_session SET phone_proved_at=$2,phone_proof=$3 WHERE id=$1")
+            .bind(session.to_string())
+            .bind(millis(now))
+            .bind(proof)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn keep_phone_proof(
+        &mut self,
+        session: Uuid,
+        at: &RecipientAt,
+        download: Option<[u8; 32]>,
+        finish: bool,
+    ) -> Result<(), StoreError> {
+        if let Some(hash) = download {
+            sqlx::query("UPDATE download_session SET phone_proved_at=(SELECT phone_proved_at FROM signing_session WHERE id=$2) WHERE hash=$1 AND recipient_id_guid=$3").bind(hash.as_slice()).bind(session.to_string()).bind(at.guid.to_string()).execute(&mut *self.tx).await?;
+        }
+        if finish {
+            sqlx::query("UPDATE recipient SET final_proof=(SELECT phone_proof FROM signing_session WHERE id=$2) WHERE recipient_id_guid=$1").bind(at.guid.to_string()).bind(session.to_string()).execute(&mut *self.tx).await?;
+        }
+        Ok(())
+    }
+    async fn download_proved(&mut self, hash: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT phone_proved_at IS NOT NULL FROM download_session WHERE hash=$1",
+        )
+        .bind(hash.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .unwrap_or(false))
+    }
+    async fn authentication_result(
+        &mut self,
+        at: &RecipientAt,
+        phone: bool,
+        result: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE recipient SET phone_result=CASE WHEN $3 THEN $2 ELSE phone_result END,
+ access_result=CASE WHEN $3 THEN access_result ELSE $2 END WHERE recipient_id_guid=$1 AND auth_version=$4")
+ .bind(at.guid.to_string()).bind(result).bind(phone).bind(i64::from(at.auth_version)).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+}
