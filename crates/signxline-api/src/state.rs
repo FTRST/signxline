@@ -47,6 +47,8 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
 /// shows the configuration and the build ID only, nothing of the store,
 /// blobs, keys or renderer.
 pub struct ApiState {
+    pub quotas: signxline_core::quotas::Quotas,
+    pub(crate) calls: Arc<crate::limits::Calls>,
     /// Whether the configured text provider can also call.
     pub sms: Option<bool>,
     pub texter: Option<Arc<dyn signxline_sms::Texter>>,
@@ -94,6 +96,8 @@ impl ApiState {
         build: BuildId,
     ) -> ApiState {
         ApiState {
+            quotas: Default::default(),
+            calls: Default::default(),
             sms: None,
             texter: None,
             oauth,

@@ -119,7 +119,42 @@ pub enum EnvelopeCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum QuotaCommand {
+    Set {
+        #[arg(long)]
+        account: AccountId,
+        #[arg(long)]
+        envelopes_per_month: Option<u32>,
+        #[arg(long)]
+        recipients_per_day: Option<u32>,
+        #[arg(long)]
+        users: Option<u32>,
+        #[arg(long)]
+        storage_mib: Option<u32>,
+        #[arg(long)]
+        api_calls_per_hour: Option<u32>,
+        #[arg(long)]
+        api_calls_per_30_seconds: Option<u32>,
+        #[arg(long)]
+        unlimited: Vec<String>,
+        #[arg(long)]
+        default: Vec<String>,
+    },
+}
+#[derive(Subcommand, Debug)]
 pub enum AccountCommand {
+    Quota {
+        #[command(subcommand)]
+        command: QuotaCommand,
+    },
+    Usage {
+        #[arg(long)]
+        account: Option<AccountId>,
+        #[arg(long)]
+        month: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     Set {
         #[arg(long, alias = "id")]
         account: AccountId,
@@ -568,6 +603,67 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             Command::Account {
                 command:
+                    AccountCommand::Quota {
+                        command:
+                            QuotaCommand::Set {
+                                account,
+                                unlimited,
+                                default,
+                                envelopes_per_month,
+                                recipients_per_day,
+                                users,
+                                storage_mib,
+                                api_calls_per_hour,
+                                api_calls_per_30_seconds,
+                            },
+                    },
+            } => {
+                let q = signxline_core::quotas::Quotas {
+                    envelopes_per_month,
+                    recipients_per_day,
+                    users,
+                    storage_mib,
+                    api_calls_per_hour,
+                    api_calls_per_30_seconds,
+                };
+                let mut changes = std::collections::BTreeMap::new();
+                for (field, value) in q.fields() {
+                    if value.is_some() {
+                        changes.insert(field.to_owned(), Some(value));
+                    }
+                }
+                for (fields, value) in [(unlimited, Some(None)), (default, None)] {
+                    for field in fields {
+                        let key = field.replace('-', "_");
+                        if !q.fields().iter().any(|(name, _)| *name == key)
+                            || changes.insert(key, value).is_some()
+                        {
+                            return Err(Failure::other("Unknown or repeated quota field"));
+                        }
+                    }
+                }
+                if changes.is_empty() {
+                    return Err(Failure::other("Choose a quota field"));
+                }
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let lock = tx.change_rights(account).await.map_err(Failure::other)?;
+                for (field, value) in changes {
+                    tx.set_quota(&lock, &field, value)
+                        .await
+                        .map_err(Failure::other)?;
+                }
+                tx.commit().await.map_err(Failure::other)
+            }
+            Command::Account {
+                command:
+                    AccountCommand::Usage {
+                        account,
+                        month,
+                        json,
+                    },
+            } => usage(&app, account, month, json).await,
+            Command::Account {
+                command:
                     AccountCommand::Set {
                         account,
                         date_format,
@@ -765,6 +861,74 @@ fn run(cli: Cli) -> Result<(), Failure> {
     })
 }
 
+async fn usage(
+    app: &App,
+    account: Option<AccountId>,
+    month: Option<String>,
+    json: bool,
+) -> Result<(), Failure> {
+    let day = if let Some(m) = month {
+        let invalid = || Failure::other("Expected YYYY-MM");
+        let (y, n) = m.split_once('-').ok_or_else(invalid)?;
+        if y.len() != 4 || n.len() != 2 || !y.bytes().chain(n.bytes()).all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        time::Date::from_calendar_date(
+            y.parse().map_err(|_| invalid())?,
+            time::Month::try_from(n.parse::<u8>().map_err(|_| invalid())?)
+                .map_err(|_| invalid())?,
+            1,
+        )
+        .map_err(|_| invalid())?
+    } else {
+        time::OffsetDateTime::now_utc().date()
+    };
+    let month = format!("{:04}-{:02}", day.year(), day.month() as u8);
+    let mut tx = app.store.begin().await.map_err(Failure::other)?;
+    let ids = match account {
+        Some(a) => vec![a],
+        None => tx.hosted_accounts().await.map_err(Failure::other)?,
+    };
+    let mut rows = vec![];
+    if !json {
+        println!("ACCOUNT\tNAME\tMONTH\tENVELOPES\tRECIPIENTS\tUSERS\tBYTES\tSUSPENSION\tLIMITS");
+    }
+    for a in ids {
+        let name = tx
+            .get_account(a)
+            .await
+            .map_err(Failure::other)?
+            .ok_or_else(|| Failure::other("Unknown account"))?
+            .name;
+        let q = app
+            .config
+            .quotas
+            .resolve(&tx.account_limits(a).await.map_err(Failure::other)?);
+        let u = tx.usage(a, day).await.map_err(Failure::other)?;
+        let suspension = tx
+            .suspension(a)
+            .await
+            .map_err(Failure::other)?
+            .map(|s| format!("{:?}", s.level).to_lowercase());
+        if json {
+            rows.push(serde_json::json!({"account":a,"name":name,"month":month,"envelopes":u.month_envelopes,"recipients":u.month_recipients,"users":u.users,"storage_bytes":u.stored_bytes,"limits":q,"suspension":suspension}));
+        } else {
+            println!(
+                "{a}\t{name:?}\t{month}\t{}\t{}\t{}\t{}\t{}\t{}",
+                u.month_envelopes,
+                u.month_recipients,
+                u.users,
+                u.stored_bytes,
+                suspension.as_deref().unwrap_or("-"),
+                serde_json::json!(q)
+            );
+        }
+    }
+    if json {
+        println!("{}", serde_json::Value::Array(rows));
+    }
+    Ok(())
+}
 fn print_output(out: crate::seal::Output) {
     for note in out.notes {
         eprintln!("{note}");

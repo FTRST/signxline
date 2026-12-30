@@ -20,6 +20,8 @@ use crate::state::ApiState;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountInformation {
+    #[serde(flatten)]
+    pub usage: Map<String, Value>,
     pub account_id_guid: String,
     pub account_name: String,
     /// RFC 3339 in UTC, as `2023-11-14T22:13:20Z`.
@@ -57,7 +59,66 @@ pub async fn get_account(
         .to_offset(UtcOffset::UTC)
         .format(&Rfc3339)
         .map_err(|e| ApiError::internal("account createdDate", &e))?;
+    let mut usage = Map::new();
+    let mut tx = state
+        .store
+        .begin()
+        .await
+        .map_err(crate::envelopes::store_error)?;
+    let q = crate::limits::limits(&mut *tx, &state, account.id).await?;
+    let suspended = tx
+        .suspension(account.id)
+        .await
+        .map_err(crate::envelopes::store_error)?;
+    if q != Default::default() || suspended.is_some() {
+        let day = state.oauth.clock.now().to_offset(UtcOffset::UTC).date();
+        let start = day.replace_day(1).map_err(|_| ApiError::Internal)?;
+        let end = day
+            .replace_day(day.month().length(day.year()))
+            .map_err(|_| ApiError::Internal)?;
+        let u = tx
+            .usage(account.id, day)
+            .await
+            .map_err(crate::envelopes::store_error)?;
+        let blocked = suspended.is_some()
+            || q.envelopes_per_month
+                .is_some_and(|n| u.month_envelopes >= i64::from(n))
+            || q.recipients_per_day
+                .is_some_and(|n| u.day_recipients >= i64::from(n));
+        for (key, value) in [
+            ("billingPeriodStartDate", start.to_string()),
+            ("billingPeriodEndDate", end.to_string()),
+            (
+                "billingPeriodDaysRemaining",
+                (end - day).whole_days().to_string(),
+            ),
+            ("billingPeriodEnvelopesSent", u.month_envelopes.to_string()),
+            ("seatsInUse", u.users.to_string()),
+            ("envelopeSendingBlocked", blocked.to_string()),
+        ] {
+            usage.insert(key.into(), Value::String(value));
+        }
+        for (key, n) in [
+            ("seatsAllowed", q.users),
+            ("billingPeriodEnvelopesAllowed", q.envelopes_per_month),
+        ] {
+            if let Some(n) = n {
+                usage.insert(key.into(), Value::String(n.to_string()));
+            }
+        }
+        if let Some(s) = suspended {
+            usage.insert(
+                "suspensionStatus".into(),
+                Value::String(format!("{:?}", s.level).to_lowercase()),
+            );
+            usage.insert(
+                "suspensionDate".into(),
+                Value::String(s.since.format(&Rfc3339).map_err(|_| ApiError::Internal)?),
+            );
+        }
+    }
     Ok(Json(AccountInformation {
+        usage,
         account_id_guid: account.id.to_string(),
         account_name: account.name,
         created_date,

@@ -36,6 +36,8 @@ pub struct Config {
     pub hosts: HostsConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub quotas: signxline_core::quotas::Quotas,
     /// The REST API's limits (Plan 1.3 spec §9.3). [`check_api`] checks
     /// their ranges. `serve` runs it for every role, the worker included
     /// (its jobs read `api`): once at the CLI's start-up, before tracing
@@ -278,6 +280,7 @@ impl Default for Config {
             },
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
+            quotas: Default::default(),
             api: ApiConfig::default(),
             console: ConsoleConfig::default(),
             render: RenderConfig::default(),

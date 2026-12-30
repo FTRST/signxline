@@ -116,6 +116,7 @@ fn plain_state(
         renderer,
         build,
     );
+    state.quotas = app.config.quotas;
     state.texter = crate::config::sms_config(&app.config).expect("checked SMS configuration");
     state.sms = state.texter.as_ref().map(|p| p.calls());
     if let Some(signing) = &app.config.signing {

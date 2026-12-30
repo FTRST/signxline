@@ -150,6 +150,7 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
                 // The guard logged the cause.
                 AuthError::ServerError => CallerRejection::Api(ApiError::Internal),
             })?;
+        crate::limits::call(parts, state, guard.account_id).await?;
         if !guard.principal.scopes.contains(Scope::Signature.as_str()) {
             return Err(ApiError::UserAuthenticationFailed.into());
         }

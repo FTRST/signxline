@@ -182,7 +182,7 @@ pub enum ApiError {
     /// `USER_LACKS_PERMISSIONS`, `403`: a member without the role the
     /// operation needs.
     UserLacksPermissions,
-    /// `ACCOUNT_LACKS_PERMISSIONS`: an admin turned `setting` off.
+    /// An account setting or quota prevents this operation.
     AccountLacksPermissions {
         setting: &'static str,
     },
@@ -314,7 +314,14 @@ impl ApiError {
             }
             ApiError::UserAuthenticationFailed => "USER_AUTHENTICATION_FAILED",
             ApiError::UserLacksPermissions => "USER_LACKS_PERMISSIONS",
-            ApiError::AccountLacksPermissions { .. } => "ACCOUNT_LACKS_PERMISSIONS",
+            ApiError::AccountLacksPermissions { setting } => match *setting {
+                "quotas.envelopes_per_month" | "quotas.recipients_per_day" => crate::limits::SEND,
+                "quotas.users" => "USER_LIMIT_EXCEEDED",
+                "quotas.storage_mib" => "STORAGE_LIMIT_EXCEEDED",
+                "quotas.api_calls_per_hour" => "HOURLY_APIINVOCATION_LIMIT_EXCEEDED",
+                "quotas.api_calls_per_30_seconds" => "BURST_APIINVOCATION_LIMIT_EXCEEDED",
+                _ => "ACCOUNT_LACKS_PERMISSIONS",
+            },
             ApiError::UserNotFound => "USER_NOT_FOUND",
             ApiError::ResourceNotFound => "RESOURCE_NOT_FOUND",
             ApiError::InvalidRequestBody { .. } | ApiError::UnsupportedMediaType => {
@@ -381,6 +388,9 @@ impl ApiError {
             ApiError::RevisionRequired => StatusCode::PRECONDITION_REQUIRED,
             ApiError::ReceiptConflict | ApiError::ReviewChanged => StatusCode::CONFLICT,
             ApiError::RevisionChanged => StatusCode::PRECONDITION_FAILED,
+            ApiError::AccountLacksPermissions {
+                setting: "quotas.api_calls_per_hour" | "quotas.api_calls_per_30_seconds",
+            } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
@@ -462,6 +472,9 @@ impl ApiError {
             ApiError::BulkSendEmailAddressNotValid => "An email address is invalid.".to_owned(),
             ApiError::BulkSendRecipientIdsMustBeUnique => {
                 "Recipient IDs must be unique.".to_owned()
+            }
+            ApiError::AccountLacksPermissions { setting } if setting.starts_with("quotas.") => {
+                "The account limit was reached.".into()
             }
             ApiError::BulkSendMaxCopiesExceeded => "The list contains too many copies.".to_owned(),
             ApiError::WorkflowUpdateNotAllowed => "The workflow cannot be updated now.".to_owned(),

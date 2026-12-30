@@ -236,6 +236,7 @@ pub(crate) async fn handle(
     // fails after this, the clean-up finds the blob.
     let new_logo = if op == BrandLogoPutBrandLogo {
         let kind = logo::inspect(&bytes).map_err(|_| Invalid)?.kind;
+        crate::limits::storage(&state, account, bytes.len() as u64).await?;
         let meta = state.blobs.put(&caller.account, kind.mime(), &bytes).await;
         Some(meta.map_err(|e| ApiError::internal("store logo", &e))?)
     } else {

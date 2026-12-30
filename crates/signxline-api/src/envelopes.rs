@@ -421,6 +421,12 @@ pub(crate) async fn create_from(
     } else {
         (html_pdfs, None)
     };
+    crate::limits::storage(
+        state,
+        caller.account.id,
+        received.iter().map(|d| d.bytes.len() as u64).sum(),
+    )
+    .await?;
     let metas = intake::put_all(&state.blobs, &caller.account, &received).await?;
     release_uploads(&mut received);
 
@@ -939,8 +945,14 @@ async fn commit_new(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut held = caller.hold(&mut *tx).await?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
+    let trying = new.sent.is_some() && state.preparer.trial();
+    let pass = if trying {
+        CreatePass::Trial
+    } else {
+        CreatePass::Final(None)
+    };
     let (mut taken, _) =
-        write_rows(&mut *tx, &target, &new, &mut rows, None, &blobs, &audit).await?;
+        write_rows(&mut *tx, &target, &new, &mut rows, pass, &blobs, &audit).await?;
     let events: Vec<_> = new
         .sent
         .iter()
@@ -954,7 +966,7 @@ async fn commit_new(
         })
         .collect();
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
-    if new.sent.is_some() && state.preparer.trial() {
+    if trying {
         for run in 1..=crate::write::ATTEMPTS {
             let prep = crate::complete::trial(tx, &target, new.deadline).await?;
             // The rows are written again with the trial's budget, so that the
@@ -963,8 +975,16 @@ async fn commit_new(
             tx = state.store.begin().await.map_err(store_error)?;
             held = caller.hold(&mut *tx).await?;
             let mut written;
-            (taken, written) =
-                write_rows(&mut *tx, &target, &new, &mut rows, budget, &blobs, &audit).await?;
+            (taken, written) = write_rows(
+                &mut *tx,
+                &target,
+                &new,
+                &mut rows,
+                CreatePass::Final(budget),
+                &blobs,
+                &audit,
+            )
+            .await?;
             // Not if the account's settings or fields have changed what is written.
             if crate::complete::accept_trial(&mut *tx, &target, &prep, None).await? {
                 break;
@@ -1444,6 +1464,11 @@ fn audit_events(
     audit_rows(target, None, events)
 }
 
+enum CreatePass {
+    Trial,
+    Final(Option<i64>),
+}
+
 /// Writes every row of a new envelope in `tx`: a send's preparation after
 /// its tabs and sources, a draft's prepare job before the audit events. A
 /// row the store did not write (`false`) is a server fault. Returns the
@@ -1454,7 +1479,7 @@ async fn write_rows(
     target: &Target<'_>,
     new: &NewEnvelope,
     rows: &mut Rows,
-    completion_budget: Option<i64>,
+    pass: CreatePass,
     metas: &[&BlobMeta],
     audit: &[AuditEventRow],
 ) -> Result<(Vec<BlobMeta>, EnvelopePrepRow), ApiError> {
@@ -1521,6 +1546,16 @@ async fn write_rows(
     tx.insert_envelope(account, &envelope)
         .await
         .map_err(store_error)?;
+    // The insert holds the envelope lock. Reserve before writing recipients.
+    let completion_budget = match pass {
+        CreatePass::Trial => None,
+        CreatePass::Final(budget) => {
+            if let Some(sent) = &new.sent {
+                crate::limits::reserve(tx, target, &sent.state).await?;
+            }
+            budget
+        }
+    };
     let prep = EnvelopePrepRow {
         envelope_id_stamping: new.envelope_id_stamping.unwrap_or(rules.stamping),
         completion_budget,
@@ -2766,7 +2801,16 @@ pub(crate) async fn create_staged(
     rows.enqueue = true;
     let audit = audit_events(target, &new, &received, None, vec![])?;
     // Staging already inserted the blob metadata.
-    write_rows(tx, target, &new, &mut rows, None, &[], &audit).await?;
+    write_rows(
+        tx,
+        target,
+        &new,
+        &mut rows,
+        CreatePass::Final(None),
+        &[],
+        &audit,
+    )
+    .await?;
     commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[])
         .await
         .map(|_| ())

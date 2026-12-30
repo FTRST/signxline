@@ -1363,6 +1363,7 @@ fn inner(state: Arc<ApiState>) -> Router {
         })
         .fallback(resource_not_found)
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn(crate::limits::headers))
         .with_state(state)
 }
 

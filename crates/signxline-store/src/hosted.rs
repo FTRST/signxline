@@ -68,6 +68,9 @@ pub(crate) fn month(day: Date) -> String {
 
 #[async_trait::async_trait]
 pub trait HostedTx: Send {
+    async fn hosted_accounts(&mut self) -> Result<Vec<AccountId>, StoreError> {
+        Err(StoreError::Db("Account listing unavailable".into()))
+    }
     /// Missing fields inherit the default. A null value means unlimited.
     async fn account_limits(
         &mut self,
@@ -80,6 +83,15 @@ pub trait HostedTx: Send {
         field: &str,
         value: Option<Option<u32>>,
     ) -> Result<(), StoreError>;
+    /// Bulk preflight needs only this month's envelopes and today's recipients.
+    async fn send_usage(
+        &mut self,
+        account: AccountId,
+        day: Date,
+    ) -> Result<(i64, i64), StoreError> {
+        let usage = self.usage(account, day).await?;
+        Ok((usage.month_envelopes, usage.day_recipients))
+    }
     /// Call under the rights and envelope locks with defaults already applied.
     async fn reserve_send(
         &mut self,
@@ -191,6 +203,27 @@ macro_rules! hosted_tx {
 
             #[async_trait::async_trait]
             impl HostedTx for $tx {
+                async fn hosted_accounts(&mut self) -> Result<Vec<AccountId>, StoreError> {
+                    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM account ORDER BY id")
+                        .fetch_all(&mut *self.tx)
+                        .await?;
+                    ids.iter().map(|s| crate::time_text::id(s)).collect()
+                }
+
+                async fn send_usage(&mut self, account: AccountId, day: Date) -> Result<(i64, i64), StoreError> {
+                    Ok(sqlx::query_as(
+                        "SELECT coalesce((SELECT envelopes FROM account_month
+                            WHERE account_id=$1 AND month=$2),0),
+                            coalesce((SELECT recipients FROM account_day
+                            WHERE account_id=$1 AND day=$3),0)",
+                    )
+                    .bind(account.to_string())
+                    .bind(month(day))
+                    .bind(day.to_string())
+                    .fetch_one(&mut *self.tx)
+                    .await?)
+                }
+
                 async fn account_limits(
                     &mut self,
                     account: AccountId,

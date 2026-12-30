@@ -190,6 +190,8 @@ pub(super) async fn stage(
         .expose()
         .to_owned();
     let Some((place, meta)) = staged.cloned() else {
+        let q = crate::limits::limits(ctx.tx, ctx.state, account.id).await?;
+        crate::limits::check_storage(ctx.tx, q, account.id, doc.bytes.len() as u64).await?;
         let place = Place {
             blob: signxline_core::BlobId::new(),
             expires: ctx.now + Duration::hours(1),
