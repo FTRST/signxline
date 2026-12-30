@@ -48,7 +48,7 @@ export const SCENARIOS = [
   "Phone authentication", "Delivery by text", "Delivery by email and text",
 ];
 // Rows in the last published matrix. New scenarios come after them.
-export const PUBLISHED = 36;
+export const PUBLISHED = 39;
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
 export const OWN = {

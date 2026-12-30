@@ -169,14 +169,13 @@ check sends to a signing group and verifies that only one member can sign.
 Neither check appears in the table. Rows 34–36 cover examples 28–30, creating
 a brand and using one directly and through a template. Rows 37–39 cover
 examples 20, 37 and 46 for phone authentication, text delivery and delivery
-by both email and text. They await a full run. Only
-`make conformance-matrix` writes the block below, and only from a full run of
-the pinned examples. A cell that is not
+by both email and text. Only `make conformance-matrix` writes the block
+below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table. For example 38, `not offered` means the
 server refused `formulaTabs`. A different refusal or success fails the check.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:0bdcd5a0a5985316a9b79807701a4f5ba4fb6c1693933029cde4b16e9f6842a4`, in dev mode.
+From a full run of the image `sha256:d76fe1bbb0ebb4e357fd3023d744b8ae463e71a9324ba5b26bff2165e7ce8a3e`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
@@ -217,6 +216,9 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 34 | Create a brand | pass | pass | pass | pass |
 | 35 | Apply a brand to an envelope | pass | pass | pass | pass |
 | 36 | Apply a brand to a template | pass | pass | pass | pass |
+| 37 | Phone authentication | pass | pass | pass | pass |
+| 38 | Delivery by text | pass | pass | pass | pass |
+| 39 | Delivery by email and text | pass | pass | pass | pass |
 
 - 16, Node: faulty example: the example gives the workflow under a name that its SDK ignores, so the request has no body
 - 26, Node: faulty example: the form supplies no profile name and the example ignores every checkbox
