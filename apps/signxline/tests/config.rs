@@ -969,3 +969,21 @@ fn signup_loads() {
         Ok(())
     });
 }
+
+#[test]
+fn hosting_example() {
+    Jail::expect_with(|jail| {
+        let yaml = include_str!("../../../docs/hosting.md")
+            .split_once("```yaml\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        jail.create_file("hosting.yaml", yaml)?;
+        let config = load_config(Some("hosting.yaml".as_ref())).unwrap();
+        signxline::config::check_mail_config(&config).unwrap();
+        assert!(config.signup.enabled);
+        Ok(())
+    });
+}

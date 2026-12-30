@@ -117,7 +117,20 @@ pub async fn headers(mut req: axum::extract::Request, next: axum::middleware::Ne
     response
 }
 #[derive(Default)]
-pub struct Calls(Mutex<HashMap<AccountId, [Window; 2]>>);
+pub struct Calls {
+    windows: Mutex<HashMap<AccountId, [Window; 2]>>,
+    totals: Mutex<HashMap<AccountId, u64>>,
+}
+
+impl ApiState {
+    pub fn api_calls(&self) -> HashMap<AccountId, u64> {
+        self.calls
+            .totals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
 #[derive(Default)]
 struct Window {
     end: i64,
@@ -165,13 +178,18 @@ fn count(
     refusal.map_or(Ok(()), Err)
 }
 pub async fn call(parts: &Parts, state: &ApiState, a: AccountId) -> Result<(), ApiError> {
+    {
+        let mut totals = state.calls.totals.lock().map_err(|_| ApiError::Internal)?;
+        let total = totals.entry(a).or_default();
+        *total = total.saturating_add(1);
+    }
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let q = limits(&mut *tx, state, a).await?;
     if q.api_calls_per_hour.is_none() && q.api_calls_per_30_seconds.is_none() {
         return Ok(());
     }
     let mut h = HeaderMap::new();
-    let mut calls = state.calls.0.lock().map_err(|_| ApiError::Internal)?;
+    let mut calls = state.calls.windows.lock().map_err(|_| ApiError::Internal)?;
     let result = count(
         calls.entry(a).or_default(),
         state.oauth.clock.now().unix_timestamp(),

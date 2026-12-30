@@ -222,6 +222,25 @@ pub async fn hosted_accounts(store: Arc<dyn Store>) {
     );
     let u = tx.usage(a, at.date()).await.unwrap();
     assert_eq!((u.total_envelopes, u.total_recipients), (2, 5));
+    let rows = tx.account_metrics().await.unwrap();
+    let row = &rows[&a];
+    assert_eq!(
+        (row.envelopes, row.recipients, row.users, row.storage),
+        (2, 5, 2, 4321)
+    );
+    assert_eq!(row.level.as_deref(), Some("all"));
+    assert_eq!(row.limits[field], None);
+    let other = &rows[&b];
+    assert_eq!(
+        (
+            other.envelopes,
+            other.recipients,
+            other.users,
+            other.storage
+        ),
+        (0, 0, 0, 0)
+    );
+    assert!(other.level.is_none() && other.limits.is_empty());
     assert!(tx.account_limits(b).await.unwrap().is_empty());
     assert!(tx.suspension(b).await.unwrap().is_none());
     assert_eq!(

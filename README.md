@@ -276,6 +276,9 @@ passwords or instead of them. See [docs/sign-in.md](docs/sign-in.md).
 
 ## Operations notes
 
+See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
+[Check usage](docs/hosting.md#check-usage) for account metrics.
+
 - **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
   `hosts.rest`, host names without scheme or port. The OAuth addresses
   answer only on the OAuth hosts (D-0120), the JWT grant accepts only an

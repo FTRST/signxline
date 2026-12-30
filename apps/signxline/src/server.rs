@@ -187,10 +187,12 @@ fn oauth_state_with(app: &App, oidc: Option<signxline_oauth::oidc::Oidc>) -> OAu
     }
 }
 
-/// `/metrics`, served on `server.metrics_listen` only.
-pub fn metrics_router() -> Router {
+mod accounts;
+
+/// Process and account metrics, served on `server.metrics_listen` only.
+pub fn metrics_router(state: Arc<ApiState>) -> Router {
     let handle = telemetry::metrics_handle();
-    Router::new().route("/metrics", get(move || async move { handle.render() }))
+    accounts::route(state).route("/metrics", get(move || async move { handle.render() }))
 }
 
 async fn healthz() -> &'static str {
@@ -415,6 +417,7 @@ async fn run(
         );
         let stop = shutdown.clone();
         let api_router = router_with(app.clone(), state.clone());
+        let metrics_router = metrics_router(state.clone());
         match tls {
             Some(tls) => {
                 let limits = crate::tls::ConnLimits::from_config(&app.config.server);
@@ -434,7 +437,7 @@ async fn run(
         }
         let stop = shutdown.clone();
         tasks.spawn(async move {
-            axum::serve(metrics, metrics_router())
+            axum::serve(metrics, metrics_router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await?;
             Ok(())
