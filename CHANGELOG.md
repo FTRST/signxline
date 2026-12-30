@@ -47,6 +47,8 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- The PHP and Ruby SDKs are tested against signxline, and so are DocuSign's
+  template examples in Node, Python, Java and C#.
 - **Sign in with your own login provider.** People can use your organisation's OpenID
   Connect provider beside signxline's passwords, or instead of them with
   `password_login: false`. The operator allows existing users once with

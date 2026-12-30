@@ -30,32 +30,35 @@ jobs:
           import { readFileSync, existsSync } from "node:fs";
           import { execFileSync } from "node:child_process";
 
-          function validate(cells) {
-            if (!Array.isArray(cells) || cells.length > 28) throw Error("invalid list");
+          // The examples in four languages, and one check of our own per SDK.
+          const COUNT = {node: 33, python: 33, java: 33, csharp: 33, php: 1, ruby: 1};
+
+          function validate(cells, language) {
+            if (!Array.isArray(cells) || cells.length > COUNT[language]) throw Error("invalid list");
             for (const c of cells) {
               if (Object.keys(c).sort().join() !== "language,result,scenario" ||
-                  !["node","python","java","csharp"].includes(c.language) ||
-                  !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > 28 ||
-                  !["pass","fail","not_run","faulty"].includes(c.result)) throw Error("invalid cell");
+                  c.language !== language ||
+                  (COUNT[language] === 1 ? c.scenario !== "smoke" :
+                    !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > COUNT[language]) ||
+                  !["pass","fail","not_run","faulty","not_offered"].includes(c.result)) throw Error("invalid cell");
             }
           }
 
           const lines = ["Weekly conformance failed in run " + process.env.GITHUB_RUN_ID, ""];
-          for (const language of ["node","python","java","csharp"]) {
+          for (const language of Object.keys(COUNT)) {
             const file = "results/cells-" + language + ".json";
             let cells;
             try {
               cells = existsSync(file) ? JSON.parse(readFileSync(file)) : [];
-              validate(cells);
-              if (cells.some(c => c.language !== language) ||
-                  new Set(cells.map(c => c.scenario)).size !== cells.length) throw Error("invalid report");
+              validate(cells, language);
+              if (new Set(cells.map(c => c.scenario)).size !== cells.length) throw Error("invalid report");
             } catch {
               lines.push("- " + language + " invalid report");
               continue;
             }
-            if (new Set(cells.map(c => c.scenario)).size !== 28) lines.push("- " + language + " incomplete");
+            if (new Set(cells.map(c => c.scenario)).size !== COUNT[language]) lines.push("- " + language + " incomplete");
             for (const c of cells) {
-              if (!["pass","faulty"].includes(c.result)) lines.push("- " + language + " " + c.scenario + " " + c.result);
+              if (!["pass","faulty","not_offered"].includes(c.result)) lines.push("- " + language + " " + c.scenario + " " + c.result);
             }
           }
           const gh = (...args) => execFileSync("gh", ["issue", ...args, "--repo", process.env.GITHUB_REPOSITORY], {encoding:"utf8"});

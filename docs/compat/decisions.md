@@ -3620,6 +3620,42 @@ the guest's turn. Reminders go to the host until the guest has signed.
 The sender, admins and authorized agents can manage workflow within their
 rights (D-0326). Only the sender sends in bulk. The first dispatch checks the sender again (D-0323).
 
+## D-0260: DocuSign's template examples
+
+- **Basis:** The composite templates page, the how-to pages on templates and
+  tab values, and the example programs at the commits of
+  `tests/conformance/pins.toml`.
+- **Status:** Built in Plan 2.6.
+- **Decision:** Examples 8, 9, 13, 17 and 38 are scenarios 29 to 33 in Node,
+  Python, Java and C#. 30 to 32 use the template that 29 made. The harness
+  reads the stored template and envelope with plain requests, and its browser
+  signs. One seal level is enough for them, since templates change nothing
+  about sealing.
+- **Differences found:** Two, both settled in the server and not for an
+  example alone. A role's value for a list tab selects the stored option
+  (D-0214). Within a composite item signers get their recipient IDs before
+  carbon copies (D-0215): Python asks for the view of recipient 1.
+
+## D-0261: "Not offered"
+
+- **Basis:** signxline's own rule for its harness.
+- **Status:** Built in Plan 2.6.
+- **Decision:** A scenario can be named as not offered, with the exact refusal
+  that is expected. The example still runs. Only
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming that field gives the result; any
+  other answer fails, success too. So the entry can't outlive the gap. It
+  isn't a pass, and the table says why. Example 38 has it: it needs
+  `formulaTabs` (#127) and merged table cells (#116).
+
+## D-0262: The PHP and Ruby SDKs
+
+- **Basis:** The roadmap asks for smoke tests of these two SDKs.
+- **Status:** Built in Plan 2.6.
+- **Decision:** A small client of our own per SDK takes eight steps: a token,
+  a draft that is sent, reading back, the PDF, a template, an HTML document
+  signed in the browser, an error and the recycle bin. The harness checks each
+  with a plain request. DocuSign's PHP and Ruby example programs don't run.
+
 ## D-0310: One login provider for a server
 
 - **Basis:** signxline's own choice.

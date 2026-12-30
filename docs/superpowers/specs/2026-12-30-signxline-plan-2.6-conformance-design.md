@@ -73,15 +73,17 @@ scenarios; whichever merges second moves up. Below they are named by DocuSign's 
 ### 3.1 Where the examples differ
 
 Their arguments are those of each example's own page. Known from reading them at the pinned
-commits, not yet from a run:
+commits; the runs of 2026-12-30 agree:
 
 - Node's 17 writes one new text tab with field names in another style. The SDK drops them, so
-  the tab arrives without a label or a place. signxline leaves such an item out (D-0216).
+  the tab arrives without a label or a place. signxline leaves such an item out (D-0214).
   The check for Node asks for the other values only.
 - Node's 17 sets no number, because its SDK can't. The others may.
 - C# asks for the template by name in its launcher, not in the example's function.
 
-What a run shows is written here by the plan's last task. A fault of an example needs the proof
+The runs found two faults of signxline, both mended (D-0260): a role's value for a list tab
+was refused, and in composite templates a carbon copy got its recipient ID before the signer.
+No example has a fault. A fault of an example needs the proof
 that Plan 1.8 asks for: the run must see that very fault.
 
 ### 3.2 Example 38
@@ -98,7 +100,7 @@ own, not a repair.
   success included, is a failure, so the entry can't outlive the gap.
 - It isn't a pass. The table shows "not offered" and the reason stands below it.
 - A release may go out with it, as with "faulty example".
-- A follow-up ticket asks for formula tabs and merged cells, and names this cell.
+- Follow-up tickets ask for formula tabs (#127) and merged cells (#116).
 - What signxline does offer of responsive signing is proved in the smoke test (§4, step 6) and
   by the browser tests of Plan 2.4.
 

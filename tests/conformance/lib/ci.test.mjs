@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
-import { PUBLISHED, SCENARIOS, isSettled } from "./results.mjs";
+import { SCENARIOS, isSettled } from "./results.mjs";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -15,13 +15,15 @@ test("self-test rejects a missing failure, a wrong reason and a broken run", asy
 
 test("weekly issue accepts only known cells", () => {
   const script = read("../../../.github/workflows/conformance-weekly.yml");
-  const body = script.match(/function validate\(cells\) \{[\s\S]*?\n          \}/)[0];
+  const body = script.match(/const COUNT = [\s\S]*?\n          \}/)[0];
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
-  validate([cell, { ...cell, scenario: PUBLISHED }]);
+  validate([cell, { ...cell, scenario: SCENARIOS.length, result: "not_offered" }], "node");
+  validate([{ language: "php", scenario: "smoke", result: "pass" }], "php");
   for (const change of [{ scenario: SCENARIOS.length + 1 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
-    assert.throws(() => validate([{ ...cell, ...change }]));
+    assert.throws(() => validate([{ ...cell, ...change }], "node"));
   }
+  assert.throws(() => validate([{ language: "php", scenario: 1, result: "pass" }], "php"));
 });
 
 test("the weekly report keeps a checked refusal separate from passes", async () => {
@@ -103,7 +105,7 @@ test("all nine faults still apply to the current harness", async t => {
 
 test("one invalid weekly report leaves the other failures visible", () => {
   const script = read("../../../.github/workflows/conformance-weekly.yml");
-  const body = script.slice(script.indexOf("function validate"), script.indexOf("const gh ="));
+  const body = script.slice(script.indexOf("const COUNT"), script.indexOf("const gh ="));
   const lines = Function("existsSync", "readFileSync", body + "\nreturn lines")(() => true, file =>
     file.includes("node") ? "{" : file.includes("java") ? "[{}]" :
       JSON.stringify([{ language: "python", scenario: 1, result: "fail" }]));
