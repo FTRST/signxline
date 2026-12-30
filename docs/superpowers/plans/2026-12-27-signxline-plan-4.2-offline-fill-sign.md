@@ -65,7 +65,8 @@ plan's commit makes in the spec too.
   in its list stops the task.
 - Nothing outside `apps/desktop` changes, except `crates/signxline-seal`
   (Task 1), the root `Makefile` (Task 1: one test and one clippy run; Task 9: a second
-  line in `desktop-start-test`; Task 10: the comment above it), `CHANGELOG.md`,
+  line in `desktop-start-test`; Task 10: the comment above it), `NOTICE` (Task 11: where
+  the second copy of the script fonts is), `CHANGELOG.md`,
   `README.md` and `docs/` (Task 13).
   `signxline-pdf`, `signxline-fonts` and `signxline-core` don't change. No change in `.github/`, `scripts/`, any
   `deny.toml` or `rust-toolchain.toml`.
@@ -1105,7 +1106,7 @@ Spec §3 steps 2 and 3, §7.2.
   because the call failed in a way that isn't one of its errors, the document is unsaved
   whatever `document()` says.
 - `strings.refused` is also shown after such a failure, where nothing may be wrong with the
-  values. So it says first to save again, which sends them again.
+  values. So it says first that saving tries it once more, which sends them again.
 - Saving with an empty required field asks first.
 - Focus order: toolbar, then pages in order, fields and items by position
   (top to bottom, then left to right). Each input has a label (the field's
@@ -1183,6 +1184,9 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   `FieldInput.vue`, `PlacedItem.vue` and `values.ts`, `strings.ts`, `api.ts` (comments),
   `style.css`, the tests of these (existing ones only as listed below), `index.html` only if
   the font loading needs it (the content policy doesn't change)
+- Modify: `NOTICE`, item 13: its heading names the desktop app too, and it says that
+  `apps/desktop/src/sign/fonts` has the same files. The app's package has the texts of both
+  licences already (Task 2).
 
 **Interfaces:**
 - The editor is copied from `apps/signing-ui/src/adopt/` (`Draw.vue`,
@@ -1264,10 +1268,19 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   - A question isn't part of `alone()`. That ends when the question is there, and each
     answer begins a new one. Else `busy` would hold back a `closeAsked` until the question
     is answered, and the question of the app's end could never take its place.
-  - `Confirm` is modal, so nothing can be typed, placed or saved meanwhile. The web view of
-    macOS 12 can lack `showModal`. So the document also gets to know of the question, and
-    then takes no change, places nothing and saves nothing; and the buttons of `App.vue` do
-    nothing. The inputs needn't be disabled for that. After "no", the focus is where it was.
+  - `Confirm` is modal, so nothing can be typed, placed or saved meanwhile. The document
+    also gets to know of the question, and then takes no change, places nothing and saves
+    nothing; and the buttons of `App.vue` do nothing. After "no", the focus is where it was.
+  - The web view of macOS 12 can lack `showModal`. Then the page behind a dialog could still
+    be used, and an input would show a text that no value has. So where it is missing, and
+    only there, everything behind a dialog does nothing while any dialog of the page is open,
+    this one, the editor, `SaveDialog` or a form for the key: the inputs of the document are
+    disabled, its placed items and its toolbar are locked, and so are the buttons of
+    `App.vue`. Only the copy that `SaveDialog` begins isn't stopped, so this isn't the
+    `locked` that `write()` looks at.
+  - While any dialog is open, with `showModal` or without, none of the code in `onUpdated` of
+    `DocumentView.vue` moves the focus, or it would take it from the dialog. What had it when
+    the inputs were locked (`lockedOut`) is kept until the dialog is closed.
   - `strings.unsaved` is still said on the page, as in Task 10, and after "no" it stays.
   - While a question is there, `App.vue` begins nothing else: what comes from outside only
     changes the question. So an answer never meets a `busy` page. And while another dialog
@@ -1288,12 +1301,13 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     The question says that the document is closed also if no other one is chosen then. No →
     nothing.
   - *A file* from outside: the same with `open_dropped(token)`. It is called before the
-    question, unless the document is `isUnheard`, so that nobody gives up work for a file
-    that is `gone`. `openArrived` forgets the token on `unsaved` until now. Now the question
-    keeps it. Yes → `close_document(true)`, then `open_dropped(token)`. If that answers
-    `updating`, the page waits as in Task 10 and asks no second time; if it answers `gone`,
-    the page says `strings.openFailed`, because the work is gone for it. No → the token is
-    forgotten.
+    question, so that nobody gives up work for a file that is `gone`. If the document is
+    `isUnheard`, the values and images are sent again before that, as before a copy. Only if
+    it is `isUnheard` still, the question comes first. `openArrived` forgets the token on
+    `unsaved` until now. Now the question keeps it. Yes → `close_document(true)`, then
+    `open_dropped(token)`. If that answers `updating`, the page waits as in Task 10 and asks
+    no second time; if it answers `gone`, the page says `strings.openFailed`, because the
+    work is gone for it. No → the token is forgotten.
   - *The end of the app*, after `closeAsked`: if there is nothing to ask,
     `close_document(false)`, which ends the app. Else the question comes first, and
     `close_document(false)` isn't called before it: the app would forget the wish, and a yes
@@ -1307,9 +1321,29 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     for the button to close, after which a file that waits is opened.
   - No to the end → if the document is `isUnheard`, the values and images are sent again, as
     before a copy. Then `close_document(false)`, but only if `document()` says `unsaved`:
-    else the app would end. If the app still has no unsaved work then, nothing is called, a
-    file that waits is forgotten, and the page says `strings.unsaved`: the app remembers the
-    wish until it accepts values, and a yes to that file would end it.
+    else the app would end. After that call the app has forgotten the wish, and a file that
+    waits is dealt with. If `document()` says that there is no unsaved work, or doesn't
+    answer, nothing is called. If the values were sent again and accepted, the app has
+    forgotten the wish all the same, and a file that waits is dealt with. Else the wish is
+    left in the app (next point), a file that waits is forgotten, and the page says
+    `strings.unsaved`.
+  - The app remembers the wish until it accepts values, opens a document, or answers
+    `unsaved` or `saving` to `close_document(false)`. Where the person has gone on without
+    any of these, `App.vue` remembers that the wish may be left: after a "no" as above, after
+    a failed copy without unsaved work (below), after a yes to the end that `saving` or an
+    error answered, and after a `close_document(false)` that failed. Before the next
+    `close_document` that isn't about the end (the button to close, or a "yes" to the button
+    to open or to a file), it sends the values again, also if the app has them. The app takes
+    the same values as no work, but forgets the wish. So closing a document doesn't end the
+    app. A new `closeAsked` makes this pointless, and it is forgotten.
+    - `values.ts` gets a function of its own for that, `sendAgain()`: it sends the values
+      once and waits as `settled()` does. `readyToCopy()` sends nothing that the app has, and
+      `resend()` is only for after `updating`.
+    - For the button to close, it comes before the look whether there is something to ask.
+    - Nothing is sent at once after a failed copy, because `the app doesn't end when the save
+      failed for which that waited` expects no further call.
+    - If the app doesn't take the values then either, the app ends with the document: a known
+      limit, and nothing is lost that nobody was asked about.
   - Yes doesn't go through `mayLeave()`: its rule that nothing is closed or opened while a
     document is `isUnheard` holds only where nobody was asked. Until this task, such work
     can only be left by ending the process.
@@ -1342,9 +1376,9 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     the wish.
   - After a copy that was cancelled, or that failed, the same. But after one that failed, an
     app without unsaved work doesn't end either: as in Task 10, `closeAsked` is dropped, or
-    nobody could read that there is no copy. If there is a question, about the end or a
-    file, it also has the reason why the copy failed, because nothing outside a modal dialog
-    is read out.
+    nobody could read that there is no copy. The wish may be left in the app then (above).
+    If there is a question, about the end or a file, it also has the reason why the copy
+    failed, because nothing outside a modal dialog is read out.
 
 **Existing tests that change** (all in `App.test.ts`). The Director is asked before the task
 begins; nothing else may change.
@@ -1358,7 +1392,8 @@ begins; nothing else may change.
   document on the page, it is read again` (before the focus is looked at and the copy is
   saved); `works again with the same token after "unsaved"` (before the second `arrived`);
   `the reason for a failed save is still there when it comes over unsaved work` (before the
-  next file); `refused values are said beside it only until the app accepts some` (before the
+  next file; it is one row of a table, and the other two rows, which get no question, stay as
+  they are); `refused values are said beside it only until the app accepts some` (before the
   change that the app accepts); `work that the app may not know of stays, whatever is
   asked` (before the change that the app accepts).
 - The answers of the mocked app get `seal_key`, and the helper `commands()`, which lists the
@@ -1398,8 +1433,24 @@ begins; nothing else may change.
       the document and its inputs. The calls and their order are as above:
       `close_document(true)` after `closeAsked` with no `close_document(false)` before it.
       After "no" to the end when the document is `isUnheard`, the values are sent again: if
-      they are accepted, a yes to the file that waited opens it; if not, there is no
-      `close_document` at all, and the file is forgotten.
+      they are accepted, a yes to the file that waited opens it. If they aren't and
+      `document()` says `unsaved`, `close_document(false)` is called, and the file is asked
+      about. If they aren't and it says that there is no unsaved work, there is no
+      `close_document` at all, and the file is forgotten. If they are accepted and there is
+      no unsaved work, there is no `close_document` either, and the file is opened. All four
+      are tested.
+    - Where the wish may be left in the app (after such a "no" without unsaved work, after a
+      failed copy without it, and after a yes to the end that `saving` or an error answered),
+      the button to close sends the values before `close_document(false)`, and
+      so does a "yes" to a file before `close_document(true)`. Without a wish that is left,
+      neither sends anything.
+    - For a file while the document is `isUnheard`, the values go first: if they are
+      accepted, or refused with a kind, `open_dropped` comes before the question, and `gone`
+      asks nothing; if the document is `isUnheard` still, the question comes first.
+    - Without `showModal`, while a question or another dialog is open, the inputs of the
+      document are disabled, a placed item doesn't move by its keys, and the button to close
+      does nothing. The focus is in the dialog, and after it where it was. `SaveDialog` still
+      saves. With `showModal`, the inputs aren't disabled.
     - After "yes" to the end, `closed` is said on the page, and a file that waited isn't
       opened. After "yes", `saving` and an error leave the document, and nothing is opened.
     - Without a document on the page, it is read and shown before the question; if that
@@ -1415,14 +1466,15 @@ begins; nothing else may change.
       without a question. After a cancelled save it asks if there is unsaved work, and after
       a failed one too, with the reason in the dialog. A change after the last `closeAsked`,
       a value or an image, drops its question and calls `close_document(false)`, but not if
-      the app never heard of it. A question about a file is still asked.
+      the app has no unsaved work. A question about a file is still asked.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. By hand, with the network
   switched off: open, fill, sign, save without a key; make a key, seal a
   copy, open it in a PDF viewer at hand; keyboard only; contrast checked
   against WCAG 2.2 AA as 4.1 does.
-- [ ] **Step 5:** Risk review (passphrases, the seal key, questions about unsaved work).
+- [ ] **Step 5:** Risk review (passphrases, the seal key, questions about unsaved work,
+  `NOTICE`).
   **Commit** `feat(desktop): sign, seal and manage the seal key on the page`
 
 ### Task 12: Error reports without content
