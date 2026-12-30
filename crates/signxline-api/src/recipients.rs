@@ -360,6 +360,7 @@ pub struct EmailNotificationInput {
 pub struct NewRecipient {
     pub group: Option<signxline_store::SigningGroupId>,
     group_name: String,
+    group_users: Vec<signxline_store::Member>,
     pub role_name: Option<String>,
     /// `templateRequired`, kept on a template's recipient only.
     pub template_required: Option<bool>,
@@ -535,6 +536,7 @@ fn check_any(
     Ok(NewRecipient {
         group,
         group_name: String::new(),
+        group_users: Vec::new(),
         role_name,
         template_required: input.template_required,
         host,
@@ -581,6 +583,8 @@ pub struct RecipientResponse {
     pub signing_group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_group_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_group_users: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_name: Option<String>,
     pub recipient_id: String,
@@ -632,8 +636,6 @@ impl fmt::Debug for RecipientResponse {
             .field("recipient_id", &self.recipient_id)
             .field("recipient_id_guid", &self.recipient_id_guid)
             .field("recipient_type", &self.recipient_type)
-            .field("name", &self.name)
-            .field("email", &self.email)
             .field("host_name", &self.host_name)
             .field("host_email", &self.host_email)
             .field("signer_name", &self.signer_name)
@@ -763,6 +765,13 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
     };
     Ok(RecipientResponse {
         signing_group_id: row.group_id().map(|id| id.0.to_string()),
+        signing_group_users: row.group.as_ref().map(|g| {
+            g.members
+                .iter()
+                .flatten()
+                .map(crate::signing_groups::show_user)
+                .collect()
+        }),
         signing_group_name: row.group.as_ref().map(|g| g.name.clone()),
         recipient_id: row.recipient_id.to_string(),
         role_name: row.role_name.clone(),
@@ -834,13 +843,14 @@ pub(crate) async fn get_recipients_of(
     });
     let target = Target::of(kind, state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    crate::signing_groups::observe(&mut *tx, &target).await?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let held = if include_tabs {
         Some(crate::tabs::read_all(&mut *tx, caller, envelope_id, target.kind).await?)
     } else {
         None
     };
-    tx.rollback().await.map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
     let mut answer = response(&fresh.recipients, fresh.envelope.current_routing_order)?;
     if let Some((tabs, sources)) = held {
         crate::tabs::embed(&mut answer, &fresh.recipients, &tabs, &sources)?;
@@ -906,6 +916,7 @@ pub(crate) async fn add_recipients_to(
             {
                 Ok(g) => {
                     found.group_name = g.name;
+                    found.group_users = g.members;
                     if found.name.trim().is_empty() {
                         found.name.clone_from(&found.group_name);
                     }
@@ -1664,6 +1675,7 @@ fn new_row(
         group: new.group.map(|id| signxline_store::GroupPlace {
             id,
             name: new.group_name,
+            members: Some(new.group_users),
             ..Default::default()
         }),
         // Kept on a template's recipient only (Plan 2.1 spec §4).
@@ -2379,6 +2391,7 @@ mod tests {
         let recipient = RecipientResponse {
             signing_group_id: None,
             signing_group_name: None,
+            signing_group_users: None,
             recipient_id: "1".to_owned(),
             role_name: None,
             recipient_id_guid: String::new(),

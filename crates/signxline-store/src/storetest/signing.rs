@@ -2964,6 +2964,10 @@ pub async fn group_hold(store: Arc<dyn Store>) {
             taken_over: true
         }
     );
+    assert_eq!(
+        tx!(s,t=>t.sync_holds(b.at.envelope,IDLE,at(1))),
+        vec![(1, true)]
+    );
     let after = s.read(1).await;
     assert_eq!(
         (after.auth_version, after.link_version),

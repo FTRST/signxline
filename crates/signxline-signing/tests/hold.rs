@@ -12,6 +12,9 @@ use time::Duration;
 
 on_both_databases! {
     one_member_two_tabs,
+    answers_before_during_after,
+    the_trail_names_who_came,
+    connect_says_the_same,
     an_idle_hold_lapses,
     a_wrong_code_holds_nothing,
     a_pending_tab_does_not_extend_the_hold,
@@ -121,6 +124,8 @@ async fn one_member_two_tabs() {
     }
     assert_eq!(s.look(&c).await.body["step"], "overview");
     assert_eq!(s.recipients(e).await[0].group.as_ref().unwrap().hold, 2);
+    assert_eq!(s.count(e, "hold_taken").await, 2);
+    assert_eq!(s.count(e, "hold_released").await, 1);
 }
 async fn an_idle_hold_lapses() {
     let (s, _, _) = group(false).await;
@@ -135,7 +140,17 @@ async fn an_idle_hold_lapses() {
 async fn a_wrong_code_holds_nothing() {
     let (s, e, _) = group(true).await;
     let a = s.enter("link", "first").await;
-    assert_eq!(s.code(&a, "bad").await.error(), "wrong_code");
+    for _ in 0..4 {
+        assert_eq!(s.code(&a, "bad").await.error(), "wrong_code");
+    }
+    assert_eq!(s.code(&a, "bad").await.body["step"], "locked");
+    let lock = s
+        .trail(e)
+        .await
+        .into_iter()
+        .find(|r| r.action == "recipient_locked")
+        .unwrap();
+    assert!(matches!(lock.actor,signxline_core::audit::Actor::Recipient{name,..} if name=="Ann"));
     assert_eq!(s.recipients(e).await[0].group.as_ref().unwrap().hold, 0);
 }
 async fn a_pending_tab_does_not_extend_the_hold() {
@@ -178,11 +193,18 @@ async fn the_code_ends_after_a_removal() {
     );
 }
 async fn removed_while_open() {
-    let (s, _, g) = group(false).await;
+    let (s, e, g) = group(false).await;
     let a = s.enter("link", "first").await;
     remove(&s, g).await;
     assert_eq!(s.look(&a).await.error(), "session_over");
     assert!(!s.open("link", "first").await.status.is_success());
+    let r = answer(&s, e).await;
+    assert_eq!(r["name"], "Team");
+    assert_eq!(
+        r["signingGroupUsers"],
+        json!([{"userName":"Bob","email":"bob@example.org"}])
+    );
+    assert_eq!(s.count(e, "hold_lapsed").await, 1);
     assert_eq!(
         s.enter("link", "second").await.opened.body["state"]["step"],
         "overview"
@@ -487,6 +509,10 @@ async fn declined_for_everyone() {
     );
     assert_eq!(s.look(&tab).await.error(), "session_over");
     assert_eq!(s.look(&waiting).await.error(), "session_over");
+    remove(&s, g.clone()).await;
+    let r = answer(&s, e).await;
+    assert_eq!(r["name"], "Ann");
+    assert_eq!(r["signingGroupUsers"].as_array().unwrap().len(), 2);
     assert_eq!(s.open("link", "second").await.body["state"]["step"], "done");
     assert_eq!(s.recipients(e).await[0].person().name, g.members[0].name);
 }
@@ -540,4 +566,124 @@ async fn retrying_deletes_the_formers_images() {
 }
 async fn the_code_deletes_the_formers_images() {
     takeover_deletes_images("code").await;
+}
+
+async fn answer(s: &Signing, e: EnvelopeId) -> Value {
+    s.rest(
+        Method::GET,
+        &format!("/envelopes/{e}/recipients"),
+        &Value::Null,
+    )
+    .await["signers"][0]
+        .clone()
+}
+async fn answers_before_during_after() {
+    let (s, e, g) = group(false).await;
+    let before = answer(&s, e).await;
+    assert_eq!(before["name"], "Team");
+    assert_eq!(before["email"], "");
+    assert_eq!(before["signingGroupId"], g.id.0.to_string());
+    assert_eq!(
+        before["signingGroupUsers"],
+        json!([{"userName":"Ann","email":"ann@example.org"},{"userName":"Bob","email":"bob@example.org"}])
+    );
+    let a = s.enter("link", "first").await;
+    assert_eq!(answer(&s, e).await["email"], "ann@example.org");
+    call(&s, &a, "/later", Some(json!({}))).await;
+    assert_eq!(answer(&s, e).await["name"], "Team");
+    s.enter("link", "first").await;
+    s.advance(Duration::minutes(21));
+    assert_eq!(answer(&s, e).await["email"], "");
+    assert_eq!(s.count(e, "hold_lapsed").await, 1);
+    let b = s.enter("link", "second").await;
+    let c = fields(&s, &b).await;
+    call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{}})),
+    )
+    .await;
+    s.advance(Duration::minutes(21));
+    assert_eq!(answer(&s, e).await["name"], "Bob");
+}
+async fn the_trail_names_who_came() {
+    use signxline_core::audit::Actor;
+    let (s, e, _) = group(false).await;
+    let a = s.enter("link", "first").await;
+    let b = s.enter("link", "second").await;
+    call(&s, &a, "/later", Some(json!({}))).await;
+    s.look(&b).await;
+    let c = fields(&s, &b).await;
+    call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{}})),
+    )
+    .await;
+    let trail = s.trail(e).await;
+    assert!(
+        trail
+            .iter()
+            .any(|r| r.details.values().any(|v| v == "Team"))
+    );
+    let actors = |action: &str| {
+        trail
+            .iter()
+            .filter_map(|r| match &r.actor {
+                Actor::Recipient { name, .. } if r.action == action => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(actors("link_opened"), ["Ann", "Bob"]);
+    assert_eq!(actors("hold_taken"), ["Ann", "Bob"]);
+    assert_eq!(actors("hold_released"), ["Ann"]);
+    assert_eq!(actors("completed"), ["Bob"]);
+}
+async fn connect_says_the_same() {
+    let (s, e, _) = group(false).await;
+    let hook = json!({
+        "configurationType":"custom",
+        "name":"groups",
+        "urlToPublishTo":"https://hook.example/in",
+        "allowEnvelopePublish":"true",
+        "allUsers":"true",
+        "events":["recipient-completed"],
+        "eventData":{"version":"restv2.1","includeData":["recipients"]}
+    });
+    s.rest(Method::POST, "/connect", &hook).await;
+    let b = s.enter("link", "second").await;
+    let c = fields(&s, &b).await;
+    call(
+        &s,
+        &b,
+        "/finish",
+        Some(json!({"revision":c["revision"],"values":{}})),
+    )
+    .await;
+    let got = answer(&s, e).await;
+    let job = s
+        .env
+        .store
+        .claim_jobs(
+            "w",
+            &[signxline_store::CONNECT_DELIVER_KIND],
+            1,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let mut tx = s.env.store.begin().await.unwrap();
+    let id = job.payload["deliveryId"].as_str().unwrap().parse().unwrap();
+    let d = tx.get_delivery(s.env.a.id, id).await.unwrap().unwrap();
+    let v = tx
+        .get_connect_snapshot(s.env.a.id, d.snapshot_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["recipients"]["signers"][0], got);
+    assert!(got["signingGroupUsers"].is_array());
 }

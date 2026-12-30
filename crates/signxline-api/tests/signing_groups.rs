@@ -594,6 +594,7 @@ async fn copies_and_certified() {
     for list in ["carbonCopies", "certifiedDeliveries"] {
         assert_eq!(v[list][0]["signingGroupId"], id);
         assert_eq!(v[list][0]["signingGroupName"], "Team");
+        assert_eq!(v[list][0]["signingGroupUsers"], json!([user(1)]));
     }
     invitations(&e, 1);
 }
@@ -657,6 +658,7 @@ async fn add_a_group() {
     assert_eq!(s, 201, "{v}");
     assert_eq!(v["signers"][0]["signingGroupName"], "Team", "{v}");
     assert_eq!(v["signers"][0]["name"], "Team");
+    assert_eq!(v["signers"][0]["signingGroupUsers"], json!([user(1)]));
     assert!(
         e.read_recipients(envelope).await[0]
             .access_code_hash

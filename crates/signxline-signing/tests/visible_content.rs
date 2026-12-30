@@ -176,7 +176,10 @@ async fn session_scope() {
         e.a.clone(),
         e.read_envelope(id).await.sender_user_id,
         g,
-        "Signer",
+        signxline_store::Person {
+            name: "Signer",
+            email: "",
+        },
     );
     let SignerView::Envelope(f) = Fresh::load_for_signer(&Target::new(&e.api, &w, id, None))
         .await

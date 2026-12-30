@@ -302,15 +302,20 @@ impl Writer {
         self.viewer
     }
 
-    /// The recipient `name` who signs in the session of `grant` an envelope
+    /// The recipient who signs in the session of `grant` an envelope
     /// that `sender` sent.
-    pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
+    pub fn recipient(
+        account: Account,
+        sender: UserId,
+        grant: SessionGrant,
+        person: signxline_store::Person<'_>,
+    ) -> Writer {
         Writer {
             account,
             viewer: Viewer::new(sender, false),
             actor: Actor::Recipient {
                 guid: grant.at.guid,
-                name: name.to_owned(),
+                name: person.name.to_owned(),
             },
             check: None,
             bulk: false,
@@ -3257,6 +3262,18 @@ pub(crate) async fn commit_route(
 ) -> Result<Vec<mail::Mail>, ApiError> {
     if before.is_some_and(|f| f.failed() && f.envelope.status == after.status) {
         return Ok(vec![]);
+    }
+    if envelope.sent_at.is_some() && before.is_none_or(|f| f.envelope.sent_at.is_none()) {
+        crate::signing_groups::sent(tx, target, after.status).await?;
+    }
+    if before.is_some_and(|f| f.recipients.iter().any(|r| r.group.is_some())) {
+        crate::signing_groups::holds(tx, target, false).await?;
+    }
+    if matches!(
+        after.status,
+        EnvelopeStatus::Voided | EnvelopeStatus::Declined
+    ) {
+        crate::signing_groups::freeze(tx, target).await?;
     }
     if after.all_acted() {
         let version = before.map_or(envelope.version, |f| f.envelope.version + 1);

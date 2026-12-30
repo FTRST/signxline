@@ -9,11 +9,19 @@ use uuid::Uuid;
 pub struct SigningGroupId(pub i64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct MemberId(pub Uuid);
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Member {
     pub id: MemberId,
     pub name: String,
     pub email: String,
+}
+
+impl std::fmt::Debug for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Member")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -32,6 +40,18 @@ pub struct SigningGroup {
 
 #[async_trait::async_trait]
 pub trait SigningGroupTx: Send {
+    /// Changes since the last check, under the envelope lock.
+    async fn sync_holds(
+        &mut self,
+        envelope: signxline_core::EnvelopeId,
+        idle: std::time::Duration,
+        now: OffsetDateTime,
+    ) -> Result<Vec<(u32, bool)>, StoreError>;
+    async fn freeze_members(
+        &mut self,
+        guid: signxline_core::RecipientIdGuid,
+        members: &[Member],
+    ) -> Result<(), StoreError>;
     async fn signing_groups(
         &mut self,
         account: AccountId,
@@ -68,7 +88,7 @@ pub trait SigningGroupTx: Send {
 }
 
 macro_rules! signing_group_tx {
-    ($tx:ty, $share:literal, $update:literal) => {
+    ($tx:ty, $share:literal, $update:literal, $stamp:path) => {
         impl $tx {
             async fn locked_group_members(
                 &mut self,
@@ -111,6 +131,64 @@ macro_rules! signing_group_tx {
         }
         #[async_trait::async_trait]
         impl crate::SigningGroupTx for $tx {
+            async fn sync_holds(
+                &mut self,
+                envelope: signxline_core::EnvelopeId,
+                idle: std::time::Duration,
+                now: OffsetDateTime,
+            ) -> Result<Vec<(u32, bool)>, StoreError> {
+                // Use the same cutoffs as admission. Keep the last holder for a return visit.
+                let rows = sqlx::query_as::<_, (i64, bool, bool)>(
+                    "SELECT CAST(r.recipient_id AS BIGINT), r.hold_active,
+                            EXISTS (SELECT 1 FROM signing_session s
+                                    JOIN signing_group_member m ON m.id = s.member_id
+                                    WHERE s.recipient_guid = r.recipient_id_guid
+                                      AND s.member_id = r.holder_id AND m.group_id = r.signing_group_id
+                                      AND s.hold = r.hold AND s.auth_version = r.auth_version
+                                      AND NOT s.read_only AND s.ended_at IS NULL
+                                      AND s.last_seen_at > $2 AND s.created_at > $3
+                                      AND e.status IN ('sent','delivered'))
+                     FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+                     WHERE r.envelope_id = $1 AND r.holder_id IS NOT NULL
+                       AND r.status IN ('sent','delivered') ORDER BY r.recipient_id",
+                )
+                .bind(envelope.to_string())
+                .bind($stamp(crate::signing::idle_cutoff(now, idle)?))
+                .bind($stamp(now - crate::signing::SIGNING_SESSION_MAX))
+                .fetch_all(&mut *self.tx)
+                .await?;
+                let mut changes = vec![];
+                for (id, old, active) in rows {
+                    if old != active {
+                        sqlx::query(
+                            "UPDATE recipient SET hold_active = $1
+                             WHERE envelope_id = $2 AND recipient_id = $3",
+                        )
+                        .bind(active)
+                        .bind(envelope.to_string())
+                        .bind(id)
+                        .execute(&mut *self.tx)
+                        .await?;
+                        changes.push((u32_from_db(id)?, active));
+                    }
+                }
+                Ok(changes)
+            }
+            async fn freeze_members(
+                &mut self,
+                guid: signxline_core::RecipientIdGuid,
+                members: &[crate::Member],
+            ) -> Result<(), StoreError> {
+                sqlx::query(
+                    "UPDATE recipient SET signing_group_users = $1
+                     WHERE recipient_id_guid = $2 AND signing_group_users IS NULL",
+                )
+                .bind(sqlx::types::Json(members))
+                .bind(guid.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+                Ok(())
+            }
             async fn signing_groups(
                 &mut self,
                 account: AccountId,

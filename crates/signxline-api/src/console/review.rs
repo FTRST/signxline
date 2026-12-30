@@ -604,11 +604,11 @@ pub(super) async fn effects(
 
     let mail = |to: Option<&RecipientRow>, kind: MailKind, when| {
         let host = to.and_then(|r| r.host.as_ref());
-        let (name, email) = match (to, host) {
+        let (name, email): (&str, &str) = match (to, host) {
             (None, _) => (&sender.name, &sender.email),
             // The host is told of the guest's turn, the guest gets the files.
             (_, Some(h)) if kind != MailKind::Completed => (&h.name, &h.email),
-            (Some(r), _) => (&r.name, &r.email),
+            (Some(r), _) => (r.person().name, r.person().email),
         };
         let when = if to.is_some_and(|r| slot == Some(r.recipient_id)) {
             "maybe"
@@ -618,8 +618,8 @@ pub(super) async fn effects(
             when
         };
         MailInfo {
-            name: name.clone(),
-            email: email.clone(),
+            name: name.to_owned(),
+            email: email.to_owned(),
             kind: named(kind),
             when,
         }

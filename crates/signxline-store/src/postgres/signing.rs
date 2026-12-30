@@ -932,29 +932,40 @@ impl SigningTx for PgTx {
         .bind(now + CODE_LOCK)
         .fetch_one(&mut *self.tx)
         .await?;
+        let actor = match grant.member {
+            Some(id) => Some(
+                crate::SigningGroupTx::member(self, id)
+                    .await?
+                    .ok_or_else(|| StoreError::Db("missing code actor".into()))?
+                    .name,
+            ),
+            None => None,
+        };
         sqlx::query(
             "INSERT INTO code_attempt
                 (recipient_guid, number, session_id, code_hash, name, started_at)
-             SELECT recipient_id_guid, $2, $3, access_code_hash, name, $4
+             SELECT recipient_id_guid, $2, $3, access_code_hash, COALESCE($5, name), $4
              FROM recipient WHERE recipient_id_guid = $1",
         )
         .bind(grant.at.guid.to_string())
         .bind(number)
         .bind(grant.session.to_string())
         .bind(now)
+        .bind(actor.as_deref())
         .execute(&mut *self.tx)
         .await?;
         if count >= CODES_BEFORE_LOCK.into() {
             sqlx::query(
                 "INSERT INTO code_lock
                     (recipient_guid, first_number, last_number, auth_version, name, began_at)
-                 SELECT recipient_id_guid, $2, $3, auth_version, name, $4
+                 SELECT recipient_id_guid, $2, $3, auth_version, COALESCE($5, name), $4
                  FROM recipient WHERE recipient_id_guid = $1",
             )
             .bind(grant.at.guid.to_string())
             .bind(number - count + 1)
             .bind(number)
             .bind(now)
+            .bind(actor.as_deref())
             .execute(&mut *self.tx)
             .await?;
         }

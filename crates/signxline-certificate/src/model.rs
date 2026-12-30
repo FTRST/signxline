@@ -25,6 +25,7 @@ pub struct DocumentFacts {
 }
 #[derive(Clone)]
 pub struct Recipient {
+    pub group: Option<String>,
     pub name: String,
     pub email: String,
     pub role: String,

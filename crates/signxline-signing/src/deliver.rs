@@ -523,7 +523,11 @@ async fn send(
     let vars = Vars {
         account: &held.account.name,
         sender: &sender.name,
-        recipient: about.map_or("", |r| &r.name),
+        recipient: match (&held.member, held.mail.kind) {
+            (_, MailKind::Declined) => about.map_or("", |r| r.person().name),
+            (Some(m), _) => &m.name,
+            _ => about.map_or("", |r| r.person().name),
+        },
         subject: &subject,
         body: &body,
         link: link.as_deref(),

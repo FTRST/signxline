@@ -2261,7 +2261,7 @@ pub async fn signer_writer(
         secret_hash,
         at,
     };
-    signxline_api::write::Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
+    signxline_api::write::Writer::recipient(e.a.clone(), e.sender_a.id, grant, row.person())
 }
 
 /// The token of a new link of the recipient.
@@ -2357,6 +2357,8 @@ set_brand_default(lock:&RightsLock,kind:BrandKind,id:Option<BrandId>)->Result<()
 }
 use signxline_store::{Member, MemberId, SigningGroup, SigningGroupId};
 forward_tx! {SigningGroupTx,
+sync_holds(envelope:EnvelopeId,idle:StdDuration,now:OffsetDateTime)->Result<Vec<(u32,bool)>,StoreError>;
+freeze_members(guid:RecipientIdGuid,members:&[Member])->Result<(),StoreError>;
 signing_groups(account:AccountId,with_members:bool)->Result<Vec<SigningGroup>,StoreError>;
 signing_group(account:AccountId,id:SigningGroupId)->Result<Option<SigningGroup>,StoreError>;
 save_signing_group(lock:&RightsLock,g:&SigningGroup)->Result<Option<SigningGroupId>,StoreError>;

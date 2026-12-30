@@ -132,6 +132,9 @@ pub async fn open(
         client_ip,
     };
     record(&mut *tx, &target, &at, action, []).await?;
+    if grant.member.is_some() {
+        crate::signing_groups::holds(&mut *tx, &target, false).await?;
+    }
     commit(tx).await?;
     crate::intake::discard(&state.blobs, &discard).await;
     Ok(Opening::Opened(Box::new(Opened {
@@ -163,6 +166,10 @@ async fn admit(
     now: OffsetDateTime,
 ) -> Result<Vec<BlobMeta>, WriteError> {
     if session.member.is_some() && session.hold.is_none() && session.access_ok {
+        let writer = signer(tx, *grant, false).await?;
+        let mut t = Target::new(state, &writer, grant.at.envelope, None);
+        t.now = now;
+        crate::signing_groups::holds(tx, &t, false).await?;
         let images = write::adopted_images(tx, &grant.at).await?;
         match tx
             .enter_hold(grant, state.session_idle, now)
@@ -218,6 +225,11 @@ async fn resume_session(
         vec![]
     };
     let writer = signer(&mut *tx, grant, session.host).await?;
+    if grant.member.is_some() {
+        let mut t = Target::new(state, &writer, at.envelope, None);
+        t.now = now;
+        crate::signing_groups::holds(&mut *tx, &t, false).await?;
+    }
     commit(tx).await?;
     crate::intake::discard(&state.blobs, &discard).await;
     Ok(writer)
@@ -314,6 +326,7 @@ async fn try_code(
     tx = crate::timers::require_live(tx, state, &grant.at).await?;
     target.stamp();
     let images = if grant.member.is_some() {
+        crate::signing_groups::holds(&mut *tx, &target, false).await?;
         write::adopted_images(&mut *tx, &grant.at).await?
     } else {
         vec![]
@@ -333,6 +346,9 @@ async fn try_code(
         Settled::Wrong { .. } => record(&mut *tx, &target, at, "access_code_failed", []).await?,
         // Recorded by whoever settled it: `settle_lost`, or `settle_removed`.
         Settled::Refused => {}
+    }
+    if grant.member.is_some() {
+        crate::signing_groups::holds(&mut *tx, &target, false).await?;
     }
     if let Settled::Wrong { locks: Some(lock) } = &settled {
         tell_lock(&mut *tx, &target, &grant.at, lock.clone()).await?;
@@ -608,6 +624,9 @@ pub async fn leave(target: &Target<'_>) -> Result<(), WriteError> {
     if ended.await.map_err(store_error)? == Checked::Refused {
         return Err(WriteError::SessionOver);
     }
+    if grant.member.is_some() {
+        crate::signing_groups::holds(&mut *tx, target, true).await?;
+    }
     commit(tx).await
 }
 
@@ -660,6 +679,10 @@ async fn signer(
         )
         .await;
     let row = recipient(&mut *tx, &at).await?;
+    let member = match grant.member {
+        Some(id) => Some(tx.member(id).await.map_err(store_error)?.ok_or_else(gone)?),
+        None => None,
+    };
     let writer = Writer::recipient(
         account.ok_or_else(gone)?,
         envelope
@@ -667,7 +690,7 @@ async fn signer(
             .ok_or_else(gone)?
             .sender_user_id,
         grant,
-        &row.name,
+        member.as_ref().map_or_else(|| row.person(), Into::into),
     );
     Ok(match row.host {
         Some(h) if host => writer.for_audit(Actor::User {

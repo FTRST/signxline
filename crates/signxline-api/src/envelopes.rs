@@ -1709,6 +1709,9 @@ pub async fn get_envelope(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let writer = caller.writer();
+    crate::signing_groups::observe(&mut *tx, &Target::new(&state, &writer, envelope_id, None))
+        .await?;
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
     let policy = tx
         .workflow(caller.account.id, envelope_id)
@@ -1741,7 +1744,7 @@ pub async fn get_envelope(
             crate::tabs::read_all(&mut *tx, &caller, envelope_id, row.kind).await?;
         crate::tabs::embed(recipients, &rows, &tabs, &sources)?;
     }
-    tx.rollback().await.map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
     Ok(Json(response))
 }
 

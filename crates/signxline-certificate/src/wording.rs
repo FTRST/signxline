@@ -56,7 +56,13 @@ pub fn content<'a>(a: &'a Facts, fonts: &Fonts) -> Vec<Block<'a>> {
     for (i, r) in a.recipients.iter().enumerate() {
         v.extend([
             Heading(format!("Recipient {}", i + 1)),
-            Row("Name", r.name.clone()),
+            Row(
+                "Name",
+                match &r.group {
+                    Some(g) => format!("{} for {g}", r.name),
+                    None => r.name.clone(),
+                },
+            ),
             Row(
                 "Email",
                 if r.email.is_empty() {

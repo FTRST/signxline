@@ -22,6 +22,7 @@ fn sample() -> Facts {
             omitted: 3,
         }],
         recipients: vec![Recipient {
+            group: None,
             name: "<b>Tenant</b>".into(),
             email: "tenant@example.invalid".into(),
             role: "Signer".into(),

@@ -18,6 +18,9 @@ use time::Duration;
 
 on_both_databases! {
     protected_download,
+    a_finished_envelope_keeps_the_group,
+    the_certificate_names_signer_and_group,
+    fields_print_the_signer,
     targets_by_kind,
     all_members_at_once,
     each_link_is_its_members,
@@ -47,7 +50,11 @@ async fn make_group(copy: bool, protected: bool) -> (Signing, EnvelopeId, Signin
     if protected {
         r["accessCode"] = json!("right");
     }
-    let tabs = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","required":"false"}]});
+    let tabs = json!({
+        "fullNameTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"80"}],
+        "emailAddressTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"130"}],
+        "textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","required":"false"}]
+    });
     let recipients = if copy {
         r["recipientId"] = json!("2");
         let mut signer = common::signer(1, 1);
@@ -412,4 +419,67 @@ async fn protected_download() {
         .await;
     assert_eq!(ready.body["step"], "ready");
     assert_eq!(file(&s, &page, "combined").await.0, 200);
+}
+
+async fn a_finished_envelope_keeps_the_group() {
+    let (s, e, mut g) = setup(false).await;
+    finish(&s).await;
+    seal(&s, e).await;
+    let path = format!("/envelopes/{e}/recipients");
+    let before = s.rest(Method::GET, &path, &Value::Null).await;
+    assert_eq!(
+        before["signers"][0]["signingGroupUsers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    g.name = "New team".to_owned();
+    for action in ["rename", "empty", "delete"] {
+        let mut tx = s.env.store.begin().await.unwrap();
+        let lock = tx.change_rights(s.env.a.id).await.unwrap();
+        if action == "delete" {
+            assert!(tx.delete_signing_group(&lock, g.id).await.unwrap());
+        } else {
+            if action == "empty" {
+                g.members.clear();
+            }
+            tx.save_signing_group(&lock, &g).await.unwrap().unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(s.rest(Method::GET, &path, &Value::Null).await, before);
+    }
+}
+
+async fn printed() -> (Vec<String>, String, String) {
+    let (s, e, _) = setup(false).await;
+    finish(&s).await;
+    let rows = s.recipients(e).await;
+    let signer = rows[0].person();
+    let mails = seal(&s, e).await;
+    let m = mails.iter().find(|m| m.to == signer.email).unwrap();
+    let page = open(&s, m).await;
+    let (status, bytes) = file(&s, &page, "combined").await;
+    assert_eq!(status, 200);
+    let pages = signxline_pdf::Document::open(bytes)
+        .unwrap()
+        .text()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.glyphs.into_iter().map(|g| g.text).collect())
+        .collect();
+    (pages, signer.name.to_owned(), signer.email.to_owned())
+}
+async fn the_certificate_names_signer_and_group() {
+    let (pages, name, email) = printed().await;
+    let cert = pages[1..].concat();
+    assert!(cert.contains(&format!("{name} for Team")), "{cert}");
+    assert!(cert.contains(&email));
+}
+async fn fields_print_the_signer() {
+    let (pages, name, email) = printed().await;
+    assert!(
+        pages[0].contains(&name) && pages[0].contains(&email),
+        "{pages:?}"
+    );
 }

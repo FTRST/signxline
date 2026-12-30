@@ -721,7 +721,8 @@ async fn browse(ctx: &mut Context<'_>, input: ListQuery) -> Result<Listing, ApiE
         },
     )
     .await?;
-    let account = auth.account.ok_or(ApiError::UserLacksPermissions)?.id;
+    let own = auth.account.ok_or(ApiError::UserLacksPermissions)?;
+    let account = own.id;
     let mut filter =
         crate::list::common_filter(input.from.as_deref(), input.to.as_deref(), None, None, None)?;
     if let Some(status) = input.status {
@@ -746,6 +747,16 @@ async fn browse(ctx: &mut Context<'_>, input: ListQuery) -> Result<Listing, ApiE
     let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
     let mut people = std::collections::HashMap::<_, Vec<String>>::new();
     if !ids.is_empty() {
+        let writer = crate::write::Writer::user(own, auth.viewer, String::new());
+        let mut ordered = ids.clone();
+        ordered.sort_unstable();
+        for id in ordered {
+            crate::signing_groups::observe(
+                ctx.tx,
+                &crate::write::Target::new(ctx.state, &writer, id, None),
+            )
+            .await?;
+        }
         for (id, name) in ctx
             .tx
             .next_people(account, &auth.viewer, &ids)

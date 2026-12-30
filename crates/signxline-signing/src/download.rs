@@ -228,7 +228,16 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     );
                 }
             }
-            Writer::recipient(account, e.sender_user_id, grant, &r.name)
+            let actor = match member {
+                Some(id) => Some(tx.member(id).await.map_err(fault)?.ok_or(gone.clone())?),
+                None => None,
+            };
+            Writer::recipient(
+                account,
+                e.sender_user_id,
+                grant,
+                actor.as_ref().map_or_else(|| r.person(), Into::into),
+            )
         }
     };
     let page = if let Some(c) = challenge {

@@ -77,8 +77,8 @@ pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
     let person = |row: &signxline_store::RecipientRow| Person {
         id: row.recipient_id.to_string(),
         kind: row.kind.into(),
-        name: row.name.clone(),
-        email: row.email.clone(),
+        name: row.person().name.to_owned(),
+        email: row.person().email.to_owned(),
         order: row.routing_order,
         embedded: row.client_user_id.is_some(),
         eligible: row.kind == RecipientKind::Signer,

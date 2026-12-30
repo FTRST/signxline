@@ -297,12 +297,22 @@ pub struct GroupPlace {
     pub name: String,
     pub hold: u32,
     pub holder: Option<crate::Member>,
+    /// Whether the last check found a session that still counts.
+    pub active: bool,
     pub members: Option<Vec<crate::Member>>,
 }
 
 pub struct Person<'a> {
     pub name: &'a str,
     pub email: &'a str,
+}
+impl<'a> From<&'a crate::Member> for Person<'a> {
+    fn from(m: &'a crate::Member) -> Self {
+        Self {
+            name: &m.name,
+            email: &m.email,
+        }
+    }
 }
 impl RecipientRow {
     pub fn group_id(&self) -> Option<crate::SigningGroupId> {
@@ -320,12 +330,15 @@ impl RecipientRow {
 
     pub fn person(&self) -> Person<'_> {
         if self.kind != RecipientKind::CarbonCopy
-            && let Some(holder) = self.group.as_ref().and_then(|g| g.holder.as_ref())
+            && let Some(group) = &self.group
+            && (group.active
+                || matches!(
+                    self.status,
+                    RecipientStatus::Completed | RecipientStatus::Declined
+                ))
+            && let Some(holder) = &group.holder
         {
-            return Person {
-                name: &holder.name,
-                email: &holder.email,
-            };
+            return holder.into();
         }
         Person {
             name: &self.name,

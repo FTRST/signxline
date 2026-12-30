@@ -11,8 +11,8 @@
 //!
 //! **Message.** signxline's own wording, built only from the action and
 //! its details (`message`). The details name recipients, documents and
-//! custom fields by ID only, so the message cannot carry a name, an email
-//! address, a document's name or a void reason. Those of `view_created` also
+//! custom fields by ID. Sending to a group also records its name.
+//! The details of `view_created`
 //! say, in the caller's own words, how the caller authenticated the recipient.
 //!
 //! **The chain is checked on every read.** A chain that
@@ -80,6 +80,10 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "add_recipient" => "Recipient added",
         "change_recipient" => "Recipient changed",
         "remove_recipient" => "Recipient removed",
+        "sent_to_group" => "Sent to signing group",
+        "hold_taken" => "Member took the envelope",
+        "hold_released" => "Member gave back the envelope",
+        "hold_lapsed" => "Signing group hold lapsed",
         "delivered" => "Recipient delivered",
         // The core's `Finalize` completes the envelope, and names nobody.
         "files_sealed" => "Files sealed",
@@ -215,6 +219,12 @@ async fn read_events(
     .await
     .map_err(store_error)?
     .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let writer = caller.writer();
+    crate::signing_groups::observe(
+        &mut *tx,
+        &crate::write::Target::new(state, &writer, envelope_id, None),
+    )
+    .await?;
     let rows = tx
         .audit_events(
             account,
@@ -224,7 +234,7 @@ async fn read_events(
         )
         .await
         .map_err(store_error)?;
-    tx.rollback().await.map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
     Ok(rows)
 }
 

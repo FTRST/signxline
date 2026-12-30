@@ -36,6 +36,7 @@ CREATE TABLE signing_group_member (
 ALTER TABLE recipient ADD COLUMN signing_group_id BIGINT;
 ALTER TABLE recipient ADD COLUMN signing_group_name TEXT;
 ALTER TABLE recipient ADD COLUMN hold BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE recipient ADD COLUMN hold_active BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE recipient ADD COLUMN holder_id TEXT;
 ALTER TABLE recipient ADD COLUMN holder_name TEXT;
 ALTER TABLE recipient ADD COLUMN holder_email TEXT;

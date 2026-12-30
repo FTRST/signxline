@@ -112,6 +112,9 @@ pub async fn record_mail(
         now,
         client_ip: None,
     };
+    if mail.envelope.status.is_open() {
+        crate::signing_groups::holds(tx, &target, false).await?;
+    }
     let event = (audit_effect(action, details), mail.envelope.status);
     append_audit(tx, &target, vec![event]).await
 }

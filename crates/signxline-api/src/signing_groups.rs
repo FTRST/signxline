@@ -10,6 +10,7 @@ use crate::{
     names,
     state::ApiState,
     users::{BAD, Options, entries, failure, number},
+    write::{Target, append_audit, audit_effect},
 };
 use ApiError::{
     InvalidRequestParameter as Invalid, ResourceNotFound as Missing, UserLacksPermissions as Denied,
@@ -20,17 +21,20 @@ use axum::{
     http::StatusCode,
 };
 use serde_json::{Value, json};
-use signxline_core::email::email_is_valid;
+use signxline_core::{email::email_is_valid, envelope::EnvelopeStatus};
 use signxline_store::{
     AccountChange, Member, MemberId, RightsLock, SigningGroup as Group, SigningGroupId as Id, Tx,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 const SHARED: &str = "sharedSigningGroup";
 const LIMIT: usize = 50;
 
-fn show_user(m: &Member) -> Value {
+pub(crate) fn show_user(m: &Member) -> Value {
     json!({"email":m.email,"userName":m.name})
 }
 fn show(g: &Group, users: bool) -> Result<Value, ApiError> {
@@ -432,6 +436,112 @@ pub(crate) fn unique<'a>(
         {
             return Err(bad_group("The group occurs twice at one routing order."));
         }
+    }
+    Ok(())
+}
+
+/// The envelope is locked. A second tab neither takes nor releases a hold.
+pub(crate) async fn holds(tx: &mut dyn Tx, t: &Target<'_>, release: bool) -> Result<(), ApiError> {
+    let changes = tx
+        .sync_holds(t.envelope_id, t.state.session_idle, t.now)
+        .await
+        .map_err(store_error)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let status = tx
+        .get_envelope(t.account().id, t.envelope_id, &t.viewer(), t.kind)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| t.missing())?
+        .status;
+    let system = t.writer.for_audit(signxline_core::audit::Actor::System);
+    let lapse = Target {
+        writer: &system,
+        client_ip: None,
+        ..*t
+    };
+    for (id, taken) in changes {
+        let released = release && t.writer.signer().is_some_and(|g| g.at.recipient == id);
+        let action = if taken {
+            "hold_taken"
+        } else if released {
+            "hold_released"
+        } else {
+            "hold_lapsed"
+        };
+        let target = if taken || released { t } else { &lapse };
+        let details = BTreeMap::from([("recipient_id".into(), id.to_string())]);
+        append_audit(tx, target, vec![(audit_effect(action, details), status)]).await?;
+    }
+    Ok(())
+}
+
+/// Only an envelope with an outstanding hold needs a lock on a read.
+pub(crate) async fn observe(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(), ApiError> {
+    if t.kind == signxline_store::EnvelopeKind::Envelope
+        && tx
+            .recipients(t.account().id, &t.viewer(), t.envelope_id, t.kind)
+            .await
+            .map_err(store_error)?
+            .iter()
+            .any(|r| {
+                r.group.as_ref().is_some_and(|g| g.active)
+                    && matches!(
+                        r.status,
+                        signxline_core::envelope::RecipientStatus::Sent
+                            | signxline_core::envelope::RecipientStatus::Delivered
+                    )
+            })
+        && tx
+            .lock_envelope(t.account().id, &t.viewer(), t.envelope_id, t.kind)
+            .await
+            .map_err(store_error)?
+    {
+        holds(tx, t, false).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn freeze(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(), ApiError> {
+    for row in tx
+        .recipients(t.account().id, &t.viewer(), t.envelope_id, t.kind)
+        .await
+        .map_err(store_error)?
+    {
+        if let Some(id) = row.group_id() {
+            let mut members = tx.mail_members(id, None).await.map_err(store_error)?;
+            members.sort_by_cached_key(|m| m.email.to_ascii_lowercase());
+            tx.freeze_members(row.recipient_id_guid, &members)
+                .await
+                .map_err(store_error)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn sent(
+    tx: &mut dyn Tx,
+    t: &Target<'_>,
+    status: EnvelopeStatus,
+) -> Result<(), ApiError> {
+    let mut events = vec![];
+    for row in tx
+        .recipients(t.account().id, &t.viewer(), t.envelope_id, t.kind)
+        .await
+        .map_err(store_error)?
+    {
+        if let Some(g) = row.group {
+            let details = BTreeMap::from([
+                ("recipient_id".into(), row.recipient_id.to_string()),
+                ("signing_group_id".into(), g.id.0.to_string()),
+                ("signing_group_name".into(), g.name),
+            ]);
+            events.push((audit_effect("sent_to_group", details), status));
+        }
+    }
+    if !events.is_empty() {
+        append_audit(tx, t, events).await?
     }
     Ok(())
 }

@@ -931,7 +931,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
@@ -1065,7 +1065,12 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
                     }),
                     None => None,
                 },
-                ..Default::default()
+                active: r.try_get("hold_active")?,
+                members: r
+                    .try_get::<Option<sqlx::types::Json<Vec<crate::Member>>>, _>(
+                        "signing_group_users",
+                    )?
+                    .map(|m| m.0),
             }),
             None => None,
         },
@@ -3306,7 +3311,7 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError> {
-        bind_visible(
+        let mut rows = bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {RECIPIENT_COLUMNS}
                  FROM recipient r JOIN envelope e ON e.id = r.envelope_id
@@ -3322,7 +3327,15 @@ impl Tx for SqliteTx {
         .await?
         .iter()
         .map(recipient_row)
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut rows {
+            if let Some(g) = &mut row.group
+                && g.members.is_none()
+            {
+                g.members = Some(self.group_members(g.id, false).await?);
+            }
+        }
+        Ok(rows)
     }
 
     async fn insert_recipient(
@@ -3409,6 +3422,7 @@ impl Tx for SqliteTx {
                 host_user_id = new.host_user_id, host_name = new.host_name,
                 host_email = new.host_email, role_name = new.role_name,
                 template_required = new.template_required, signing_group_id=new.signing_group_id, signing_group_name=new.signing_group_name,
+                    hold_active = hold_active AND (recipient.signing_group_id IS new.signing_group_id),
                     holder_id = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_id END,
                     holder_name = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_name END,
                     holder_email = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_email END,
@@ -4073,7 +4087,7 @@ impl Tx for SqliteTx {
         ids: &[EnvelopeId],
     ) -> Result<Vec<(EnvelopeId, String)>, StoreError> {
         let mut q = QueryBuilder::<Sqlite>::new(
-            "SELECT e.id, r.name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
+            "SELECT e.id, CASE WHEN r.hold_active THEN r.holder_name ELSE r.name END AS name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
              WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
              AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
              AND e.kind = 'envelope' AND e.account_id = ",
@@ -5354,4 +5368,4 @@ crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);
 crate::brands::brand_tx!(SqliteTx);
 
 crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);
-crate::signing_groups::signing_group_tx!(SqliteTx, "", "");
+crate::signing_groups::signing_group_tx!(SqliteTx, "", "", millis);

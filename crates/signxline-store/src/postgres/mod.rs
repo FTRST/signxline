@@ -871,7 +871,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
@@ -1022,7 +1022,12 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
                     }),
                     None => None,
                 },
-                ..Default::default()
+                active: r.try_get("hold_active")?,
+                members: r
+                    .try_get::<Option<sqlx::types::Json<Vec<crate::Member>>>, _>(
+                        "signing_group_users",
+                    )?
+                    .map(|m| m.0),
             }),
             None => None,
         },
@@ -3321,7 +3326,7 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError> {
-        visible_query(
+        let mut rows = visible_query(
             format!(
                 "SELECT {RECIPIENT_COLUMNS}
                  FROM recipient r JOIN envelope e ON e.id = r.envelope_id
@@ -3337,7 +3342,15 @@ impl Tx for PgTx {
         .await?
         .iter()
         .map(recipient_row)
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut rows {
+            if let Some(g) = &mut row.group
+                && g.members.is_none()
+            {
+                g.members = Some(self.group_members(g.id, false).await?);
+            }
+        }
+        Ok(rows)
     }
 
     async fn insert_recipient(
@@ -3433,6 +3446,7 @@ impl Tx for PgTx {
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
                     host_user_id = $27, host_name = $28, host_email = $29, role_name = $30,
                     template_required = $31, signing_group_id=$32, signing_group_name=$33,
+                    hold_active = hold_active AND (signing_group_id IS NOT DISTINCT FROM $32),
                     holder_id = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_id END,
                     holder_name = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_name END,
                     holder_email = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_email END,
@@ -4145,7 +4159,7 @@ impl Tx for PgTx {
         ids: &[EnvelopeId],
     ) -> Result<Vec<(EnvelopeId, String)>, StoreError> {
         let mut q = QueryBuilder::<Postgres>::new(
-            "SELECT e.id, r.name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
+            "SELECT e.id, CASE WHEN r.hold_active THEN r.holder_name ELSE r.name END AS name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
              WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
              AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
              AND e.kind = 'envelope' AND e.account_id = ",
@@ -5489,4 +5503,4 @@ crate::directory::directory_tx!(PgTx, Postgres, |at| at, false);
 crate::brands::brand_tx!(PgTx);
 
 crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);
-crate::signing_groups::signing_group_tx!(PgTx, " FOR SHARE", " FOR UPDATE");
+crate::signing_groups::signing_group_tx!(PgTx, " FOR SHARE", " FOR UPDATE", std::convert::identity);

@@ -3244,11 +3244,27 @@ async fn a_signer_without_a_session_writes_nothing() {
     let mut wrong = signer_writer(&e, id, 1).await;
     let mut changed = wrong.signer().unwrap();
     changed.secret_hash = [8; 32];
-    wrong = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    wrong = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let mut another = signer_writer(&e, id, 1).await;
     let mut changed = another.signer().unwrap();
     changed.at.recipient = 2;
-    another = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    another = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let elsewhere = signer_writer(&e, other, 1).await;
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
@@ -3614,15 +3630,39 @@ async fn a_signer_reads_with_their_session() {
     let mut disguised = signer_writer(&e, other, 1).await;
     let mut changed = disguised.signer().unwrap();
     changed.at.envelope = id;
-    disguised = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    disguised = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let mut wrong = signer_writer(&e, id, 1).await;
     let mut changed = wrong.signer().unwrap();
     changed.secret_hash = [8; 32];
-    wrong = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    wrong = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let mut second = signer_writer(&e, id, 1).await;
     let mut changed = second.signer().unwrap();
     changed.at.guid = read_recipients(&e, id).await[1].recipient_id_guid;
-    second = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    second = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
     let grant = ended.signer().unwrap();
