@@ -100,6 +100,7 @@ pub fn router(state: Arc<SigningState>) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), with_way_back));
     let api = Router::new()
         .route("/signing/api/download/open", post(crate::download::open))
+        .route("/signing/api/download/logo", get(crate::download::logo))
         .route("/signing/api/download/code", post(crate::download::code))
         .route("/signing/api/download/phone", post(crate::download::phone))
         .route(

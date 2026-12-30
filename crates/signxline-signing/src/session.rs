@@ -186,8 +186,12 @@ impl Visit {
                 } else {
                     Step::Phone
                 };
+                let mut phone = c.clone();
+                if phone.unavailable {
+                    phone.sender_name = Some(self.sender(state).await?.name);
+                }
                 return Ok(State {
-                    phone: Some(c.clone()),
+                    phone: Some(phone),
                     ..only(step)
                 });
             }
@@ -593,14 +597,24 @@ pub(crate) async fn logo(
     Shared(state): Shared<Arc<SigningState>>,
     visit: Visit,
 ) -> Result<Response, SigningError> {
-    if visit.needs_phone() {
-        return Err(SigningError::WrongStep);
-    }
-    let Some(image) = visit.brand.as_ref().and_then(|b| b.logos[0].as_ref()) else {
+    brand_logo(
+        &state,
+        &visit.writer,
+        visit.brand.as_ref().and_then(|b| b.logos[0].as_ref()),
+    )
+    .await
+}
+
+pub(crate) async fn brand_logo(
+    state: &SigningState,
+    writer: &Writer,
+    image: Option<&signxline_store::Logo>,
+) -> Result<Response, SigningError> {
+    let Some(image) = image else {
         return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
     };
-    let account = visit.writer.account();
-    let mut tx = member_tx(&state, &visit.writer).await?;
+    let account = writer.account();
+    let mut tx = member_tx(state, writer).await?;
     let meta = tx
         .get_blob_meta(account.id, image.blob)
         .await

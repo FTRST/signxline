@@ -2,7 +2,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue";
 
-import type { Step } from "./api.ts";
+import { phone, type Step } from "./api.ts";
+import Phone from "./screens/Phone.vue";
+import Deadline from "./parts/Deadline.vue";
 import Announcer from "./parts/Announcer.vue";
 import DeclineDialog from "./parts/DeclineDialog.vue";
 import HelpDialog from "./parts/HelpDialog.vue";
@@ -19,7 +21,7 @@ import Problem from "./screens/Problem.vue";
 import { useSession } from "./session.ts";
 import { problemText, t } from "./strings.ts";
 
-const { state, busy, live, start, leave, draft } = useSession();
+const { state, run, busy, live, start, leave, draft } = useSession();
 
 const screens: Partial<Record<Step, Component>> = {
   held: Held,
@@ -79,7 +81,10 @@ start();
       <p>{{ t("wait") }}</p>
     </template>
     <Documents v-else-if="state.step === 'fields' || state.step === 'read_only'" ref="documents" :key="state.step" />
+    <Phone v-else-if="state.step === 'phone' || state.step === 'phone_code'"
+      :page="state" :busy="busy" :request="body => run(() => phone(body))" />
     <component :is="screens[state.step] ?? Ended" v-else :key="state.step" />
+    <Deadline :retry="state.retryAt" :lock="state.lockedUntil" />
     <div v-if="canLeave" class="others" role="group" :aria-label="t('actions')">
       <button type="button" class="quiet" :aria-disabled="busy" @click="finishLater">{{ t("later") }}</button>
       <button type="button" class="quiet" @click="dialog = 'decline'">{{ t("decline") }}</button>

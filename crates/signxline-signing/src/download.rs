@@ -55,11 +55,19 @@ fn key(s: &SigningState, h: &HeaderMap) -> Result<[u8; 32], Error> {
 }
 
 #[derive(Serialize)]
+pub(crate) struct PhonePage {
+    #[serde(flatten)]
+    challenge: signxline_api::entry::phone::Challenge,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brand: Option<crate::state::PageBrand>,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub(crate) enum Page {
     AccessCode,
-    Phone(signxline_api::entry::phone::Challenge),
-    PhoneCode(signxline_api::entry::phone::Challenge),
+    Phone(Box<PhonePage>),
+    PhoneCode(Box<PhonePage>),
     #[serde(rename = "locked")]
     PhoneLock {
         #[serde(rename = "lockedUntil")]
@@ -81,6 +89,7 @@ struct Visit {
     session: DownloadSession,
     writer: Writer,
     page: Page,
+    logo: Option<signxline_store::Logo>,
 }
 
 async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Result<Visit, Error> {
@@ -167,6 +176,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         return Err(gone);
     }
     let mut challenge = None;
+    let mut logo = None;
     let member = session.target.member();
     let writer = match &mut session.target {
         DownloadTarget::Sender { user, address } => {
@@ -248,8 +258,15 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                 if own {
                     return Err(gone);
                 }
-                let c =
+                let mut c =
                     signxline_api::entry::phone::challenge(&mut *tx, &s.api, &grant, check).await?;
+                if c.unavailable {
+                    c.sender_name = tx
+                        .get_user(e.sender_user_id)
+                        .await
+                        .map_err(fault)?
+                        .map(|u| u.name);
+                }
                 challenge = Some(if let Some(until) = &c.locked_until {
                     let redirect = if let Some(key) = e.brand {
                         tx.brand(a, key).await.map_err(fault)?.and_then(|b| {
@@ -264,10 +281,24 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                         locked_until: until.clone(),
                         redirect,
                     }
-                } else if c.expires_at.is_some() {
-                    Page::PhoneCode(c)
                 } else {
-                    Page::Phone(c)
+                    let brand = if let Some(key) = e.brand {
+                        tx.brand(a, key).await.map_err(fault)?.map(|b| {
+                            logo = b.logos[0].clone();
+                            crate::brand::page(&b, &account.name, false)
+                        })
+                    } else {
+                        None
+                    };
+                    let page = Box::new(PhonePage {
+                        challenge: c,
+                        brand,
+                    });
+                    if page.challenge.expires_at.is_some() {
+                        Page::PhoneCode(page)
+                    } else {
+                        Page::Phone(page)
+                    }
                 });
             }
             let actor = match member {
@@ -323,6 +354,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         session,
         writer,
         page,
+        logo,
     })
 }
 
@@ -341,13 +373,43 @@ pub(crate) async fn open(
         Some(random::hash(body.token.expose())),
     )
     .await?;
-    Ok(([(header::SET_COOKIE, cookie(&s, &secret))], Json(v.page)).into_response())
+    Ok((
+        [
+            (header::SET_COOKIE, cookie(&s, &secret)),
+            (
+                header::HeaderName::from_static("x-download-session"),
+                marker(&v.session.hash),
+            ),
+        ],
+        Json(v.page),
+    )
+        .into_response())
+}
+
+// A reload can tell if another link has replaced the cookie.
+fn marker(hash: &[u8; 32]) -> String {
+    let digest = random::hash(&format!("download page {hash:?}"));
+    Uuid::from_bytes(std::array::from_fn(|i| digest[i])).to_string()
+}
+
+pub(crate) async fn logo(
+    State(s): State<Arc<SigningState>>,
+    h: HeaderMap,
+) -> Result<Response, Error> {
+    let v = visit(&s, key(&s, &h)?, None).await?;
+    crate::session::brand_logo(&s, &v.writer, v.logo.as_ref()).await
 }
 pub(crate) async fn look(
     State(s): State<Arc<SigningState>>,
     h: HeaderMap,
 ) -> Result<Json<Page>, Error> {
-    Ok(Json(visit(&s, key(&s, &h)?, None).await?.page))
+    let hash = key(&s, &h)?;
+    if let Some(id) = h.get("x-download-session")
+        && id != marker(&hash).as_str()
+    {
+        return Err(Error::SessionOver);
+    }
+    Ok(Json(visit(&s, hash, None).await?.page))
 }
 pub(crate) async fn code(
     State(s): State<Arc<SigningState>>,

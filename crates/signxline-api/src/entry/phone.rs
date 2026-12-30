@@ -33,7 +33,13 @@ pub enum Request {
 pub struct Challenge {
     numbers: Vec<String>,
     calls: bool,
-    unavailable: bool,
+    pub unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    way: Option<String>,
     refused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_at: Option<String>,
@@ -97,6 +103,11 @@ pub async fn challenge(
             .collect::<Result<_, _>>()?,
         calls: calls(state, check),
         unavailable,
+        sender_name: None,
+        index: c
+            .as_ref()
+            .and_then(|c| check.numbers.iter().position(|n| n == &c.number)),
+        way: c.as_ref().map(|c| c.way.clone()),
         refused: c.as_ref().is_some_and(|c| c.status == "refused"),
         expires_at: c
             .filter(|c| c.encrypted.is_some() && !unavailable)

@@ -164,12 +164,18 @@ async fn barred(s: &Signing, b: &Browser, download: bool) {
                     Some(&json!({"code":"x"})),
                 )
                 .await;
+            // Like the access code screen, the phone screens show the brand.
+            // This account has no logo, so the route answers 404, not wrong_step.
+            if tail == "/logo" && method == Method::GET {
+                assert_eq!(a.status, 404);
+                continue;
+            }
             assert_eq!(a.error(), "wrong_step", "{method} {path} {a:?}");
             count += 1;
         }
         assert!(found, "uncovered {path}");
     }
-    assert!(count >= if download { 2 } else { 16 });
+    assert!(count >= if download { 2 } else { 15 });
 }
 async fn every_route_before_the_proof() {
     let c = setup(person()).await;
@@ -200,6 +206,9 @@ async fn every_route_before_the_proof() {
     assert_eq!(check(s, &c.b, "000000").await.body["step"], "phone");
     barred(s, &c.b, false).await;
     ask(s, &c.b).await;
+    let live = s.look(&c.b).await.body;
+    assert_eq!(live["index"], 0);
+    assert_eq!(live["way"], "text");
     barred(s, &c.b, false).await;
 }
 async fn a_used_code_is_used() {
@@ -391,7 +400,14 @@ async fn provider_gone() {
     });
     s.http = signxline_signing::router(s.state.clone());
     assert_eq!(s.look(&c.b).await.body["step"], "overview");
-    assert_eq!(s.look(&b).await.body["unavailable"], true);
+    let page = s.look(&b).await.body;
+    assert_eq!(page["unavailable"], true);
+    assert!(
+        page["senderName"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    );
+    assert!(page.get("sender").is_none());
     assert_eq!(ask(&s, &b).await.body["unavailable"], true);
     assert!(jobs(&s).await.is_empty());
 }
@@ -532,6 +548,22 @@ async fn downloads_ask_too() {
     let opened = open().await;
     assert_eq!(opened.body["step"], "access_code");
     let cookie = opened.cookie();
+    let marker = opened.headers["x-download-session"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let resume = async |id: &str| {
+        s.request(
+            axum::http::Request::get("/signing/api/download")
+                .header("host", common::HOST)
+                .header("cookie", &cookie)
+                .header("x-download-session", id)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+    };
+    assert_eq!(resume("another").await.status, 401);
     let request = async |path: &str, body: Value| {
         s.page(
             Method::POST,
@@ -561,6 +593,7 @@ async fn downloads_ask_too() {
         .page(Method::GET, "/signing/api/download", Some(&cookie), None)
         .await;
     assert_eq!(page.body["step"], "phone_code");
+    assert_eq!(resume(&marker).await.body, page.body);
     assert!(page.body.get("documents").is_none());
     barred(s, &b, true).await;
     run(&s.state.api, &job(s).await).await.unwrap();

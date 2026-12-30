@@ -122,7 +122,7 @@ test("a guest signs on the device of a host", async ({ page, server }) => {
 
 for (const width of [320, 390, 768, 1280]) {
   for (const colorScheme of ["light", "dark"] as const) {
-    test(`brand at ${width} in ${colorScheme} mode`, async ({ page, server }) => {
+    test(`brand and phone at ${width} in ${colorScheme} mode`, async ({ page, server }) => {
       await page.setViewportSize({ width, height: 844 });
       await page.emulateMedia({ colorScheme });
       const { brands } = await server.call("POST", "/brands", {
@@ -142,6 +142,16 @@ for (const width of [320, 390, 768, 1280]) {
       await expect(page.locator(".top")).toHaveCSS("background-color", "rgb(17, 34, 51)");
       await expect(button(page, "I agree")).toHaveCSS("background-color", "rgb(255, 238, 221)");
       await expect(page.getByRole("link", { name: "About us" })).toBeVisible();
+      await audit(page);
+
+      await page.goto(await (await server.send({ brandId, phone: true })).mail());
+      await expect(page.locator(".top img")).toHaveJSProperty("naturalWidth", 1);
+      await expect(button(page, "Text me")).toHaveCSS("background-color", "rgb(255, 238, 221)");
+      await expect(page.getByRole("link", { name: "About us" })).toHaveCount(0);
+      await audit(page);
+      await button(page, "Text me").click();
+      await expect(page.getByLabel("Six-digit code")).toBeVisible();
+      await expect(page.locator(".top img")).toHaveJSProperty("naturalWidth", 1);
       await audit(page);
     });
   }

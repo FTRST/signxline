@@ -11,7 +11,7 @@ export interface Brand {
   links?: { aboutDocusign?: Link; closeButton?: Link };
 }
 
-export function useBrand(brand: () => Brand | undefined) {
+export function useBrand(brand: () => Brand | undefined, urlForLogo = logoUrl) {
   watchEffect(cleanup => {
     const b = brand();
     if (!b) return;
@@ -25,7 +25,7 @@ export function useBrand(brand: () => Brand | undefined) {
   });
 
   const logo = ref("");
-  watch(() => brand()?.logo ? logoUrl() : "", async (url, _, cleanup) => {
+  watch(() => brand()?.logo ? urlForLogo() : "", async (url, _, cleanup) => {
     logo.value = "";
     if (!url) return;
     const controller = new AbortController();
