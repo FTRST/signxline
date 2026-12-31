@@ -19,6 +19,7 @@ email:
   host: mail.example.org
   tls: implicit
   from: sign@example.org
+abuse_url: mailto:abuse@example.org
 quotas:
   api_calls_per_hour: 1000
   api_calls_per_30_seconds: 30
@@ -124,6 +125,8 @@ resets on restart.
 
 ## Abuse checklist
 
+- Set `abuse_url` to an https page or a `mailto:` address that somebody reads. It adds
+  the link "Report abuse" to mails to recipients and to the help of the signing page.
 - Test sign-up mail and the reporting channel before advertising the link.
 - Start with low daily sign-up and sending limits. Watch for sudden rises.
 - Review reports against account IDs. Suspend promptly and check pending

@@ -4251,3 +4251,72 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   Check again at send time. Disabling either leaves sent envelopes alone.
 - Show delivery, numbers and checks in the console and mark texts in the
   review. Edits preserve those fields. Set them through the API.
+
+## D-0360: Sign-up
+
+- **Basis:** Our choice. The published API has no sign-up of a stranger.
+- **Decision:** Off unless the operator turns it on, which needs mail, a public
+  address and limits for new accounts. The person proves the address with a link
+  that works once and for one day, then names the account and gets the profile
+  DS Admin. A login provider can take the place of the password if it has verified
+  the same address.
+- The page answers the same for every address. Only the mail tells its owner
+  whether there is a user already. A worker looks that up after the answer.
+- At most five requests an hour from one client in each process, three mails a day to one
+  address, and 100 accounts a day for the server. The last number can be changed.
+
+## D-0361: Limits of an account
+
+- **Basis:** The published code `ENVELOPE_ALLOWANCE_EXCEEDED` and the billing
+  fields of `accountInformation`. What counts, and when, is our choice.
+- **Decision:** An envelope counts once, when its first recipient is sent to, in the
+  calendar month (UTC). Its recipients count for that day. A schedule or a hold doesn't
+  count yet; a voided or deleted envelope stays counted. Recipients added later
+  count but are never refused.
+- What was sent goes on. No signer ever meets a limit. A timed send that is over
+  the limit becomes a draft again, and the sender gets a mail.
+- Active and invited members count as users, all stored files as storage. A missing
+  value is no limit and `0` allows nothing. An account's own value goes before the server's.
+- The billing fields appear only for an account with a limit or a suspension.
+
+## D-0362: Limits of API calls
+
+- **Basis:** The published headers `X-RateLimit-*` and `X-BurstLimit-*` and the two
+  `APIINVOCATION_LIMIT_EXCEEDED` codes. The status `429` follows RFC 6585.
+- **Decision:** Count the calls of members in fixed windows of a clock hour and of 30 seconds,
+  in each process (as D-0128). Send the headers only to accounts with such a limit, on
+  every answer. A refusal adds `Retry-After`. Calls of other people don't count.
+
+## D-0363: Suspended accounts
+
+- **Basis:** The published fields `suspensionStatus` and `envelopeSendingBlocked`.
+  The values and the effects are our choice.
+- **Decision:** `sending` refuses first sends and new members. `all` also refuses every
+  change by members, stops the signing pages and links, and ends mails, texts,
+  calls and webhooks as not sent, with the reason in the history. Members can still
+  read and download. Expiry and sealing go on.
+- Each request, action and delivery asks again, so open pages stop too. Links
+  work again after `resume`. Nothing is sent again by itself.
+- Members and signers aren't told the operator's reason.
+
+## D-0364: Master key in a KMS
+
+- **Basis:** The public documentation of Vault's Transit engine and of AWS KMS.
+- **Decision:** The KMS wraps the master key and binds it to its purpose and ID.
+  The server asks it only at the start. Stored documents and account keys don't
+  change, neither when wrapping nor after a rotation at the KMS.
+- Taking away the access works from the next start on. Without the KMS key and without a
+  plain backup, all documents are lost; the guide says so first.
+
+## D-0365: Use of each account
+
+- **Basis:** Our choice.
+- **Decision:** `/metrics/accounts` has a path of its own, since not every operator
+  wants a series for each account. It names accounts by ID only. The numbers of the database
+  are read at most once a minute, and a failed read is an error, not an old number.
+
+## D-0366: Codes of our own
+
+- **Basis:** The published lists name no code for these cases.
+- **Decision:** `USER_LIMIT_EXCEEDED` and `STORAGE_LIMIT_EXCEEDED` with `400`, and
+  `ACCOUNT_SUSPENDED` with `403`. In a list of users, each refused one gets its code.

@@ -35,35 +35,35 @@
 tells which limit is over or counts, once for each envelope), `usage`, `stored_bytes`, `suspension`, `set_suspension`,
 and the sign-up and day rows
 
-- [ ] Tests for each method, backfill, two sends at once on PostgreSQL, isolation; then the code
+- [x] Tests for each method, backfill, two sends at once on PostgreSQL, isolation; then the code
 
 ### Task 2: Quotas and suspension in the API
 
 **Files:** `crates/signxline-api/src/` (`limits.rs` new; `write`, `envelopes`, `bulk`, `timers`, `users`, `invitations`, `documents`, `brands`, `console/upload`, `account`, `guard`, `entry`), `crates/signxline-signing/src/{routes,deliver}.rs`, `crates/signxline-connect/src/deliver.rs`, `crates/signxline-oauth/src/activate.rs` and `oidc/callback.rs`, `apps/signxline/src/{config,cli,admin,worker}.rs`
 
-- [ ] One test for each row of spec §4, then `reserve_send` before the effects of the first dispatch, in every path of it
-- [ ] One test for each row of spec §5 and each kind of delivery and signing request, then the checks where the spec puts them
-- [ ] The API call counter after `AccountGuard`, with the headers
-- [ ] `account quota`, `account suspend`, `account resume`; `accountInformation`
-- [ ] "Report abuse" in mails and on the signing page
+- [x] One test for each row of spec §4, then `reserve_send` before the effects of the first dispatch, in every path of it
+- [x] One test for each row of spec §5 and each kind of delivery and signing request, then the checks where the spec puts them
+- [x] The API call counter after `AccountGuard`, with the headers
+- [x] `account quota`, `account suspend`, `account resume`; `accountInformation`
+- [x] "Report abuse" in mails and on the signing page
 
 ### Task 3: Sign-up
 
 **Files:** `crates/signxline-oauth/src/signup.rs` and the pages beside `activate.rs`, `oidc/callback.rs`, `signxline-mail`, configuration, clean-up job
 
-- [ ] The tests of spec §9, then the form, both mails, the token and the one transaction
-- [ ] Browser test with axe
+- [x] The tests of spec §9, then the form, both mails, the token and the one transaction
+- [x] Browser test with axe
 
 ### Task 4: KMS
 
 **Files:** `apps/signxline/src/kms.rs`, `bootstrap.rs`, `config.rs`, `cli.rs`, `docs/kms.md`
 
-- [ ] The test server with both protocols, then `vault` and `aws`, then the three commands
-- [ ] OpenBao in a container in the PostgreSQL workflow
+- [x] The test server with both protocols, then `vault` and `aws`, then the three commands
+- [x] OpenBao in a container in the PostgreSQL workflow
 
 ### Task 5: Metrics, documents, close
 
-- [ ] `/metrics/accounts`, `account usage`
-- [ ] `docs/hosting.md`, `README.md`, `CHANGELOG.md` with the upgrade note, `docs/compat`, decisions
+- [x] `/metrics/accounts`, `account usage`
+- [x] `docs/hosting.md`, `README.md`, `CHANGELOG.md` with the upgrade note, `docs/compat`, decisions
 - [ ] A review by another account over the whole branch, one round of fixes
 - [ ] The full run of all examples with the new version, table published
