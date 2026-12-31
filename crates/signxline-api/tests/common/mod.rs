@@ -287,6 +287,7 @@ enum Preparing {
 
 pub fn oauth_state(store: Arc<dyn Store>, ring: KeyRing, clock: Arc<dyn Clock>) -> Arc<OAuthState> {
     Arc::new(OAuthState {
+        signup: Default::default(),
         oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
@@ -1903,6 +1904,25 @@ rights_of(lock: &RightsLock, actor: UserId, owner: UserId) -> Result<Option<Held
 create_account_rights(account: AccountId) -> Result<(), StoreError>;
 memberships_any_status(user:UserId) -> Result<Vec<Membership>,StoreError>;
 account_memberships_any_status(account:AccountId) -> Result<Vec<Membership>,StoreError>;
+}
+forward_tx! { HostedTx,
+    account_limits(account: AccountId) -> Result<BTreeMap<String, Option<u32>>, StoreError>;
+    set_quota(lock: &RightsLock, field: &str, value: Option<Option<u32>>) -> Result<(), StoreError>;
+    reserve_send(account: AccountId, envelope: EnvelopeId, recipients: u32, limits: signxline_store::SendLimits, now: OffsetDateTime) -> Result<signxline_store::SendReservation, StoreError>;
+    add_recipients(account: AccountId, recipients: u32, now: OffsetDateTime) -> Result<(), StoreError>;
+    stored_bytes(account: AccountId) -> Result<i64, StoreError>;
+    users_in_use(account: AccountId) -> Result<i64, StoreError>;
+    usage(account: AccountId, day: time::Date) -> Result<signxline_store::AccountUsage, StoreError>;
+    suspension(account: AccountId) -> Result<Option<signxline_store::Suspension>, StoreError>;
+    account_metrics() -> Result<std::collections::BTreeMap<AccountId, signxline_store::AccountMetrics>, StoreError>;
+    set_suspension(lock: &RightsLock, value: Option<&signxline_store::Suspension>) -> Result<(), StoreError>;
+    insert_signup(row: &signxline_store::Signup) -> Result<(), StoreError>;
+    signup(token_hash: [u8; 32]) -> Result<Option<signxline_store::Signup>, StoreError>;
+    signup_by_id(id: Uuid) -> Result<Option<signxline_store::Signup>, StoreError>;
+    set_signup_provider(id: Uuid, provider: &signxline_store::SignupProvider, now: OffsetDateTime) -> Result<bool, StoreError>;
+    use_signup(id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError>;
+    raise_day(day: time::Date, kind: &str, key: &[u8], limit: u32) -> Result<bool, StoreError>;
+    cleanup_signups(now: OffsetDateTime) -> Result<(), StoreError>;
 }
 forward_tx! { AccountSettingsTx,
     lock_account_settings(account: AccountId) -> Result<Value, StoreError>;

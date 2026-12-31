@@ -88,6 +88,8 @@ impl Operation {
     pub fn check(self) -> crate::access::Check {
         // An upload is for a draft, and a draft here starts with an upload.
         let mut check = crate::access::Check::console(self.least());
+        // Review needs proof of origin, but only rehearses the change.
+        check.writes = self.writes() && !matches!(self, Self::Review(_));
         check.send = matches!(self, Self::Upload(_));
         check.body(matches!(self, Self::Create))
     }
@@ -323,7 +325,10 @@ pub(super) async fn authorize_console(
             .await
             .map_err(store_error)?
             .ok_or(ApiError::UserAuthenticationFailed)?;
-        input.operation.check().require(held.rights)?;
+        input
+            .operation
+            .check()
+            .member(held.rights, held.suspension)?;
         ctx.rights = held.rights;
         viewer.scope = held.scope;
         *ctx.held = Some(held);

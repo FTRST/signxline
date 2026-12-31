@@ -261,17 +261,23 @@ async fn request_id_generated_when_absent_or_invalid() {
 async fn metrics_not_on_main_listener() {
     let dir = tempfile::tempdir().unwrap();
     let http = router(common::app(dir.path()).await, &common::render_setup());
-    let (status, _, _) = get(http, "/metrics", None).await;
+    let (status, _, _) = get(http.clone(), "/metrics", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(http, "/metrics/accounts", None).await.0,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
 async fn metrics_counts_requests() {
     let dir = tempfile::tempdir().unwrap();
-    let app = router(common::app(dir.path()).await, &common::render_setup());
+    let env = common::app(dir.path()).await;
+    let state = signxline::server::api_state(&env, &common::render_setup());
+    let app = router(env, &common::render_setup());
     get(app.clone(), "/healthz", None).await;
     get(app, "/no-such-route", None).await;
-    let (status, text, _) = get(metrics_router(), "/metrics", None).await;
+    let (status, text, _) = get(metrics_router(state), "/metrics", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         text.lines()
@@ -463,4 +469,76 @@ async fn oidc_startup_checks_are_local() {
     );
     let http = signxline::server::router_with(app, state);
     assert_eq!(get(http, "/readyz", None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn account_metrics() {
+    let e = common::rest::rest(|c| {
+        c.quotas.users = Some(4);
+        c.quotas.storage_mib = Some(8);
+        c.quotas.recipients_per_day = Some(12);
+    })
+    .await;
+    let mut tx = e.app.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.account).await.unwrap();
+    tx.set_quota(&lock, "users", Some(Some(0))).await.unwrap();
+    tx.set_quota(&lock, "storage_mib", Some(None))
+        .await
+        .unwrap();
+    tx.set_suspension(
+        &lock,
+        Some(&signxline_store::Suspension {
+            level: signxline_store::SuspensionLevel::Sending,
+            reason: "private".into(),
+            since: OffsetDateTime::now_utc(),
+        }),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let metrics = metrics_router(e.state.clone());
+    let scrape = async || get(metrics.clone(), "/metrics/accounts", None).await;
+    let (status, text, _) = scrape().await;
+    assert_eq!(status, StatusCode::OK);
+    let label = format!(r#"account="{}""#, e.account);
+    for sample in [
+        "envelopes_sent_total",
+        "recipients_total",
+        "storage_bytes",
+        "api_calls_total",
+    ] {
+        assert!(
+            text.contains(&format!("signxline_account_{sample}{{{label}}} 0")),
+            "{text}"
+        );
+    }
+    for sample in [
+        "users{*} 1",
+        r#"quota{*,limit="users"} 0"#,
+        r#"quota{*,limit="recipients_per_day"} 12"#,
+        r#"suspended{*,level="sending"} 1"#,
+    ] {
+        let sample = sample.replace('*', &label);
+        assert!(
+            text.contains(&format!("signxline_account_{sample}")),
+            "{text}"
+        );
+    }
+    for absent in ["storage_mib", "private", "Primary", "@", "Admin"] {
+        assert!(!text.contains(absent));
+    }
+    e.call(axum::http::Method::GET, "", serde_json::Value::Null)
+        .await;
+    assert!(
+        scrape()
+            .await
+            .1
+            .contains(&format!("signxline_account_api_calls_total{{{label}}} 1"))
+    );
+    assert!(
+        !get(metrics, "/metrics", None)
+            .await
+            .1
+            .contains("signxline_account_")
+    );
 }

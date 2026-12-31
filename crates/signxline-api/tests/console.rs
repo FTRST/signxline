@@ -472,6 +472,7 @@ fn hooked_login(e: &common::Env) -> Router {
     use signxline_oauth::{OAuthState, TokenKeys};
     let store = e.api.store.clone();
     signxline_oauth::console::login_router(std::sync::Arc::new(OAuthState {
+        signup: Default::default(),
         oidc: None,
         token_keys: TokenKeys::new(store.clone(), e.ring.clone(), e.clock.clone()),
         store,

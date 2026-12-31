@@ -91,6 +91,7 @@ impl Batch<'_> {
         d: &Directory,
         input: &Value,
         codes: Vec<Option<Secret>>,
+        mut seats: i64,
     ) -> Result<(Value, &'static str, Vec<Value>), ApiError> {
         let rows = entries(input, "newUsers")?;
         let validated: Vec<_> = rows
@@ -152,10 +153,15 @@ impl Batch<'_> {
                 ));
                 continue;
             }
+            if seats <= 0 {
+                answers.push(failure("USER_LIMIT_EXCEEDED", "userId", &Value::Null));
+                continue;
+            }
             if left <= 0 {
                 answers.push(failure("RATE_LIMIT_EXCEEDED", "userId", &Value::Null));
                 continue;
             }
+            seats -= 1;
             left -= 1;
             taken.insert(address.clone());
             answers.push(d.show(&u, true)?);

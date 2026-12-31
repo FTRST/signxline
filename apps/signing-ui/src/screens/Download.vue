@@ -12,7 +12,7 @@ type Page = Challenge & {
   brand?: Brand;
   lockedUntil?: string;
   redirect?: string;
-  step: "phone" | "phone_code" | "open" | "access_code" | "locked" | "ready" | "ended";
+  step: "phone" | "phone_code" | "open" | "access_code" | "locked" | "ready" | "ended" | "unavailable";
   canCombine?: boolean;
   subject?: string;
   documents?: { id: number; name: string }[];
@@ -59,6 +59,8 @@ async function proceed(phone?: PhoneRequest, resume?: string) {
     if (response.status === 401 || response.status === 404) {
       history.replaceState(null, "");
       if (!resume) page.value = { step: "ended" };
+    } else if (response.status === 403 && (await response.json().catch(() => null))?.error === "unavailable") {
+      page.value = { step: "unavailable", brand: page.value.brand };
     } else if (response.status === 403) {
       if (phone) throw new ApiError("wrong_code");
       error.value = t("code.wrong");
@@ -88,6 +90,7 @@ async function proceed(phone?: PhoneRequest, resume?: string) {
     <Phone v-if="page.step === 'phone' || page.step === 'phone_code'" :page="page" :busy="busy" :request="proceed" />
     <template v-else>
       <h1 tabindex="-1">{{ page.step === "ready" ? page.subject :
+        page.step === "unavailable" ? t("problem.unavailable.title") :
         page.step === "ended" ? t("download.ended") :
         page.step === "locked" ? t("locked.title") :
         page.step === "access_code" ? t("code.title") : t("download.title") }}</h1>
@@ -99,6 +102,7 @@ async function proceed(phone?: PhoneRequest, resume?: string) {
           </li>
         </ul>
       </template>
+      <p v-else-if="page.step === 'unavailable'">{{ t("problem.unavailable.text") }}</p>
       <form v-else-if="page.step !== 'ended'" @submit.prevent="proceed()">
         <template v-if="page.step === 'access_code'">
           <label for="code">{{ t("code.label") }}</label>

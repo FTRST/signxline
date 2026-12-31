@@ -303,6 +303,7 @@ impl Visit {
 
     pub(crate) fn only(&self, step: Step, state: &SigningState) -> State {
         let mut out = State::only(step, state.api.session_idle);
+        out.abuse_url = state.api.abuse_url.as_ref().map(ToString::to_string);
         if let Some(b) = &self.brand {
             let links = !matches!(
                 self.view,

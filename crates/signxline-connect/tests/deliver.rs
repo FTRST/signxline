@@ -664,6 +664,68 @@ async fn a_lease_lost_during_an_attempt_records_nothing() {
     }
 }
 
+/// The account is suspended while the documents are read, that is after the first look.
+#[tokio::test]
+async fn a_suspension_while_documents_are_read() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let with_documents = Settings {
+        include_documents: true,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&with_documents).await;
+    let envelope = e.envelope().await;
+    let event = (ConnectEvent::EnvelopeSent, None);
+    let id = e.append(envelope, target, event, Some(&json!({}))).await;
+
+    // Storage that has the same files, and suspends the account before it answers.
+    let (files, store, account) = (e.dir.path().join("blobs"), e.store.clone(), e.account.id);
+    let storage = axum::Router::new().fallback(move |req: axum::extract::Request| async move {
+        let mut tx = store.begin().await.unwrap();
+        let lock = tx.change_rights(account).await.unwrap();
+        let all = signxline_store::Suspension {
+            level: signxline_store::SuspensionLevel::All,
+            reason: "x".to_owned(),
+            since: at(),
+        };
+        tx.set_suspension(&lock, Some(&all)).await.unwrap();
+        tx.commit().await.unwrap();
+        let file = files.join(req.uri().path().trim_start_matches("/b/"));
+        let headers = [
+            ("etag", "\"1\""),
+            ("last-modified", "Wed, 30 Dec 2026 10:00:00 GMT"),
+        ];
+        (headers, std::fs::read(file).unwrap())
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = s3(listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, storage).await });
+    let blobs = Blobs::new(&config, e.keys.clone()).unwrap();
+
+    let payload = json!({
+        "accountId": e.account.id.to_string(), "deliveryId": id.to_string(),
+    });
+    let job = e.job().await;
+    let run = e
+        .deliverer
+        .deliver(&*e.store, &blobs, &e.keys, &payload, held(&job));
+    assert_eq!(run.await, Ok(Some(DeliveryStatus::Failed)));
+    let row = e.get(id).await;
+    assert_eq!(row.last_error.as_deref(), Some("account suspended"));
+    assert_eq!(r.connections(), 0);
+}
+
+fn s3(addr: std::net::SocketAddr) -> BlobConfig {
+    BlobConfig::S3 {
+        bucket: "b".to_owned(),
+        endpoint: Some(format!("http://{addr}")),
+        region: "r".to_owned(),
+        access_key_id: "a".to_owned(),
+        secret_access_key: Secret("s".to_owned()),
+        path_style: true,
+    }
+}
+
 /// Documents come from storage, which can hang like a receiver.
 #[tokio::test]
 async fn slow_storage_ends_an_attempt() {
@@ -678,14 +740,7 @@ async fn slow_storage_ends_an_attempt() {
     let event = (ConnectEvent::EnvelopeSent, None);
     let id = e.append(envelope, target, event, Some(&json!({}))).await;
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let config = BlobConfig::S3 {
-        bucket: "b".to_owned(),
-        endpoint: Some(format!("http://{}", silent.local_addr().unwrap())),
-        region: "r".to_owned(),
-        access_key_id: "a".to_owned(),
-        secret_access_key: Secret("s".to_owned()),
-        path_style: true,
-    };
+    let config = s3(silent.local_addr().unwrap());
     let blobs = Blobs::new(&config, e.keys.clone()).unwrap();
     let payload = json!({
         "accountId": e.account.id.to_string(), "deliveryId": id.to_string(),

@@ -809,6 +809,12 @@ async fn store(
 ) -> Result<Outcomes, ApiError> {
     let blobs = &target.state.blobs;
     let mut metas = Vec::new();
+    let size = documents
+        .iter()
+        .flatten()
+        .map(|(spec, b)| spec.html.as_ref().map_or(b.len(), |h| h.spec.source.len()) as u64)
+        .sum();
+    crate::limits::storage(target.state, target.account().id, size).await?;
     let mut items = Vec::with_capacity(documents.len());
     for document in documents {
         items.push(match document {

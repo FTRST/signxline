@@ -46,13 +46,16 @@ pub(crate) async fn copy_authority(
     owner: Owner,
 ) -> Result<Held, ApiError> {
     use signxline_core::rights::Right;
-    tx.rights_of(lock, owner.user, owner.user)
+    let held = tx
+        .rights_of(lock, owner.user, owner.user)
         .await
         .map_err(store_error)?
         .filter(|h| {
             h.account() == owner.account && h.rights.has(Right::Send) && h.rights.has(Right::Bulk)
         })
-        .ok_or(ApiError::UserLacksPermissions)
+        .ok_or(ApiError::UserLacksPermissions)?;
+    crate::limits::check(held.suspension, true)?;
+    Ok(held)
 }
 
 async fn settle(state: &ApiState, child: EnvelopeId, error: Option<&str>) -> Result<(), ApiError> {
@@ -179,6 +182,33 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         let copy: ListCopy =
             serde_json::from_str(&row.copy).map_err(|e| ApiError::internal("bulk copy", &e))?;
         overlay(&mut rows, child, &copy)?;
+        let q = crate::limits::limits(&mut *tx, state, owner.account).await?;
+        if q.envelopes_per_month.is_some() || q.recipients_per_day.is_some() {
+            let (sent, recipients) = tx
+                .send_usage(
+                    owner.account,
+                    state
+                        .oauth
+                        .clock
+                        .now()
+                        .to_offset(time::UtcOffset::UTC)
+                        .date(),
+                )
+                .await
+                .map_err(store_error)?;
+            if q.envelopes_per_month.is_some_and(|n| sent >= i64::from(n)) {
+                return Err(ApiError::AccountLacksPermissions {
+                    setting: "quotas.envelopes_per_month",
+                });
+            }
+            if q.recipients_per_day
+                .is_some_and(|n| recipients + rows.fresh.recipients.len() as i64 > i64::from(n))
+            {
+                return Err(ApiError::AccountLacksPermissions {
+                    setting: "quotas.recipients_per_day",
+                });
+            }
+        }
         let mut originals = Vec::new();
         let ids: Vec<_> = rows
             .fresh
@@ -187,7 +217,7 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
             .flat_map(|d| std::iter::once(d.blob_id).chain(d.source.iter().map(|s| s.blob_id)))
             .chain(rows.preps.iter().filter_map(|p| p.working_blob_id))
             .collect();
-        for id in ids {
+        for id in ids.into_iter().collect::<std::collections::HashSet<_>>() {
             originals.push(
                 tx.get_blob_meta(owner.account, id)
                     .await
@@ -195,6 +225,13 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
                     .ok_or(ApiError::Internal)?,
             );
         }
+        crate::limits::check_storage(
+            &mut *tx,
+            q,
+            owner.account,
+            originals.iter().map(|m| m.size).sum(),
+        )
+        .await?;
         tx.rollback().await.map_err(store_error)?;
         let target = Target::new(state, &writer, child, None);
         let mut staged = HashMap::new();

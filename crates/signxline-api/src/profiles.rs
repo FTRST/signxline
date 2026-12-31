@@ -376,7 +376,7 @@ async fn write(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::UserLacksPermissions)?;
-    caller.check.require(held.rights)?;
+    caller.check.member(held.rights, held.suspension)?;
     let rows = tx.profiles(account).await.map_err(store_error)?;
     let old = id.map(|id| find(&rows, id)).transpose()?;
     if old.is_some_and(|p| p.builtin) {

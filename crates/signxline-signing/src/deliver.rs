@@ -360,6 +360,20 @@ impl Held {
     }
 }
 
+async fn check_delivery(
+    tx: &mut dyn Tx,
+    account: signxline_core::AccountId,
+) -> Result<(), Failure> {
+    if tx
+        .suspension(account)
+        .await
+        .map_err(retry)?
+        .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+    {
+        return Err(JobFailure::Permanent("account suspended".into()).into());
+    }
+    Ok(())
+}
 async fn send(
     state: &SigningState,
     mailer: &dyn Mailer,
@@ -577,6 +591,7 @@ async fn send(
             (MailKind::Declined, _) => words::decline(name),
             _ => return Err(JobFailure::Permanent("invalid text kind".into()).into()),
         };
+        check_delivery(&mut *tx, held.account.id).await?;
         tx.begin_mail(id).await.map_err(retry)?;
         tx.commit().await.map_err(retry)?;
         let outcome = provider.text(id, &address, &body).await;
@@ -622,6 +637,7 @@ async fn send(
     }
     // Before the mail goes out: a link that arrives must open, and if nobody
     // learns the result, the mail may have arrived.
+    check_delivery(&mut *tx, held.account.id).await?;
     tx.begin_mail(id).await.map_err(retry)?;
     tx.commit().await.map_err(retry)?;
 
@@ -677,7 +693,7 @@ async fn send(
             _ => (&*to.email, &*to.name),
         }
     });
-    let mail = render_branded(
+    let mut mail = render_branded(
         held.mail.kind,
         address,
         &vars,
@@ -686,6 +702,20 @@ async fn send(
         look.as_ref(),
         logo,
     );
+    if to.is_some()
+        && let Some(url) = &state.api.abuse_url
+    {
+        mail.text.push_str(&format!("\n\nReport abuse: {url}"));
+        let href = url
+            .as_str()
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let pos = mail.html.rfind("</body>").unwrap_or(mail.html.len());
+        mail.html
+            .insert_str(pos, &format!(r#"<p><a href="{href}">Report abuse</a></p>"#));
+    }
     mailer.send(&mail).await.map_err(|e| match e {
         MailError::Retry(e) => Failure::Refused(JobFailure::Retry(e)),
         MailError::Permanent(e) => Failure::Refused(JobFailure::Permanent(e)),

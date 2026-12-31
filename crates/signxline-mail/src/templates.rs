@@ -396,3 +396,33 @@ pub fn authorization(to: &str, name: &str, principal: &str, message_id: String) 
         message_id,
     }
 }
+
+pub fn signup(to: &str, link: &str, known: bool, message_id: String) -> Message {
+    let (subject, body, label) = if known {
+        (
+            "Sign in to signxline",
+            "You already have a user with this email address.",
+            "Sign in",
+        )
+    } else {
+        (
+            "Create your signxline account",
+            "Open this link within one day to finish creating your account.",
+            "Create account",
+        )
+    };
+    let blocks = [
+        Block::Paragraph(body.into()),
+        Block::Link(label, link),
+        Block::Paragraph("If you did not ask for this email, ignore it.".into()),
+    ];
+    Message {
+        to: one_line(to),
+        to_name: String::new(),
+        subject: subject.into(),
+        text: text(&blocks),
+        html: html(&blocks, None),
+        logo: None,
+        message_id,
+    }
+}

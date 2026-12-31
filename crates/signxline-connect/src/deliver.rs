@@ -98,6 +98,7 @@ struct Parts {
 enum Begun {
     /// Sent or given up already, or purged with its envelope.
     Nothing,
+    Suspended(DeliveryRow),
     /// Its receiver is gone, turned off or not the one it was for.
     Drop(DeliveryRow),
     /// It has no attempts left: the last ended without a result.
@@ -155,6 +156,11 @@ impl Deliverer {
         let payload = Payload::deserialize(payload).map_err(|_| DeliverError::BadPayload)?;
         let (delivery, max_attempts, read) = match self.begin(store, keys, &payload, lease).await? {
             Begun::Nothing => return Ok(None),
+            Begun::Suspended(delivery) => {
+                return self
+                    .give_up(store, lease, &delivery, None, "account suspended")
+                    .await;
+            }
             Begun::Drop(delivery) => {
                 let dropped = DeliveryStatus::Dropped;
                 let ended = end(store, lease, &delivery, dropped, None, None).await?;
@@ -185,7 +191,22 @@ impl Deliverer {
             Begun::Attempt(delivery, max_attempts, read) => (delivery, max_attempts, read),
         };
         let attempt = match read {
-            Ok(read) => self.attempt(blobs, &delivery, &read.0, &read.1).await,
+            Ok(read) => {
+                let (settings, parts) = *read;
+                match self.body(blobs, &delivery, &settings, &parts).await {
+                    // Reading documents can take long enough for a suspension.
+                    Ok(_)
+                        if parts.documents.is_some()
+                            && is_suspended(&mut *store.begin().await?, delivery.account_id)
+                                .await? =>
+                    {
+                        let error = "account suspended";
+                        return self.give_up(store, lease, &delivery, None, error).await;
+                    }
+                    Ok(body) => Ok(self.client.post(&settings.url, body, &parts.secrets).await),
+                    Err(error) => Err(error),
+                }
+            }
             Err(error) => Err(error),
         };
         let attempt = attempt.unwrap_or_else(|error| Attempt::Failed {
@@ -221,18 +242,6 @@ impl Deliverer {
                 Err(DeliverError::Retry(error))
             }
         }
-    }
-
-    /// Puts the message together and posts it.
-    async fn attempt(
-        &self,
-        blobs: &Blobs,
-        delivery: &DeliveryRow,
-        settings: &Settings,
-        parts: &Parts,
-    ) -> Result<Attempt, String> {
-        let body = self.body(blobs, delivery, settings, parts).await?;
-        Ok(self.client.post(&settings.url, body, &parts.secrets).await)
     }
 
     /// Reads what to do, and counts the attempt if there is to be one. Both in
@@ -282,6 +291,9 @@ impl Deliverer {
             }
             Err(Unmade::Store(e)) => return Err(e),
         };
+        if is_suspended(&mut *tx, account_id).await? {
+            return Ok(Begun::Suspended(delivery));
+        }
         tx.commit().await?;
         delivery.attempts = attempts;
         Ok(Begun::Attempt(delivery, max_attempts, read))
@@ -473,6 +485,12 @@ impl Deliverer {
             );
         }
     }
+}
+
+/// Whether nothing of the account may go out.
+async fn is_suspended(tx: &mut dyn Tx, account: AccountId) -> Result<bool, StoreError> {
+    let found = tx.suspension(account).await?;
+    Ok(found.is_some_and(|s| s.level == signxline_store::SuspensionLevel::All))
 }
 
 /// A transaction that ends before anybody else can claim the job of `lease`.

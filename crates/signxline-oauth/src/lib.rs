@@ -37,6 +37,7 @@ pub mod rsa;
 pub mod scopes;
 mod session;
 pub mod signing;
+pub mod signup;
 pub mod state;
 pub mod token;
 mod totp_step;

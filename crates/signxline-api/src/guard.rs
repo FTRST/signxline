@@ -150,6 +150,7 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
                 // The guard logged the cause.
                 AuthError::ServerError => CallerRejection::Api(ApiError::Internal),
             })?;
+        crate::limits::call(parts, state, guard.account_id).await?;
         if !guard.principal.scopes.contains(Scope::Signature.as_str()) {
             return Err(ApiError::UserAuthenticationFailed.into());
         }
@@ -158,7 +159,7 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
                 .await
                 .map_err(|e| ApiError::internal("store", &e))?;
         let account = account.ok_or(ApiError::UserAuthenticationFailed)?;
-        let rights = rights.ok_or(ApiError::UserLacksPermissions)?;
+        let (rights, suspension) = rights.ok_or(ApiError::UserLacksPermissions)?;
         let check = crate::access::Check::rest(
             parts
                 .extensions
@@ -166,7 +167,7 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
                 .copied()
                 .ok_or(ApiError::Internal)?,
         );
-        check.require(rights)?;
+        check.member(rights, suspension)?;
         let mut viewer = Viewer::new(
             guard.principal.user.id,
             rights.has(signxline_core::rights::Right::Admin),
@@ -232,10 +233,19 @@ async fn read_account(
     store: &dyn Store,
     id: AccountId,
     user: signxline_core::UserId,
-) -> Result<(Option<Account>, Option<signxline_core::rights::Rights>), StoreError> {
+) -> Result<
+    (
+        Option<Account>,
+        Option<(
+            signxline_core::rights::Rights,
+            Option<signxline_store::SuspensionLevel>,
+        )>,
+    ),
+    StoreError,
+> {
     let mut tx = store.begin().await?;
     let account = tx.get_account(id).await?;
-    let rights = tx.read_rights(id, user).await?;
+    let rights = tx.member_rights(id, user).await?;
     tx.rollback().await?;
     Ok((account, rights))
 }

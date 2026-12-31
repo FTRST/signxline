@@ -141,6 +141,7 @@ pub(crate) async fn login(
         // The email may be shown again, escaped; the password never.
         let shown = email.filter(|e| e.len() <= MAX_EMAIL_LEN).unwrap_or("");
         return Ok(LoginPage {
+            signup: state.signup.enabled,
             oidc: state.oidc.as_deref(),
             key_name: &key_name,
             request_id,

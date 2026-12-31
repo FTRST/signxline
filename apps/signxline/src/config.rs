@@ -36,6 +36,10 @@ pub struct Config {
     pub hosts: HostsConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub abuse_url: Option<url::Url>,
+    #[serde(default)]
+    pub quotas: signxline_core::quotas::Quotas,
     /// The REST API's limits (Plan 1.3 spec §9.3). [`check_api`] checks
     /// their ranges. `serve` runs it for every role, the worker included
     /// (its jobs read `api`): once at the CLI's start-up, before tracing
@@ -71,6 +75,8 @@ pub struct Config {
     pub signing: Option<SigningConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<signxline_oauth::oidc::OidcConfig>,
+    #[serde(default)]
+    pub signup: signxline_oauth::signup::Config,
     /// Public origin for invitation links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_url: Option<url::Url>,
@@ -196,6 +202,37 @@ fn without_password(url: &str) -> String {
 pub struct CryptoConfig {
     pub master_key: Option<Secret>,
     pub master_key_file: Option<PathBuf>,
+    pub wrapped_master_key_file: Option<PathBuf>,
+    pub kms: Option<KmsConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KmsConfig {
+    pub vault: Option<VaultConfig>,
+    pub aws: Option<AwsConfig>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_server: Option<axum::Router>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    pub url: String,
+    pub key: String,
+    pub mount: Option<String>,
+    pub token_file: PathBuf,
+    pub ca_file: Option<PathBuf>,
+    pub namespace: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsConfig {
+    pub region: String,
+    pub key_id: String,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +284,8 @@ impl Default for Config {
             },
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
+            abuse_url: None,
+            quotas: Default::default(),
             api: ApiConfig::default(),
             console: ConsoleConfig::default(),
             render: RenderConfig::default(),
@@ -255,6 +294,7 @@ impl Default for Config {
             email: None,
             sms: None,
             signing: None,
+            signup: Default::default(),
             oauth_url: None,
             oidc: None,
             completion: CompletionConfig::default(),
@@ -295,6 +335,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
             "set only one of crypto.master_key and crypto.master_key_file".into(),
         ));
     }
+    crate::bootstrap::kms::validate(&config.crypto).map_err(ConfigError::Invalid)?;
     // Host names are kept lower-case; `serve` checks them.
     for host in config
         .hosts
@@ -317,6 +358,33 @@ fn check_oauth_url(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn check_signup(config: &Config) -> Result<(), ConfigError> {
+    if config.signup.enabled {
+        for (field, missing) in [
+            ("email", config.email.is_none()),
+            ("oauth_url", config.oauth_url.is_none()),
+            ("signup.quotas", config.signup.quotas.is_none()),
+        ] {
+            if missing {
+                return Err(ConfigError::Invalid(format!(
+                    "signup.enabled requires {field}"
+                )));
+            }
+        }
+        if config
+            .signup
+            .terms_url
+            .as_ref()
+            .is_some_and(|url| !matches!(url.scheme(), "http" | "https"))
+        {
+            return Err(ConfigError::Invalid(
+                "signup.terms_url needs http or https".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What `serve` with role `api` or `all` needs beyond what every command
 /// needs (spec §6): both host lists, each name once per list and a bare
 /// host name; `server.max_connections`, `server.idle_timeout_secs`,
@@ -329,6 +397,7 @@ fn check_oauth_url(config: &Config) -> Result<(), ConfigError> {
 pub fn check_serve_config(
     config: &Config,
 ) -> Result<Option<signxline_oauth::oidc::Oidc>, ConfigError> {
+    check_signup(config)?;
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
     check_api(&config.api)?;
@@ -414,9 +483,29 @@ pub(crate) fn oidc_settings(
 /// `email` and `signing`, which every role of `serve` needs: the API opens the
 /// links, and the worker writes them into the mails it sends.
 pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
+    check_signup(config)?;
     email_config(config)?;
     sms_config(config)?;
     check_oauth_url(config)?;
+    if let Some(url) = &config.abuse_url
+        && !match url.scheme() {
+            "https" => {
+                url.host().is_some() && url.username().is_empty() && url.password().is_none()
+            }
+            "mailto" => {
+                url.host().is_none()
+                    && url
+                        .path()
+                        .split_once('@')
+                        .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            }
+            _ => false,
+        }
+    {
+        return Err(ConfigError::Invalid(
+            "abuse_url needs an https or mailto address".into(),
+        ));
+    }
     signing_config(config)?;
     Ok(())
 }
@@ -705,4 +794,25 @@ fn invitation_origin_rejects_paths() {
         ..Default::default()
     };
     assert!(check_oauth_url(&config).is_err());
+}
+
+#[test]
+fn signup_requires_mail_origin_and_limits() {
+    let mut config = Config::default();
+    config.signup.enabled = true;
+    for field in ["email", "oauth_url", "signup.quotas"] {
+        let error = check_serve_config(&config).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+        match field {
+            "email" => config.email = Some(EmailConfig::dev()),
+            "oauth_url" => config.oauth_url = Some("https://localhost".parse().unwrap()),
+            _ => {}
+        }
+    }
+    assert!(
+        serde_json::from_value::<signxline_oauth::signup::Config>(
+            serde_json::json!({"quotas":{"unknown":2}})
+        )
+        .is_err()
+    );
 }

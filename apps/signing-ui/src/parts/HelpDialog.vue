@@ -25,6 +25,7 @@ const mail = computed(() => `mailto:${encodeURIComponent(sender.value?.email ?? 
       </dl>
     </template>
     <p>{{ t("help.later") }}</p>
+    <p v-if="state.abuseUrl"><a :href="state.abuseUrl">{{ t("help.abuse") }}</a></p>
     <template #buttons>
       <button type="button" class="main" @click="emit('close')">{{ t("close") }}</button>
     </template>

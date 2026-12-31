@@ -19,7 +19,14 @@ export const TRACKS = {
   "api-complete": { crate: "signxline-api", files: ["complete", "pages", "prepare", "prepare_completion"] },
   // Needs the page, which CI builds for this one alone.
   console: { crate: "signxline-api", files: ["console"] },
+  "api-envelopes": { crate: "signxline-api", files: [
+    "bulk_send", "documents", "drafts", "envelopes", "recipients", "responsive", "route_commit",
+    "signing_groups", "tabs", "templates",
+  ] },
   api: { crates: ["signxline-api"] },
+  "signing-finish": { crate: "signxline-signing", files: [
+    "access", "conditional_route", "content", "expiry_gate", "finish", "hold",
+  ] },
   signing: { crates: ["signxline-signing"] },
   store: { crates: ["signxline-store", "signxline-oauth"] },
   rest: { crates: [] },

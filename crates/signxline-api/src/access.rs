@@ -373,6 +373,7 @@ pub(crate) struct Check {
     need: Need,
     api: bool,
     pub send: bool,
+    pub writes: bool,
     upload: bool,
 }
 impl Check {
@@ -382,6 +383,7 @@ impl Check {
     pub fn rest(op: Operation) -> Self {
         Self {
             op: Some(op),
+            writes: writes(op),
             api: true,
             // Documents change an envelope, as every other change does.
             send: matches!(
@@ -398,6 +400,7 @@ impl Check {
         Self {
             need,
             op: None,
+            writes: false,
             api: false,
             send: false,
             upload: false,
@@ -421,6 +424,17 @@ impl Check {
                         )
                         && r.has(Right::Admin)),
             }
+    }
+    pub fn member(
+        self,
+        r: Rights,
+        level: Option<signxline_store::SuspensionLevel>,
+    ) -> Result<(), ApiError> {
+        self.require(r)?;
+        if self.writes {
+            crate::limits::check(level, self.op == Some(Operation::UsersPostUsers))?;
+        }
+        Ok(())
     }
     pub fn require(self, r: Rights) -> Result<(), ApiError> {
         if self.allows(r) {
@@ -460,7 +474,7 @@ impl Check {
             .await
             .map_err(store_error)?
             .ok_or(ApiError::UserLacksPermissions)?;
-        self.require(held.rights)?;
+        self.member(held.rights, held.suspension)?;
         if v.owner != v.actor {
             self.delegation(&held, clock.ok_or(ApiError::Internal)?)?;
         }
@@ -482,10 +496,205 @@ impl Check {
     }
 }
 
+pub(crate) fn writes(op: Operation) -> bool {
+    use Operation::*;
+    match op {
+        AccountsGetAccount
+        | EnvelopesGetEnvelopes
+        | EnvelopesGetEnvelope
+        | EnvelopesPutStatus
+        | RecipientsGetRecipients
+        | DocumentsGetDocuments
+        | DocumentsGetDocument
+        | ResponsiveHtmlGetEnvelopeHtmlDefinitions
+        | ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions
+        | ResponsiveHtmlPostResponsiveHtmlPreview
+        | ResponsiveHtmlPostDocumentResponsiveHtmlPreview
+        | CustomFieldsGetCustomFields
+        | FoldersGetFolders
+        | FoldersGetFolderItems
+        | AuditEventsGetAuditEvents
+        | ConsumerDisclosureGetConsumerDisclosure
+        | ConsumerDisclosureGetConsumerDisclosureLangCode
+        | ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId
+        | ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode
+        | ConnectGetConnectConfigs
+        | ConnectGetConnectConfig
+        | ConnectHmacGetConnectSecret
+        | RecipientsGetRecipientTabs
+        | TabsGetDocumentTabs
+        | PagesGetPageImages
+        | PagesGetPageImage
+        | FormDataGetFormData
+        | BulkSendV2BatchGetBulkSendBatches
+        | BulkSendV2BatchGetBulkSendBatchStatus
+        | BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
+        | BulkSendV2CRUDGetBulkSendLists
+        | BulkSendV2CRUDGetBulkSendList
+        | BulkSendV2TestPostBulkSendTestRequest
+        | NotificationGetEnvelopesEnvelopeIdNotification
+        | RecipientsGetRecipientDocumentVisibility
+        | EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition
+        | EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition
+        | EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition
+        | NotificationDefaultsGetNotificationDefaults
+        | TemplatesGetTemplates
+        | TemplatesGetTemplate
+        | DocumentsGetTemplateDocuments
+        | DocumentsGetTemplateDocument
+        | RecipientsGetTemplateRecipients
+        | RecipientsGetTemplateRecipientTabs
+        | TabsGetTemplateDocumentTabs
+        | CustomFieldsGetTemplateCustomFields
+        | PagesGetTemplatePageImages
+        | PagesGetTemplatePageImage
+        | SettingsGetSettings
+        | AccountPasswordRulesGetAccountPasswordRules
+        | TabSettingsGetTabSettings
+        | PermissionProfilesGetPermissionProfiles
+        | PermissionProfilesGetPermissionProfile
+        | AccountCustomFieldsGetAccountCustomFields
+        | UsersGetUsers
+        | UserGetUser
+        | GroupsGetGroups
+        | GroupsGetGroupUsers
+        | UserAuthorizationGetUserAuthorization
+        | UserAuthorizationsGetPrincipalUserAuthorizations
+        | UserAgentAuthorizationsGetAgentUserAuthorizations
+        | BrandsGetBrands
+        | BrandGetBrand
+        | BrandExportGetBrandExportFile
+        | BrandLogoGetBrandLogo
+        | BrandResourcesGetBrandResourcesList
+        | BrandResourcesGetBrandResources
+        | BrandsGetGroupBrands
+        | SigningGroupsGetSigningGroups
+        | SigningGroupsGetSigningGroup
+        | SigningGroupsGetSigningGroupUsers
+        | AccountIdentityVerificationGetAccountIdentityVerification => false,
+        AccountCustomFieldsDeleteAccountCustomFields
+        | AccountCustomFieldsPostAccountCustomFields
+        | AccountCustomFieldsPutAccountCustomFields
+        | AccountPasswordRulesPutAccountPasswordRules
+        | BrandDeleteBrand
+        | BrandLogoDeleteBrandLogo
+        | BrandLogoPutBrandLogo
+        | BrandPutBrand
+        | BrandResourcesPutBrandResources
+        | BrandsDeleteBrands
+        | BrandsDeleteGroupBrands
+        | BrandsPostBrands
+        | BrandsPutGroupBrands
+        | BulkSendV2BatchPutBulkSendBatchAction
+        | BulkSendV2BatchPutBulkSendBatchStatus
+        | BulkSendV2CRUDDeleteBulkSendList
+        | BulkSendV2CRUDPostBulkSendList
+        | BulkSendV2CRUDPutBulkSendList
+        | BulkSendV2SendPostBulkSendRequest
+        | ConnectDeleteConnectConfig
+        | ConnectHmacCreateConnectSecret
+        | ConnectHmacDeleteConnectSecret
+        | ConnectPostConnectConfiguration
+        | ConnectPutConnectConfiguration
+        | ConsumerDisclosurePutConsumerDisclosure
+        | CustomFieldsDeleteCustomFields
+        | CustomFieldsDeleteTemplateCustomFields
+        | CustomFieldsPostCustomFields
+        | CustomFieldsPostTemplateCustomFields
+        | CustomFieldsPutCustomFields
+        | CustomFieldsPutTemplateCustomFields
+        | DocumentsDeleteDocuments
+        | DocumentsDeleteTemplateDocuments
+        | DocumentsPutDocument
+        | DocumentsPutDocuments
+        | DocumentsPutTemplateDocument
+        | DocumentsPutTemplateDocuments
+        | EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition
+        | EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition
+        | EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition
+        | EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition
+        | EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition
+        | EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition
+        | EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition
+        | EnvelopesPostEnvelopes
+        | EnvelopesPutEnvelope
+        | FoldersPutFolderById
+        | GroupsDeleteGroupUsers
+        | GroupsDeleteGroups
+        | GroupsPostGroups
+        | GroupsPutGroupUsers
+        | GroupsPutGroups
+        | NotificationDefaultsPutNotificationDefaults
+        | NotificationPutEnvelopesEnvelopeIdNotification
+        | PermissionProfilesDeletePermissionProfiles
+        | PermissionProfilesPostPermissionProfiles
+        | PermissionProfilesPutPermissionProfiles
+        | RecipientsDeleteRecipient
+        | RecipientsDeleteRecipientTabs
+        | RecipientsDeleteRecipients
+        | RecipientsDeleteTemplateRecipient
+        | RecipientsDeleteTemplateRecipientTabs
+        | RecipientsDeleteTemplateRecipients
+        | RecipientsPostRecipientTabs
+        | RecipientsPostRecipients
+        | RecipientsPostTemplateRecipientTabs
+        | RecipientsPostTemplateRecipients
+        | RecipientsPutRecipientDocumentVisibility
+        | RecipientsPutRecipientTabs
+        | RecipientsPutRecipients
+        | RecipientsPutRecipientsDocumentVisibility
+        | RecipientsPutTemplateRecipientTabs
+        | RecipientsPutTemplateRecipients
+        | SettingsPutSettings
+        | SigningGroupsDeleteSigningGroupUsers
+        | SigningGroupsDeleteSigningGroups
+        | SigningGroupsPostSigningGroups
+        | SigningGroupsPutSigningGroup
+        | SigningGroupsPutSigningGroupUsers
+        | SigningGroupsPutSigningGroups
+        | TabSettingsPutSettings
+        | TemplatesPostTemplates
+        | TemplatesPutTemplate
+        | UserAuthorizationCreateUserAuthorization
+        | UserAuthorizationDeleteUserAuthorization
+        | UserAuthorizationUpdateUserAuthorization
+        | UserAuthorizationsDeleteUserAuthorizations
+        | UserAuthorizationsPostUserAuthorizations
+        | UserPutUser
+        | UsersDeleteUsers
+        | UsersPostUsers
+        | UsersPutUsers
+        | ViewsPostAccountConsoleView
+        | ViewsPostEnvelopeCorrectView
+        | ViewsPostEnvelopeEditView
+        | ViewsPostEnvelopeRecipientView
+        | ViewsPostEnvelopeSenderView => true,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Operation::*;
+    #[test]
+    fn classified_operations() {
+        let names = include_str!("../../../api/operations.yaml")
+            .lines()
+            .filter_map(|l| l.strip_prefix("- operationId: "))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            names,
+            crate::ROUTES
+                .iter()
+                .map(|(_, _, op)| {
+                    let _ = writes(*op);
+                    op.operation_id()
+                })
+                .collect()
+        );
+    }
     #[test]
     fn every_operation_has_a_need() {
         for (_, _, op) in crate::ROUTES {

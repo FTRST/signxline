@@ -2542,6 +2542,12 @@ where
         None => (prep, None),
     };
 
+    // The first pass of a trial always rolls back. Only a replay can commit.
+    let trying = trial == TrialMode::Required && target.state.preparer.trial() && budget.is_none();
+    if !trying && !crate::limits::dispatched(&fresh.state()) {
+        crate::limits::reserve(&mut *tx, target, &change.state).await?;
+    }
+
     let enforced = fresh
         .workflow
         .as_ref()
@@ -3238,6 +3244,12 @@ pub(crate) async fn dispatch_due(
     }
     let next = signxline_core::workflow::resume(&fresh.state(), target.now)
         .map_err(|_| ApiError::Internal)?;
+    if let Err(e) = crate::limits::reserve(tx, target, &next.state).await {
+        if matches!(e.code(), crate::limits::SEND | "ACCOUNT_SUSPENDED") {
+            return cancel_send(tx, target, &fresh, policy, e.code()).await;
+        }
+        return Err(e);
+    }
     let mut change = Change::new(next, ());
     change.events.insert(
         0,
@@ -3319,6 +3331,14 @@ pub(crate) async fn release_due(
     }
     let next = signxline_core::workflow::resume(&fresh.state(), target.now)
         .map_err(|_| ApiError::Internal)?;
+    if !crate::limits::dispatched(&fresh.state())
+        && let Err(e) = crate::limits::reserve(tx, target, &next.state).await
+    {
+        if matches!(e.code(), crate::limits::SEND | "ACCOUNT_SUSPENDED") {
+            return cancel_send(tx, target, &fresh, policy, e.code()).await;
+        }
+        return Err(e);
+    }
     apply_locked(tx, target, &fresh, policy, Change::new(next, ())).await
 }
 
@@ -3331,6 +3351,25 @@ pub(crate) async fn commit_route(
     resend: bool,
     events: &[(signxline_core::connect::ConnectEvent, Option<u32>)],
 ) -> Result<Vec<mail::Mail>, ApiError> {
+    if target.kind == signxline_store::EnvelopeKind::Envelope
+        && after.status.is_open()
+        && let Some(f) = before.filter(|f| crate::limits::dispatched(&f.state()))
+    {
+        let added = after
+            .recipients
+            .iter()
+            .filter(|r| {
+                !f.recipients
+                    .iter()
+                    .any(|old| old.recipient_id == r.recipient_id)
+            })
+            .count();
+        if added > 0 {
+            tx.add_recipients(target.account().id, added as u32, target.now)
+                .await
+                .map_err(store_error)?;
+        }
+    }
     if before.is_some_and(|f| f.failed() && f.envelope.status == after.status) {
         return Ok(vec![]);
     }

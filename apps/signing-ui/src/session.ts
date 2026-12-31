@@ -96,6 +96,9 @@ function ending(error: unknown): State | undefined {
     // It was set a moment ago, or this is a reload, perhaps in another browser.
     return { step: "problem", problem: door ? "cookies" : "no_session" };
   }
+  if (code === "unavailable") {
+    return { step: "problem", problem: "unavailable", brand: state.value.brand };
+  }
   if (code === "unknown_link") {
     return { step: "problem", problem: door ?? "link" };
   }

@@ -217,6 +217,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "sms",
         sql: include_str!("../../migrations/postgres/0032_sms.sql"),
     },
+    Migration {
+        version: 33,
+        name: "hosted",
+        sql: include_str!("../../migrations/postgres/0033_hosted.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -490,7 +495,7 @@ impl Store for PgStore {
 
     async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
         let done = sqlx::query(
-            "UPDATE job SET status = 'done', payload = CASE WHEN kind='invite_user' THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
+            "UPDATE job SET status = 'done', payload = CASE WHEN kind IN ('invite_user','signup_request','signup_mail') THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
              WHERE id = $1 AND locked_by = $2 AND status = 'running'",
         )
         .bind(id.to_string())
@@ -528,7 +533,7 @@ impl Store for PgStore {
             None => (JobStatus::Failed, None),
         };
         sqlx::query(
-            "UPDATE job SET status = $1, payload = CASE WHEN kind='invite_user' AND $1='failed' THEN '{}' ELSE payload END, run_at = coalesce($2, run_at), last_error = $3,
+            "UPDATE job SET status = $1, payload = CASE WHEN kind IN ('invite_user','signup_request','signup_mail') AND $1='failed' THEN '{}' ELSE payload END, run_at = coalesce($2, run_at), last_error = $3,
                 locked_by = NULL, locked_until = NULL
              WHERE id = $4",
         )
@@ -1662,6 +1667,19 @@ impl RightsTx for PgTx {
         account: AccountId,
         actor: UserId,
     ) -> Result<Option<signxline_core::rights::Rights>, StoreError> {
+        Ok(self.member_rights(account, actor).await?.map(|(r, _)| r))
+    }
+    async fn member_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<
+        Option<(
+            signxline_core::rights::Rights,
+            Option<crate::SuspensionLevel>,
+        )>,
+        StoreError,
+    > {
         use signxline_core::rights::Rights;
         let rows = sqlx::query(crate::rights::PROFILE_SETTINGS)
             .bind(account.to_string())
@@ -1671,12 +1689,17 @@ impl RightsTx for PgTx {
         if rows.is_empty() {
             return Ok(None);
         }
+        let suspension = rows[0]
+            .try_get::<Option<String>, _>("suspension")?
+            .as_deref()
+            .map(crate::SuspensionLevel::read)
+            .transpose()?;
         let mut rights = Rights::default();
         for r in rows {
             let settings = r.try_get::<Json<_>, _>("settings")?.0;
             rights = rights.union(Rights::of(&settings));
         }
-        Ok(Some(rights))
+        Ok(Some((rights, suspension)))
     }
     async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError> {
         let account = account.to_string();
@@ -5591,3 +5614,11 @@ crate::brands::brand_tx!(PgTx);
 
 crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);
 crate::signing_groups::signing_group_tx!(PgTx, " FOR SHARE", " FOR UPDATE", std::convert::identity);
+
+crate::hosted::hosted_tx!(
+    PgTx,
+    PgRow,
+    std::convert::identity,
+    Ok::<_, StoreError>,
+    " FOR UPDATE"
+);

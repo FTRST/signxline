@@ -119,7 +119,54 @@ pub enum EnvelopeCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum QuotaCommand {
+    Set {
+        #[arg(long)]
+        account: AccountId,
+        #[arg(long)]
+        envelopes_per_month: Option<u32>,
+        #[arg(long)]
+        recipients_per_day: Option<u32>,
+        #[arg(long)]
+        users: Option<u32>,
+        #[arg(long)]
+        storage_mib: Option<u32>,
+        #[arg(long)]
+        api_calls_per_hour: Option<u32>,
+        #[arg(long)]
+        api_calls_per_30_seconds: Option<u32>,
+        #[arg(long)]
+        unlimited: Vec<String>,
+        #[arg(long)]
+        default: Vec<String>,
+    },
+}
+#[derive(Subcommand, Debug)]
 pub enum AccountCommand {
+    Suspend {
+        #[arg(long)]
+        account: AccountId,
+        #[arg(long, value_parser=["sending","all"])]
+        level: String,
+        #[arg(long)]
+        reason: String,
+    },
+    Resume {
+        #[arg(long)]
+        account: AccountId,
+    },
+    Quota {
+        #[command(subcommand)]
+        command: QuotaCommand,
+    },
+    Usage {
+        #[arg(long)]
+        account: Option<AccountId>,
+        #[arg(long)]
+        month: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     Set {
         #[arg(long, alias = "id")]
         account: AccountId,
@@ -307,8 +354,18 @@ pub enum ConsentCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum KeysCommand {
-    /// Prints a new master key in base64.
-    GenerateMaster,
+    /// Prints a new master key in base64, or saves it wrapped without printing it.
+    GenerateMaster {
+        #[arg(long, value_name = "FILE")]
+        wrapped: Option<PathBuf>,
+    },
+    /// Wraps the configured plain master key in a new file.
+    WrapMaster {
+        #[arg(long, value_name = "FILE", alias = "wrapped")]
+        out: PathBuf,
+    },
+    /// Replaces the wrapped file after rotation at the KMS.
+    RewrapMaster,
     /// Makes a new live key and retires the old one; prints the new key's ID.
     Rotate {
         #[command(subcommand)]
@@ -433,7 +490,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             return Ok(());
         }
         Command::Keys {
-            command: KeysCommand::GenerateMaster,
+            command: KeysCommand::GenerateMaster { wrapped: None },
         } => {
             println!("{}", MasterKey::generate().to_base64());
             return Ok(());
@@ -461,6 +518,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
             return crate::healthcheck::check(&config.server)
                 .await
                 .map_err(|e| Failure::other(format!("{e:#}")));
+        }
+        if let Command::Keys { ref command } = cli.command {
+            use crate::bootstrap::kms;
+            match command {
+                KeysCommand::GenerateMaster {
+                    wrapped: Some(path),
+                } => {
+                    return kms::wrap(&config.crypto, MasterKey::generate(), path)
+                        .await
+                        .map_err(Failure::startup);
+                }
+                KeysCommand::WrapMaster { out } => {
+                    let key = crate::bootstrap::master_key(&config).map_err(Failure::startup)?;
+                    return kms::wrap(&config.crypto, key, out)
+                        .await
+                        .map_err(Failure::startup);
+                }
+                KeysCommand::RewrapMaster => {
+                    return kms::rewrap(&config.crypto).await.map_err(Failure::startup);
+                }
+                _ => {}
+            }
         }
         let boot = match cli.command {
             Command::Migrate => Boot::Migrate,
@@ -534,6 +613,89 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 println!("{report}");
                 Ok(())
             }
+            Command::Account {
+                command:
+                    AccountCommand::Suspend {
+                        account,
+                        level,
+                        reason,
+                    },
+            } => {
+                let level = if level == "all" {
+                    signxline_store::SuspensionLevel::All
+                } else {
+                    signxline_store::SuspensionLevel::Sending
+                };
+                crate::admin::suspension(&app, account, Some((level, reason)))
+                    .await
+                    .map_err(Failure::other)
+            }
+            Command::Account {
+                command: AccountCommand::Resume { account },
+            } => crate::admin::suspension(&app, account, None)
+                .await
+                .map_err(Failure::other),
+            Command::Account {
+                command:
+                    AccountCommand::Quota {
+                        command:
+                            QuotaCommand::Set {
+                                account,
+                                unlimited,
+                                default,
+                                envelopes_per_month,
+                                recipients_per_day,
+                                users,
+                                storage_mib,
+                                api_calls_per_hour,
+                                api_calls_per_30_seconds,
+                            },
+                    },
+            } => {
+                let q = signxline_core::quotas::Quotas {
+                    envelopes_per_month,
+                    recipients_per_day,
+                    users,
+                    storage_mib,
+                    api_calls_per_hour,
+                    api_calls_per_30_seconds,
+                };
+                let mut changes = std::collections::BTreeMap::new();
+                for (field, value) in q.fields() {
+                    if value.is_some() {
+                        changes.insert(field.to_owned(), Some(value));
+                    }
+                }
+                for (fields, value) in [(unlimited, Some(None)), (default, None)] {
+                    for field in fields {
+                        let key = field.replace('-', "_");
+                        if !q.fields().iter().any(|(name, _)| *name == key)
+                            || changes.insert(key, value).is_some()
+                        {
+                            return Err(Failure::other("Unknown or repeated quota field"));
+                        }
+                    }
+                }
+                if changes.is_empty() {
+                    return Err(Failure::other("Choose a quota field"));
+                }
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let lock = tx.change_rights(account).await.map_err(Failure::other)?;
+                for (field, value) in changes {
+                    tx.set_quota(&lock, &field, value)
+                        .await
+                        .map_err(Failure::other)?;
+                }
+                tx.commit().await.map_err(Failure::other)
+            }
+            Command::Account {
+                command:
+                    AccountCommand::Usage {
+                        account,
+                        month,
+                        json,
+                    },
+            } => usage(&app, account, month, json).await,
             Command::Account {
                 command:
                     AccountCommand::Set {
@@ -724,12 +886,83 @@ fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Dev { .. }
             | Command::RenderWorker { .. }
             | Command::Keys {
-                command: KeysCommand::GenerateMaster,
+                command:
+                    KeysCommand::GenerateMaster { .. }
+                    | KeysCommand::WrapMaster { .. }
+                    | KeysCommand::RewrapMaster,
             } => Ok(()),
         }
     })
 }
 
+async fn usage(
+    app: &App,
+    account: Option<AccountId>,
+    month: Option<String>,
+    json: bool,
+) -> Result<(), Failure> {
+    let day = if let Some(m) = month {
+        let invalid = || Failure::other("Expected YYYY-MM");
+        let (y, n) = m.split_once('-').ok_or_else(invalid)?;
+        if y.len() != 4 || n.len() != 2 || !y.bytes().chain(n.bytes()).all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        time::Date::from_calendar_date(
+            y.parse().map_err(|_| invalid())?,
+            time::Month::try_from(n.parse::<u8>().map_err(|_| invalid())?)
+                .map_err(|_| invalid())?,
+            1,
+        )
+        .map_err(|_| invalid())?
+    } else {
+        time::OffsetDateTime::now_utc().date()
+    };
+    let month = format!("{:04}-{:02}", day.year(), day.month() as u8);
+    let mut tx = app.store.begin().await.map_err(Failure::other)?;
+    let ids = match account {
+        Some(a) => vec![a],
+        None => tx.hosted_accounts().await.map_err(Failure::other)?,
+    };
+    let mut rows = vec![];
+    if !json {
+        println!("ACCOUNT\tNAME\tMONTH\tENVELOPES\tRECIPIENTS\tUSERS\tBYTES\tSUSPENSION\tLIMITS");
+    }
+    for a in ids {
+        let name = tx
+            .get_account(a)
+            .await
+            .map_err(Failure::other)?
+            .ok_or_else(|| Failure::other("Unknown account"))?
+            .name;
+        let q = app
+            .config
+            .quotas
+            .resolve(&tx.account_limits(a).await.map_err(Failure::other)?);
+        let u = tx.usage(a, day).await.map_err(Failure::other)?;
+        let suspension = tx
+            .suspension(a)
+            .await
+            .map_err(Failure::other)?
+            .map(|s| format!("{:?}", s.level).to_lowercase());
+        if json {
+            rows.push(serde_json::json!({"account":a,"name":name,"month":month,"envelopes":u.month_envelopes,"recipients":u.month_recipients,"users":u.users,"storage_bytes":u.stored_bytes,"limits":q,"suspension":suspension}));
+        } else {
+            println!(
+                "{a}\t{name:?}\t{month}\t{}\t{}\t{}\t{}\t{}\t{}",
+                u.month_envelopes,
+                u.month_recipients,
+                u.users,
+                u.stored_bytes,
+                suspension.as_deref().unwrap_or("-"),
+                serde_json::json!(q)
+            );
+        }
+    }
+    if json {
+        println!("{}", serde_json::Value::Array(rows));
+    }
+    Ok(())
+}
 fn print_output(out: crate::seal::Output) {
     for note in out.notes {
         eprintln!("{note}");

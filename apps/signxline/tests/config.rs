@@ -907,3 +907,83 @@ fn sms_settings() {
         Ok(())
     });
 }
+
+#[test]
+fn kms_sources_and_endpoints() {
+    Jail::expect_with(|jail| {
+        let vault = "vault: {url: https://vault.example, key: app, token_file: token}";
+        let aws = "aws: {region: eu-central-1, key_id: example}";
+        for (fields, name) in [
+            ("wrapped_master_key_file: file", "crypto.kms"),
+            (
+                "wrapped_master_key_file: file, master_key: secret",
+                "crypto.master_key",
+            ),
+            (
+                "wrapped_master_key_file: file, master_key_file: plain",
+                "crypto.master_key_file",
+            ),
+            ("kms: {}", "crypto.kms.vault"),
+            (&format!("kms: {{{vault}, {aws}}}"), "crypto.kms.aws"),
+            (
+                &format!("kms: {{{}}}", vault.replace("https:", "http:")),
+                "crypto.kms.vault.url",
+            ),
+            (
+                "kms: {aws: {region: eu, key_id: app, endpoint: 'http://example.org'}}",
+                "crypto.kms.aws.endpoint",
+            ),
+        ] {
+            jail.create_file("c.yaml", &format!("crypto: {{{fields}}}"))?;
+            let err = load_config(Some("c.yaml".as_ref()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name) && !err.contains("secret"), "{err}");
+        }
+        for fields in [
+            format!("kms: {{{vault}}}"),
+            format!("master_key: secret, kms: {{{aws}}}"),
+            format!("wrapped_master_key_file: file, kms: {{{vault}}}"),
+        ] {
+            jail.create_file("c.yaml", &format!("crypto: {{{fields}}}"))?;
+            load_config(Some("c.yaml".as_ref())).unwrap();
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn signup_loads() {
+    Jail::expect_with(|jail| {
+        assert!(!load_config(None).unwrap().signup.enabled);
+        for quotas in ["{}", "{users: 0, envelopes_per_month: 20}"] {
+            jail.create_file("signup.yaml",&format!("signup:\n  enabled: true\n  quotas: {quotas}\n  blocked_domains: [example.org]\n"))?;
+            let signup = load_config(Some("signup.yaml".as_ref())).unwrap().signup;
+            assert!(signup.enabled);
+            assert_eq!(signup.per_day, 100);
+            assert_eq!(signup.blocked_domains, ["example.org"]);
+            let q = signup.quotas.unwrap();
+            assert_eq!(q.users, (quotas != "{}").then_some(0));
+            assert_eq!(q.envelopes_per_month, (quotas != "{}").then_some(20));
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn hosting_example() {
+    Jail::expect_with(|jail| {
+        let yaml = include_str!("../../../docs/hosting.md")
+            .split_once("```yaml\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        jail.create_file("hosting.yaml", yaml)?;
+        let config = load_config(Some("hosting.yaml".as_ref())).unwrap();
+        signxline::config::check_mail_config(&config).unwrap();
+        assert!(config.signup.enabled);
+        Ok(())
+    });
+}

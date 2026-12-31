@@ -349,6 +349,7 @@ pub(crate) async fn for_page<'a>(
         .map_err(store_error)?
         .is_none_or(|w| w.failure_code.is_none() && w.expires_at.is_none_or(|at| at > now(state)))
     {
+        crate::limits::available(&mut *tx, at.account, false).await?;
         return Ok(tx);
     }
     require_live(tx, state, at).await
@@ -373,11 +374,21 @@ async fn locked<'a>(
     {
         return Err(WriteError::SessionOver);
     }
-    match expire_if_due(&mut *tx, state, at.account, at.envelope).await? {
-        Gate::Live => Ok(Some(tx)),
-        Gate::Blocked => Err(WriteError::SessionOver),
+    let gate = expire_if_due(&mut *tx, state, at.account, at.envelope).await?;
+    // A refusal must not roll back an expiry or expose the terminal page.
+    let access = crate::limits::available(&mut *tx, at.account, false).await;
+    match gate {
+        Gate::Live => {
+            access?;
+            Ok(Some(tx))
+        }
+        Gate::Blocked => {
+            access?;
+            Err(WriteError::SessionOver)
+        }
         Gate::Expired => {
             tx.commit().await.map_err(store_error)?;
+            access?;
             Ok(None)
         }
     }

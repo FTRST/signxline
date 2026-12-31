@@ -937,3 +937,31 @@ async fn sms_upgrade() {
     );
     raw.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn hosted_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::hosted_upgrade(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}
+
+#[tokio::test]
+async fn hosted_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::hosted_accounts(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}
+
+#[tokio::test]
+async fn hosted_signup() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::hosted_signup(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}
+
+#[tokio::test]
+async fn hosted_races() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::hosted_races(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}

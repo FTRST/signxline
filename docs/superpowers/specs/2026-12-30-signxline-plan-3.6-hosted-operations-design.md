@@ -92,7 +92,7 @@ says that there is a user now, and to sign in. No second account is made. If the
 first, an open invitation goes on as for any existing user, and the default account stays.
 Finishing the same link twice at once makes one account; the second gets the same page.
 
-**Limits:** five requests an hour from a client address in each process, as for the sign-in. Three
+**Limits:** five requests at once from a client address, then one every twelve minutes, in each process, as for the sign-in. Three
 mails a day to an address, ten times `per_day` sign-up mails a day in all, and `per_day` new
 accounts are counted in the database: a row for each day and kind that is raised only while it is
 under its limit, in the transaction that queues the mail or makes the account. Mails to people who
@@ -229,8 +229,8 @@ today; only a command that needs the key refuses it.
 - **The file** is JSON: a version, the KMS and key it was made with, the master key's ID and the
   wrapped key. The ID is checked after unwrapping, and the database's own check stays.
 - **Bound to its purpose:** AWS gets an encryption context, transit `associated_data`: the word
-  `signxline-master-key` and the key's ID. OpenBao's and Vault's pages both have to
-  confirm the field for decrypting; if one doesn't, it is left out for both, and D-0364 says so.
+  `signxline-master-key` and the key's ID. Both transit pages have the field for encrypting and
+  decrypting (read on 2026-12-30) but not for `rewrap`, so `rewrap-master` unwraps and wraps again.
 - **Calls:** ten seconds each, three tries with growing pauses, no redirects, https only unless
   the host is a loopback address. An error names the KMS, the step and the status, never the token
   or the answer's body.

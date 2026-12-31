@@ -326,6 +326,12 @@ struct Edits {
     audit: Vec<Value>,
     answer: Value,
 }
+struct UserBudget {
+    invitations: i64,
+    suspended: bool,
+    seats: i64,
+}
+
 impl Directory {
     fn update(
         &self,
@@ -334,7 +340,7 @@ impl Directory {
         group: Option<i64>,
         delete: Option<&str>,
         actor: &str,
-        mut quota: i64,
+        mut budget_left: UserBudget,
     ) -> Result<Edits, ApiError> {
         let rows = if one.is_some() {
             std::slice::from_ref(input)
@@ -391,9 +397,29 @@ impl Directory {
                 results.push(failure(change.err().unwrap_or(BAD), "userId", v));
                 continue;
             }
+            let opening = old.status == "Closed" && new.status != "Closed";
+            if opening && budget_left.suspended {
+                let refused = ApiError::AccountLacksPermissions {
+                    setting: "suspended",
+                };
+                if one.is_some() {
+                    return Err(refused);
+                }
+                results.push(failure(refused.code(), "userId", v));
+                continue;
+            }
+            if opening && budget_left.seats <= 0 {
+                if one.is_some() {
+                    return Err(ApiError::AccountLacksPermissions {
+                        setting: "quotas.users",
+                    });
+                }
+                results.push(failure("USER_LIMIT_EXCEEDED", "userId", v));
+                continue;
+            }
             let sending =
                 new.invited && new.status == "ActivationSent" && v.get("userStatus").is_some();
-            if sending && quota <= 0 {
+            if sending && budget_left.invitations <= 0 {
                 if one.is_some() {
                     return Err(Invalid);
                 }
@@ -408,10 +434,12 @@ impl Directory {
                 results.push(failure("REQUEST_TOO_LARGE", "userId", v));
                 continue;
             }
+            budget_left.seats +=
+                i64::from(old.status != "Closed" && new.status == "Closed") - i64::from(opening);
             admins = left;
             results.push(result);
             if sending {
-                quota -= 1;
+                budget_left.invitations -= 1;
                 resend.push(new.clone());
             }
             if sending || new != *old {
@@ -515,7 +543,7 @@ pub(crate) async fn handle(
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;
-    caller.check.require(held.rights)?;
+    caller.check.member(held.rights, held.suspension)?;
     let codes = codes?;
     let admin = held.rights.has(Right::Admin);
     let rows = match input.as_ref() {
@@ -711,7 +739,8 @@ pub(crate) async fn handle(
         at,
     };
     let (answer, action, audit) = if creating {
-        batch.create(&mut *tx, &d, &input, codes).await?
+        let seats = crate::limits::seats(&mut *tx, &state, account).await?;
+        batch.create(&mut *tx, &d, &input, codes, seats).await?
     } else if groups {
         groups::write(&mut *tx, &lock, &d, &method, &input).await?
     } else {
@@ -727,7 +756,18 @@ pub(crate) async fn handle(
         } else {
             0
         };
-        let edits = d.update(&input, one, group, delete, &actor, quota)?;
+        let edits = d.update(
+            &input,
+            one,
+            group,
+            delete,
+            &actor,
+            UserBudget {
+                invitations: quota,
+                suspended: held.suspension.is_some(),
+                seats: crate::limits::seats(&mut *tx, &state, account).await?,
+            },
+        )?;
         batch.resend(&mut *tx, edits.resend).await?;
         closed.extend(
             edits

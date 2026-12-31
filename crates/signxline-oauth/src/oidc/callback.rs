@@ -24,6 +24,17 @@ pub(super) async fn callback(
         Ok(Err(error)) => return Err(error),
         Err(_) => return provider(&state, &b, OidcError::Late).await,
     };
+    if let Some(id) = crate::signup::signup_id(&b.pre) {
+        return crate::signup::verified(
+            &state,
+            &b.pre,
+            id,
+            address(&claims),
+            &b.client.config.issuer,
+            &claims.subject,
+        )
+        .await;
+    }
     let old = CookieKind::Session
         .read(req.headers(), state.dev_http)
         .map(|v| random::hash(v.expose()));
@@ -178,7 +189,11 @@ async fn finish(
                     };
                     tracing::info!(kind, "OIDC login refused");
                     tx.rollback().await.map_err(db)?;
-                    return Err(PageError::NoIdentity);
+                    return Err(if kind == "suspended" {
+                        PageError::AccountUnavailable
+                    } else {
+                        PageError::NoIdentity
+                    });
                 }
             };
         let now = state.clock.now();
@@ -270,6 +285,13 @@ async fn find_user(
             return Ok(Found::Denied("invitation"));
         };
         let lock = tx.change_rights(account).await?;
+        if tx
+            .suspension(account)
+            .await?
+            .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+        {
+            return Ok(Found::Denied("suspended"));
+        }
         let Some(i) = tx.use_invitation(&lock, hash, clock.now()).await? else {
             return Ok(Found::Conflict);
         };

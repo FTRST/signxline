@@ -1462,3 +1462,82 @@ fn unlink_ends_sessions() {
         assert_eq!(tx.delete_user_sessions(user).await.unwrap(), 0);
     });
 }
+
+#[test]
+fn kms_commands_fail_before_opening_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    let file = dir.path().join("master");
+    for args in [
+        vec![
+            "keys",
+            "generate-master",
+            "--wrapped",
+            file.to_str().unwrap(),
+        ],
+        vec!["keys", "wrap-master", "--out", file.to_str().unwrap()],
+        vec!["keys", "rewrap-master"],
+    ] {
+        let out = signxline(&cfg).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(stderr(&out).contains("crypto.") && !stderr(&out).contains(KEY_A));
+        assert!(!file.exists());
+    }
+    let cfg = config(dir.path(), None);
+    let yaml = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg,format!("{yaml}crypto:\n  wrapped_master_key_file: {}\n  kms:\n    vault: {{url: https://vault.example, key: example, token_file: missing}}\n",file.display())).unwrap();
+    let out = signxline(&cfg).arg("serve").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("crypto.wrapped_master_key_file"));
+    assert!(!dir.path().join("db.sqlite").exists());
+    let out = signxline(&cfg).arg("healthcheck").output().unwrap();
+    assert!(!stderr(&out).contains("master_key"));
+    signxline(&cfg).arg("version").assert().success();
+}
+
+#[tokio::test]
+async fn kms_openbao() {
+    let Ok(token) = std::env::var("SIGNXLINE_TEST_BAO_TOKEN_FILE") else {
+        println!("skipped: SIGNXLINE_TEST_BAO_TOKEN_FILE unset");
+        return;
+    };
+    let pg = common::PgSchema::new()
+        .await
+        .expect("OpenBao test needs PostgreSQL");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("server.yaml");
+    let file = dir.path().join("master.wrapped");
+    let write = |source: &str| {
+        let yaml = format!(
+            "store:\n  url: {}\nblobs:\n  kind: disk\n  path: {}\ncrypto:\n  {source}\n  kms:\n    vault:\n      url: http://127.0.0.1:8200\n      key: signxline\n      token_file: {token}\n",
+            pg.url(),
+            dir.path().join("blobs").display()
+        );
+        std::fs::write(&cfg, yaml).unwrap();
+    };
+    let run = |args: &[&str]| {
+        let out = signxline(&cfg).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        if args[0] == "keys" {
+            assert!(out.stdout.is_empty());
+        }
+    };
+    write(&format!("master_key: {KEY_A}"));
+    run(&["migrate"]);
+    run(&["keys", "wrap-master", "--out", file.to_str().unwrap()]);
+    write(&format!("wrapped_master_key_file: {}", file.display()));
+    run(&["migrate"]);
+    run(&["keys", "rewrap-master"]);
+    run(&["migrate"]);
+    let new = dir.path().join("new.wrapped");
+    run(&[
+        "keys",
+        "generate-master",
+        "--wrapped",
+        new.to_str().unwrap(),
+    ]);
+    write(&format!("wrapped_master_key_file: {}", new.display()));
+    run(&["keys", "rewrap-master"]);
+    pg.drop().await;
+}

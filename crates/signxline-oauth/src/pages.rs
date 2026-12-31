@@ -78,6 +78,7 @@ pub(crate) enum PageError {
     /// The form's CSRF token or its cookie is missing or wrong, or the
     /// session may not post this form yet: `403`.
     Forbidden,
+    AccountUnavailable,
     NoIdentity,
     /// The pending request or the login session is unknown, bound to
     /// another cookie, or expired: `400`.
@@ -97,7 +98,9 @@ impl PageError {
             PageError::BadRequest | PageError::Expired | PageError::TooManyCodes => {
                 StatusCode::BAD_REQUEST
             }
-            PageError::NoIdentity | PageError::Forbidden => StatusCode::FORBIDDEN,
+            PageError::AccountUnavailable | PageError::NoIdentity | PageError::Forbidden => {
+                StatusCode::FORBIDDEN
+            }
             PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -106,7 +109,7 @@ impl PageError {
     fn title(self) -> &'static str {
         match self {
             PageError::BadRequest => "Request not valid",
-            PageError::NoIdentity => "Sign-in refused",
+            PageError::AccountUnavailable | PageError::NoIdentity => "Sign-in refused",
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
@@ -119,6 +122,9 @@ impl PageError {
         match self {
             PageError::BadRequest => {
                 "This sign-in request cannot be used. Go back to the application and try again."
+            }
+            PageError::AccountUnavailable => {
+                "This account cannot be used. Contact the server operator."
             }
             PageError::NoIdentity => "This login has no user here. Ask an administrator for help.",
             PageError::Forbidden => {
@@ -178,6 +184,7 @@ pub(crate) fn signed_out() -> Response {
 /// The login form of one pending request. Holds the request ID and the CSRF
 /// token, so it has no `Debug`.
 pub(crate) struct LoginPage<'a> {
+    pub signup: bool,
     pub oidc: Option<&'a crate::oidc::Oidc>,
     /// The integration key's name, shown to the user.
     pub key_name: &'a str,
@@ -211,6 +218,9 @@ impl LoginPage<'_> {
              {alert}",
             key = escape(self.key_name)
         );
+        if self.signup {
+            main.push_str(r#"<p><a href="/oauth/signup">Create an account</a></p>"#);
+        }
         if let Some(provider) = self.oidc {
             main.push_str(&format!(r#"<p><a class="provider" href="/oauth/oidc/start?request_id={}">Continue with {}</a></p>"#,escape(self.request_id),escape(&provider.name)));
             if !provider.password_login() {
@@ -330,7 +340,10 @@ impl ConsentPage<'_> {
 /// besides `'self'`, or `'self'` only when the origin cannot be named
 /// safely.
 pub(crate) fn invitation(main: &str, script: Option<&str>) -> Response {
-    let mut page = html(StatusCode::OK, document("Account invitation", main), None);
+    form_page("Account invitation", main, script)
+}
+pub(crate) fn form_page(title: &str, main: &str, script: Option<&str>) -> Response {
+    let mut page = html(StatusCode::OK, document(title, main), None);
     if let Some(script) = script {
         use base64::Engine;
         use sha2::Digest;

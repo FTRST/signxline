@@ -10,6 +10,7 @@ use signxline_oauth::RetryAfter;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SigningError {
+    Unavailable,
     UnknownLink,
     /// The session has ended, or the cookie isn't its own.
     /// Where a page opened by a view goes is added around the routes of a
@@ -45,6 +46,7 @@ pub(crate) fn over_with(redirect: String) -> Response {
 impl SigningError {
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
+            SigningError::Unavailable => (StatusCode::FORBIDDEN, "unavailable"),
             SigningError::UnknownLink => (StatusCode::NOT_FOUND, "unknown_link"),
             SigningError::SessionOver => (StatusCode::UNAUTHORIZED, "session_over"),
             SigningError::NoCookie => (StatusCode::UNAUTHORIZED, "no_cookie"),
@@ -66,6 +68,9 @@ impl SigningError {
 
 impl From<ApiError> for SigningError {
     fn from(e: ApiError) -> SigningError {
+        if e.code() == "ACCOUNT_SUSPENDED" {
+            return Self::Unavailable;
+        }
         if let ApiError::Unprintable(id) = e {
             return Self::InvalidFields(vec![id]);
         }

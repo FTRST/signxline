@@ -12,6 +12,8 @@ mod bulk;
 mod completion;
 mod connect;
 mod directory;
+mod hosted;
+pub use hosted::*;
 mod identity;
 pub use identity::{Identity, IdentityTx};
 mod envelopes;
@@ -209,6 +211,7 @@ pub trait Tx:
     + DirectoryTx
     + BrandTx
     + SigningGroupTx
+    + HostedTx
     + IdentityTx
     + RightsTx
     + ConnectTx

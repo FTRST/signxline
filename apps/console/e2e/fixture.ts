@@ -98,9 +98,8 @@ function enrol(server: Server) {
   };
 }
 
-export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"): Promise<void> {
+export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse", signedIn = false): Promise<void> {
   const server = servers.get(page)!;
-  const code = enrol(server);
   async function tabTo(target: Locator) {
     await expect(target).toBeVisible();
     await expect(target).toBeEnabled();
@@ -136,14 +135,17 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"):
     await page.keyboard.type(typeof value === "string" ? value : value());
   }
 
-  await page.goto(server.origin + "/console/login");
-  // The page focuses this field by itself, in Firefox sometimes late.
-  await expect(page.getByLabel("Email address")).toBeFocused();
-  await enter(page.getByLabel("Email address"), "admin@example.test");
-  await enter(page.getByLabel("Password"), "change-me-now");
-  await press("Sign in");
-  await enter(page.getByLabel("Code"), code);
-  await press("Continue");
+  if (!signedIn) {
+    const code = enrol(server);
+    await page.goto(server.origin + "/console/login");
+    // The page focuses this field by itself, in Firefox sometimes late.
+    await expect(page.getByLabel("Email address")).toBeFocused();
+    await enter(page.getByLabel("Email address"), "admin@example.test");
+    await enter(page.getByLabel("Password"), "change-me-now");
+    await press("Sign in");
+    await enter(page.getByLabel("Code"), code);
+    await press("Continue");
+  }
   await press("New");
   const file = page.waitForEvent("filechooser");
   await activate(page.getByLabel("First file"));
@@ -191,6 +193,7 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"):
   for (const check of await page.getByLabel("I have checked this").all()) await activate(check);
   await press("Send now");
   await expect(page.locator("dd:visible").filter({ hasText: /^Sent$/ })).toBeVisible();
+  if (signedIn) return;
   for (const person of people) {
     await page.goto(await server.mail(person.email));
     await review(page, activate);

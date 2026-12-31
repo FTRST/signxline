@@ -340,9 +340,13 @@ pub async fn run(state: &ApiState, job: &Job) -> Result<(), crate::jobs::JobFail
         _ => return Ok(()),
     };
     let id = serde_json::from_value(job.payload.clone()).map_err(|_| unfinished())?;
-    deliver(state, id, job.id, work)
-        .await
-        .map_err(|_| unfinished())
+    deliver(state, id, job.id, work).await.map_err(|e| {
+        if e.code() == "ACCOUNT_SUSPENDED" {
+            crate::jobs::JobFailure::Permanent("account suspended".into())
+        } else {
+            unfinished()
+        }
+    })
 }
 
 fn unfinished() -> crate::jobs::JobFailure {
@@ -451,6 +455,15 @@ async fn deliver(
         return tx.commit().await.map_err(store_error);
     }
 
+    if let Err(e) = crate::limits::available(&mut *tx, at.account, false).await {
+        if e.code() == "ACCOUNT_SUSPENDED" {
+            c.status = "refused".into();
+            c.encrypted = None;
+            tx.save_phone_code(id, &c).await.map_err(store_error)?;
+            tx.commit().await.map_err(store_error)?;
+        }
+        return Err(e);
+    }
     let code = String::from_utf8(open(state, &c)?).map_err(|_| ApiError::Internal)?;
     c.status = "reserved".into();
     tx.reserve_phone_send(job.0, id, &c.way, &to.masked())

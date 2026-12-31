@@ -24,7 +24,7 @@ use signxline_core::{UserId, password_rules::PasswordRules};
 use signxline_store::{AccountChange, Invitation, StoreError, User, UserStatus};
 use std::{net::SocketAddr, sync::Arc};
 
-const SCRIPT: &str = "if(location.hash){document.getElementById('link').value=location.hash.slice(1);history.replaceState(null,'',location.pathname);document.forms[0].requestSubmit()}";
+pub(crate) const SCRIPT: &str = "if(location.hash){document.getElementById('link').value=location.hash.slice(1);history.replaceState(null,'',location.pathname);document.forms[0].requestSubmit()}";
 
 fn limit(state: &OAuthState, peer: SocketAddr) -> Result<(), PageError> {
     state
@@ -295,6 +295,15 @@ async fn accept(
     loop {
         let mut tx = state.store.begin().await?;
         let lock = tx.change_rights(account).await?;
+        if tx
+            .suspension(account)
+            .await?
+            .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+        {
+            return Ok(note(
+                "This account cannot be used. Contact the server operator.",
+            ));
+        }
         let Some(invite) = tx.use_invitation(&lock, hash, state.clock.now()).await? else {
             return Ok(expired());
         };

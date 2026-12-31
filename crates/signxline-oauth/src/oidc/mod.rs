@@ -54,7 +54,14 @@ pub(crate) async fn canonical(
     let path = req.uri().path();
     if let Some(config) = &state.oidc
         && req.method() == axum::http::Method::GET
-        && matches!(path, "/oauth/auth" | "/console/login" | "/oauth/oidc/start")
+        && matches!(
+            path,
+            "/oauth/auth"
+                | "/console/login"
+                | "/oauth/oidc/start"
+                | "/oauth/signup"
+                | "/oauth/signup/finish"
+        )
         && let Some(host) = crate::host::request_host(&req)
         && state
             .hosts
@@ -134,12 +141,16 @@ struct Browser {
 }
 impl Browser {
     async fn retry(&self, state: &OAuthState, message: &str) -> Result<Response, PageError> {
+        if crate::signup::signup_id(&self.pre).is_some() {
+            return Ok(crate::signup::retry(message));
+        }
         let (key, redirect) =
             crate::login::read_request(&*state.store, self.hash, self.binding, state.clock.now())
                 .await
                 .map_err(db)?
                 .ok_or(PageError::Expired)?;
         Ok(crate::pages::LoginPage {
+            signup: state.signup.enabled,
             oidc: state.oidc.as_deref(),
             key_name: &key,
             request_id: self.id.expose(),
@@ -169,6 +180,9 @@ impl Browser {
         let pre = CookieKind::PreLogin
             .read(req.headers(), state.dev_http)
             .ok_or(PageError::Forbidden)?;
+        if !state.signup.enabled && crate::signup::signup_id(&pre).is_some() {
+            return Err(PageError::Expired);
+        }
         let id = request_id(state, pre.expose());
         let params = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
             .into_owned()
@@ -206,6 +220,15 @@ impl Browser {
         tx: &mut dyn Tx,
         now: OffsetDateTime,
     ) -> Result<(OffsetDateTime, Option<OffsetDateTime>), PageError> {
+        if let Some(id) = crate::signup::signup_id(&self.pre) {
+            let row = tx
+                .signup_by_id(id)
+                .await
+                .map_err(db)?
+                .filter(|s| s.used_at.is_none() && s.expires_at > now)
+                .ok_or(PageError::Expired)?;
+            return Ok((row.expires_at.min(now + time::Duration::minutes(10)), None));
+        }
         if let Some(r) = tx
             .get_auth_request(self.hash, self.binding, now)
             .await

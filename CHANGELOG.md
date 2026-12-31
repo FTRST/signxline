@@ -11,6 +11,11 @@ The desktop app has versions and releases of its own.
 
 ### Upgrade
 
+- **Limits and suspensions: stop all servers and workers for their migration.**
+  Older ones know neither, and could send past them. The migration counts what was
+  sent so far. Recipients who were removed since can't be counted. Take a backup
+  first; older versions refuse to start afterwards.
+
 - Stop all servers and workers before the SMS migration. Older workers
   cannot distinguish texts from mail. The migration rebuilds the notice
   index on the outbox and keeps existing mail and links.
@@ -56,6 +61,14 @@ The desktop app has versions and releases of its own.
   refused. Until now the field was ignored.
 
 ### Added
+
+- For those who run signxline for others, see [the guide](docs/hosting.md):
+  people can sign up by themselves, accounts can have limits for envelopes,
+  recipients, users, storage and API calls, and an account can be suspended. All of
+  this is off until the operator sets it.
+- Metrics for each account at `/metrics/accounts`, and `signxline account usage`.
+- The master key can stay wrapped by Vault, OpenBao or AWS KMS, see [the guide](docs/kms.md).
+- `abuse_url` puts a link "Report abuse" into mails to recipients and the help of the signing page.
 
 - Send invitations by text or by email and text with an optional SMS
   provider. Check a phone by text or call. The console shows delivery and

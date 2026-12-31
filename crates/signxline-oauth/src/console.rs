@@ -75,6 +75,7 @@ async fn login(
         .set(state.dev_http, &pre)
         .map_err(|e| server_error("cookie", &e))?;
     let page = LoginPage {
+        signup: state.signup.enabled,
         oidc: state.oidc.as_deref(),
         key_name: "signxline",
         request_id: request.expose(),
