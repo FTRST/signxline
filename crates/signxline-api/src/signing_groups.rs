@@ -393,6 +393,10 @@ pub(crate) fn bad_group(reason: &str) -> ApiError {
     }
 }
 
+pub(crate) fn twice() -> ApiError {
+    bad_group("The group occurs twice at one routing order.")
+}
+
 pub(crate) async fn lookup(
     tx: &mut dyn Tx,
     state: &ApiState,
@@ -439,7 +443,7 @@ pub(crate) fn unique<'a>(
         if let Some(id) = r.group_id()
             && !seen.insert((r.routing_order, id))
         {
-            return Err(bad_group("The group occurs twice at one routing order."));
+            return Err(twice());
         }
     }
     Ok(())

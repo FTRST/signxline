@@ -13,7 +13,7 @@ on_both_databases! {
     name_defaults_to_the_groups, group_conflicts,
     html_for_a_group, duplicate_and_hosted_groups, copies_and_certified,
     no_switch_after_the_end, fixed_group_in_template,
-    add_a_group, no_bulk_group,
+    add_a_group, bulk_groups_and_people, bulk_group_errors, a_group_emptied_before_its_bulk_copy,
     a_group_fills_a_role, switching_ends_links_and_work, an_empty_group_cant_be_sent, a_deleted_group_cant_be_sent, a_scheduled_send_becomes_a_draft, a_delayed_send_becomes_a_draft,
     a_group_in_use_stays, ids_of_another_account,
 }
@@ -786,35 +786,197 @@ async fn add_a_group() {
     );
 }
 
-async fn no_bulk_group() {
-    let e = env().await;
-    let id = team(&e).await;
+/// Makes a list and answers what came of it.
+async fn list(e: &Env, token: &str, copies: Value) -> Value {
+    let (_, _, v) = e
+        .call(
+            "BulkSendV2CRUD_PostBulkSendList",
+            Method::POST,
+            &account_path(e.a.id, "/bulk_send_lists"),
+            Some(token),
+            Some(&json!({"name":"Test","bulkCopies":copies})),
+        )
+        .await;
+    v
+}
+
+/// Tests the list against the draft, or sends it.
+async fn bulk(e: &Env, token: &str, list: &Value, source: &str, send: bool) -> Value {
+    let (op, end) = match send {
+        true => ("BulkSendV2Send_PostBulkSendRequest", "send"),
+        false => ("BulkSendV2Test_PostBulkSendTestRequest", "test"),
+    };
+    let list = list["listId"].as_str().unwrap_or_else(|| panic!("{list}"));
+    let (_, _, v) = e
+        .call(
+            op,
+            Method::POST,
+            &account_path(e.a.id, &format!("/bulk_send_lists/{list}/{end}")),
+            Some(token),
+            Some(&json!({"envelopeOrTemplateId":source})),
+        )
+        .await;
+    v
+}
+
+async fn other_team(e: &Env) -> String {
+    let body = json!({"groups":[{"groupName":"Other","users":[user(2)]}]});
+    let v = call(e, Method::POST, "", body).await;
+    v["groups"][0]["signingGroupId"].as_str().unwrap().into()
+}
+
+/// A line names a group or a person, whichever of them the draft has.
+async fn bulk_groups_and_people() {
+    let e = common::env_pdf().await;
+    let (id, other) = (team(&e).await, other_team(&e).await);
     let token = e.token_a(&e.sender_a).await;
     let mut body = definition(&id);
     body["status"] = json!("created");
     let source = e.create_envelope(&token, &body).await;
-    let (_,_,v)=e.call("BulkSendV2CRUD_PostBulkSendList",Method::POST,&account_path(e.a.id,"/bulk_send_lists"),Some(&token),Some(&json!({"name":"Test","bulkCopies":[{"recipients":[{"recipientId":"1","name":"One","email":"one@example.org"}]}]}))).await;
-    let list = v["listId"].as_str().unwrap();
+    let list = list(
+        &e,
+        &token,
+        json!([
+            {"recipients":[{"recipientId":"1","signingGroupId":id}]},
+            {"recipients":[{"recipientId":"1","name":"Lawyers","signingGroupId":other.parse::<i64>().unwrap()}]},
+            {"recipients":[{"recipientId":"1","name":"One","email":"one@example.org","signingGroupId":""}]},
+        ]),
+    )
+    .await;
+    assert_eq!(
+        list["bulkCopies"][1]["recipients"][0],
+        json!({"recipientId":"1","name":"Lawyers","signingGroupId":other,"tabs":[]})
+    );
+    assert_eq!(
+        list["bulkCopies"][0]["recipients"][0],
+        json!({"recipientId":"1","signingGroupId":id,"tabs":[]})
+    );
+    let v = bulk(&e, &token, &list, &source.to_string(), false).await;
+    assert_eq!(v["canBeSent"], true, "{v}");
+    let v = bulk(&e, &token, &list, &source.to_string(), true).await;
+    assert_eq!(v["batchSize"], "3", "{v}");
+    let jobs = e.faults.enqueued("bulk.copy");
+    assert_eq!(jobs.len(), 3);
+    let expected = [
+        ("Team", "", Some(&id)),
+        ("Lawyers", "", Some(&other)),
+        ("One", "one@example.org", None),
+    ];
+    for ((_, job), (name, email, group)) in jobs.iter().zip(expected) {
+        signxline_api::jobs::bulk_job(&e.api, &job.payload, false)
+            .await
+            .unwrap();
+        let child = job.payload["childId"].as_str().unwrap().parse().unwrap();
+        let envelope = e.read_envelope(child).await;
+        assert_eq!(
+            envelope.status,
+            signxline_core::envelope::EnvelopeStatus::Sent
+        );
+        let row = e.read_recipients(child).await.remove(0);
+        assert_eq!((&*row.name, &*row.email), (name, email));
+        assert_eq!(row.group_id().map(|g| g.0.to_string()).as_ref(), group);
+    }
+    let to_members = e.faults.mails().into_iter().filter(|mail| {
+        assert_eq!(mail.kind, signxline_core::mail::MailKind::Invitation);
+        matches!(mail.to, signxline_store::MailTarget::Member(..))
+    });
+    assert_eq!(to_members.count(), 2);
+}
+
+async fn bulk_group_errors() {
+    let e = env().await;
+    let (id, other) = (team(&e).await, other_team(&e).await);
+    let token = e.token_a(&e.sender_a).await;
+    for (group, email) in [
+        (json!(id), "one@example.org"),
+        (json!("x"), ""),
+        (json!(-1), ""),
+    ] {
+        let person = json!({"recipientId":"1","email":email,"signingGroupId":group});
+        let v = list(&e, &token, json!([{"recipients":[person]}])).await;
+        assert_eq!(v["errorCode"], "INVALID_REQUEST_PARAMETER", "{v}");
+        assert!(v["message"].as_str().unwrap().contains("signingGroupId"));
+    }
+    empty(&e, &id).await;
+    let two = |routing: [u32; 2]| {
+        json!({"status":"created","emailSubject":"Review",
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":[
+                {"recipientId":"1","roleName":"A","routingOrder":routing[0]},
+                {"recipientId":"2","roleName":"B","routingOrder":routing[1]}]}})
+    };
+    let copy = |a: &str, b: &str| {
+        json!({"recipients":[
+            {"recipientId":"1","signingGroupId":a},{"recipientId":"2","signingGroupId":b}]})
+    };
+    let person = json!({"recipients":[{"recipientId":"1","signingGroupId":other},
+        {"recipientId":"2","name":"One","email":"one@example.org"}]});
+    let list = list(
+        &e,
+        &token,
+        json!([
+            person,
+            copy(&other, &other),
+            copy(&other, &id),
+            copy("999999", &other)
+        ]),
+    )
+    .await;
+    for (routing, wrong) in [([1, 1], 3), ([1, 2], 2)] {
+        let source = e.create_envelope(&token, &two(routing)).await.to_string();
+        let v = bulk(&e, &token, &list, &source, false).await;
+        let details = v["validationErrorDetails"].as_array().unwrap();
+        assert_eq!(details.len(), wrong, "{v}");
+        let reasons = [
+            ("Copy 2", "twice"),
+            ("Copy 3", "no members"),
+            ("Copy 4", "does not exist"),
+        ];
+        for (detail, (copy, reason)) in details.iter().zip(&reasons[3 - wrong..]) {
+            let detail = detail.as_str().unwrap();
+            assert!(detail.contains(copy) && detail.contains(reason), "{detail}");
+        }
+        let v = bulk(&e, &token, &list, &source, true).await;
+        assert_eq!(v["errorCode"], "INVALID_REQUEST_PARAMETER", "{v}");
+    }
+}
+
+/// Only the copy with that group fails.
+async fn a_group_emptied_before_its_bulk_copy() {
+    let e = common::env_pdf().await;
+    let (id, other) = (team(&e).await, other_team(&e).await);
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["status"] = json!("created");
+    let source = e.create_envelope(&token, &body).await.to_string();
+    let copy = |id: &str| json!({"recipients":[{"recipientId":"1","signingGroupId":id}]});
+    let list = list(&e, &token, json!([copy(&id), copy(&other)])).await;
+    let batch = bulk(&e, &token, &list, &source, true).await;
+    empty(&e, &id).await;
+    for (_, job) in e.faults.enqueued("bulk.copy") {
+        signxline_api::jobs::bulk_job(&e.api, &job.payload, false)
+            .await
+            .unwrap();
+    }
+    let batch = batch["batchId"].as_str().unwrap();
     let (_, _, v) = e
         .call(
-            "BulkSendV2Test_PostBulkSendTestRequest",
-            Method::POST,
-            &account_path(e.a.id, &format!("/bulk_send_lists/{list}/test")),
+            "BulkSendV2Batch_GetBulkSendBatchStatus",
+            Method::GET,
+            &account_path(e.a.id, &format!("/bulk_send_batch/{batch}")),
             Some(&token),
-            Some(&json!({"envelopeOrTemplateId":source.to_string()})),
+            None,
         )
         .await;
     assert_eq!(
-        v["validationErrors"],
-        json!(["NOT_IMPLEMENTED_IN_THIS_RELEASE"]),
+        (&v["sent"], &v["failed"]),
+        (&json!("1"), &json!("1")),
         "{v}"
     );
-    assert!(
-        v["validationErrorDetails"][0]
-            .as_str()
-            .unwrap()
-            .contains("signingGroupId")
-    );
+    let error = &v["bulkErrors"][0];
+    assert_eq!(error["recipientEmails"], json!([]));
+    let text = error["errorMessage"].as_str().unwrap();
+    assert!(text.starts_with("INVALID_REQUEST_PARAMETER"), "{v}");
 }
 
 async fn fixed_group_in_template() {

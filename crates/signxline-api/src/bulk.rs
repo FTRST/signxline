@@ -1,7 +1,7 @@
 //! Bulk sends (D-0258): one draft goes out as many envelopes, each with the
 //! people and texts of one copy of a list. Lists and batches belong to the
 //! member who made them, and nobody else gets them, an admin neither.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -15,8 +15,8 @@ use signxline_core::{
     tabs::{TabType, value_check},
 };
 use signxline_store::{
-    BulkBatch, BulkCopy, BulkList, BulkListSummary, NewJob, Owner, SourceState, StoreError,
-    TabKind, Tx,
+    BulkBatch, BulkCopy, BulkList, BulkListSummary, NewJob, Owner, SigningGroupId, SourceState,
+    StoreError, TabKind, Tx,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -29,6 +29,7 @@ use crate::json::ApiJson;
 use crate::model::{date_time, opt_str_or_num};
 use crate::names::{BulkSendRequest, ContractType, RequestBody};
 use crate::recipients::email_is_valid;
+use crate::signing_groups::bad_group;
 use crate::state::ApiState;
 use crate::write::millis;
 
@@ -109,7 +110,6 @@ refused! {
     sms "smsAuthentication" "asks",
     social "socialAuthentications" "asks",
     providers "recipientSignatureProviders" "asks",
-    group "signingGroupId" "asks",
 }
 
 #[derive(Deserialize)]
@@ -123,6 +123,8 @@ struct RecipientInput {
     name: Option<String>,
     #[serde(default)]
     email: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    signing_group_id: Option<String>,
     #[serde(default)]
     tabs: Option<Vec<TabValue>>,
     #[serde(flatten)]
@@ -172,9 +174,22 @@ pub(crate) struct CopyRecipient {
     pub role_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_id: Option<String>,
+    /// A person has a name and an address. A group has no address, and its own name if
+    /// this is empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_group_id: Option<String>,
     pub tabs: Vec<TabValue>,
+}
+
+impl CopyRecipient {
+    fn group(&self) -> Option<SigningGroupId> {
+        let id = self.signing_group_id.as_ref()?;
+        id.parse().ok().map(SigningGroupId)
+    }
 }
 
 fn invalid<T>() -> Result<T, ApiError> {
@@ -210,14 +225,26 @@ fn check_recipient(
     if *by_role.get_or_insert(role) != role {
         return invalid();
     }
-    let (Some(name), Some(email)) = (given(input.name), given(input.email)) else {
-        return invalid();
+    let (name, email) = (given(input.name), given(input.email));
+    let signing_group_id = match given(input.signing_group_id) {
+        None => None,
+        Some(id) => match id.trim().parse::<i64>() {
+            Ok(n) if n > 0 => Some(n.to_string()),
+            _ => return Err(bad_group("Expected a group ID.")),
+        },
     };
-    if !named(&name) {
+    if name.as_ref().is_some_and(|n| !named(n)) {
         return invalid();
     }
-    if !email_is_valid(&email) {
-        return Err(ApiError::BulkSendEmailAddressNotValid);
+    match &email {
+        Some(_) if signing_group_id.is_some() => {
+            return Err(bad_group("Leave email empty for a group."));
+        }
+        Some(email) if name.is_some() && !email_is_valid(email) => {
+            return Err(ApiError::BulkSendEmailAddressNotValid);
+        }
+        _ if signing_group_id.is_some() || (name.is_some() && email.is_some()) => {}
+        _ => return invalid(),
     }
     let tabs = input.tabs.unwrap_or_default();
     if tabs.iter().any(|t| t.tab_label.trim().is_empty())
@@ -230,8 +257,9 @@ fn check_recipient(
     Ok(CopyRecipient {
         role_name,
         recipient_id,
-        name,
-        email,
+        name: name.unwrap_or_default(),
+        email: email.unwrap_or_default(),
+        signing_group_id,
         tabs,
     })
 }
@@ -453,10 +481,6 @@ fn check_source(source: &Gathered, list: &BulkList, owner: Owner) -> Result<(), 
     crate::phone::reject_bulk(&f.recipients)?;
     for (asked, field) in [
         (
-            f.recipients.iter().any(|r| r.group.is_some()),
-            "signingGroupId",
-        ),
-        (
             f.recipients.iter().any(|r| r.access_code_hash.is_some()),
             "accessCode",
         ),
@@ -501,6 +525,7 @@ fn map_copy(source: &Gathered, copy: &ListCopy) -> Result<Vec<u32>, ApiError> {
         return Err(missing());
     }
     let mut ids = Vec::new();
+    let mut groups = BTreeSet::new();
     for person in &copy.recipients {
         let mut found = f.recipients.iter().filter(|r| match &person.role_name {
             Some(role) => r
@@ -511,9 +536,15 @@ fn map_copy(source: &Gathered, copy: &ListCopy) -> Result<Vec<u32>, ApiError> {
                 person.recipient_id.as_ref().and_then(|id| id.parse().ok()) == Some(r.recipient_id)
             }
         });
-        let id = found.next().ok_or_else(missing)?.recipient_id;
+        let row = found.next().ok_or_else(missing)?;
+        let id = row.recipient_id;
         if found.next().is_some() || ids.contains(&id) {
             return Err(missing());
+        }
+        if let Some(group) = person.group()
+            && !groups.insert((row.routing_order, group))
+        {
+            return Err(crate::signing_groups::twice());
         }
         ids.push(id);
         for tab in &person.tabs {
@@ -555,6 +586,37 @@ fn can_be_sent(source: &Gathered, copy: &ListCopy) -> Result<(), ApiError> {
     let mut fields = source.fresh.custom_fields.clone();
     set_values(&mut fields, copy);
     crate::account_fields::require_filled(source.fresh.account_fields()?, &fields)
+}
+
+/// Why a group of the list can't be sent to, each group looked up once.
+async fn bad_groups(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+    copies: &[ListCopy],
+) -> Result<BTreeMap<SigningGroupId, &'static str>, ApiError> {
+    let people = copies.iter().flat_map(|copy| &copy.recipients);
+    let mut bad = BTreeMap::new();
+    for id in people
+        .filter_map(CopyRecipient::group)
+        .collect::<BTreeSet<_>>()
+    {
+        if let Err(reason) = crate::signing_groups::lookup(tx, state, account, id, true).await? {
+            bad.insert(id, reason);
+        }
+    }
+    Ok(bad)
+}
+
+fn check_groups(
+    bad: &BTreeMap<SigningGroupId, &'static str>,
+    copy: &ListCopy,
+) -> Result<(), ApiError> {
+    let mut groups = copy.recipients.iter().filter_map(CopyRecipient::group);
+    match groups.find_map(|id| bad.get(&id)) {
+        Some(reason) => Err(bad_group(reason)),
+        None => Ok(()),
+    }
 }
 
 /// Gives the fields the values of `copy`.
@@ -684,8 +746,12 @@ async fn submit(
         if source.frozen {
             return Err(ApiError::BulkSendEnvelopeNotInSendableState);
         }
+        let bad = bad_groups(&mut *tx, state, owner.account, &copies).await?;
         for (i, copy) in copies.iter().enumerate() {
-            if let Err(e) = map_copy(&source, copy).and_then(|_| can_be_sent(&source, copy)) {
+            if let Err(e) = map_copy(&source, copy)
+                .and_then(|_| check_groups(&bad, copy))
+                .and_then(|_| can_be_sent(&source, copy))
+            {
                 if send {
                     return Err(e);
                 }
@@ -782,7 +848,12 @@ pub(crate) async fn get_batch(
         if let Some(code) = &row.error {
             let copy: ListCopy = serde_json::from_str(&row.copy)
                 .map_err(|e| ApiError::internal("bulk report", &e))?;
-            let emails: Vec<_> = copy.recipients.iter().map(|r| &r.email).collect();
+            let emails: Vec<_> = copy
+                .recipients
+                .iter()
+                .map(|r| &r.email)
+                .filter(|e| !e.is_empty())
+                .collect();
             errors.push(json!({"created":time_text(row.settled_at.ok_or(ApiError::Internal)?)?,"envelopeId":row.child.to_string(),"errorMessage":format!("{code}: The copy could not be sent."),"recipientEmails":emails}));
         }
     }
