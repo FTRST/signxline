@@ -1755,7 +1755,12 @@ pub async fn get_envelope(
     let with_tabs = includes.recipients && includes_tabs(query.include.as_deref());
 
     crate::timers::expire_for_read(&state, &caller, envelope_id).await?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let writer = caller.writer();
+    let mut tx = crate::signing_groups::begin_observed(
+        &state,
+        &[Target::new(&state, &writer, envelope_id, None)],
+    )
+    .await?;
     let row = tx
         .get_envelope(
             caller.account.id,
@@ -1766,9 +1771,6 @@ pub async fn get_envelope(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    let writer = caller.writer();
-    crate::signing_groups::observe(&mut *tx, &Target::new(&state, &writer, envelope_id, None))
-        .await?;
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
     let policy = tx
         .workflow(caller.account.id, envelope_id)

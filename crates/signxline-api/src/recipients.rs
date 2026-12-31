@@ -882,8 +882,8 @@ pub(crate) async fn get_recipients_of(
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     });
     let target = Target::of(kind, state, &writer, envelope_id, None);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    crate::signing_groups::observe(&mut *tx, &target).await?;
+    let mut tx =
+        crate::signing_groups::begin_observed(state, std::slice::from_ref(&target)).await?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let held = if include_tabs {
         Some(crate::tabs::read_all(&mut *tx, caller, envelope_id, target.kind).await?)

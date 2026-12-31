@@ -102,8 +102,10 @@ async fn respond(
     filter: &EnvelopeFilter,
     includes: Includes,
 ) -> Result<EnvelopesInformation, ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    let (rows, total) = tx
+    // Read first without the write lock (#118); only a hold that may change
+    // needs it, and then the list is read again after each was observed.
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
+    let (mut rows, mut total) = tx
         .list_envelopes(caller.account.id, &caller.viewer, filter)
         .await
         .map_err(store_error)?;
@@ -115,12 +117,20 @@ async fn respond(
             .map(|r| r.id)
             .collect();
         ids.sort_unstable();
-        for id in ids {
-            crate::signing_groups::observe(
-                &mut *tx,
-                &crate::write::Target::new(state, &writer, id, None),
-            )
-            .await?;
+        let targets: Vec<_> = ids
+            .into_iter()
+            .map(|id| crate::write::Target::new(state, &writer, id, None))
+            .collect();
+        if crate::signing_groups::any_observe_due(&mut *tx, &targets).await? {
+            tx.rollback().await.map_err(store_error)?;
+            tx = state.store.begin().await.map_err(store_error)?;
+            for target in &targets {
+                crate::signing_groups::observe(&mut *tx, target).await?;
+            }
+            (rows, total) = tx
+                .list_envelopes(caller.account.id, &caller.viewer, filter)
+                .await
+                .map_err(store_error)?;
         }
     }
     let mut envelopes = Vec::with_capacity(rows.len());

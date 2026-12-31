@@ -482,9 +482,10 @@ pub(crate) async fn holds(tx: &mut dyn Tx, t: &Target<'_>, release: bool) -> Res
     Ok(())
 }
 
-/// Only an envelope with an outstanding hold needs a lock on a read.
-pub(crate) async fn observe(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(), ApiError> {
-    if t.kind == signxline_store::EnvelopeKind::Envelope
+/// Whether [`observe`] may write for `t`: only an envelope with an
+/// outstanding hold may.
+async fn observe_due(tx: &mut dyn Tx, t: &Target<'_>) -> Result<bool, ApiError> {
+    Ok(t.kind == signxline_store::EnvelopeKind::Envelope
         && tx
             .recipients(t.account().id, &t.viewer(), t.envelope_id, t.kind)
             .await
@@ -497,7 +498,44 @@ pub(crate) async fn observe(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(), ApiEr
                         signxline_core::envelope::RecipientStatus::Sent
                             | signxline_core::envelope::RecipientStatus::Delivered
                     )
-            })
+            }))
+}
+
+/// Any of `targets` [`observe`] may write for, read in `tx`.
+pub(crate) async fn any_observe_due(
+    tx: &mut dyn Tx,
+    targets: &[Target<'_>],
+) -> Result<bool, ApiError> {
+    for t in targets {
+        if observe_due(&mut *tx, t).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A transaction to read `targets` in, each observed: one that only reads
+/// (#118) unless a hold of one of them may change, else a write transaction
+/// in which each was [`observe`]d.
+pub(crate) async fn begin_observed<'s>(
+    state: &'s ApiState,
+    targets: &[Target<'_>],
+) -> Result<Box<dyn Tx + 's>, ApiError> {
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
+    if !any_observe_due(&mut *tx, targets).await? {
+        return Ok(tx);
+    }
+    tx.rollback().await.map_err(store_error)?;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    for t in targets {
+        observe(&mut *tx, t).await?;
+    }
+    Ok(tx)
+}
+
+/// Only an envelope with an outstanding hold needs a lock on a read.
+pub(crate) async fn observe(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(), ApiError> {
+    if observe_due(&mut *tx, t).await?
         && tx
             .lock_envelope(t.account().id, &t.viewer(), t.envelope_id, t.kind)
             .await
