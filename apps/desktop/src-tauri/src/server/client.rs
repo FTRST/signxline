@@ -1,5 +1,6 @@
 //! Keep the destination and the bearer together. Callers supply only a path.
 use super::{Address, Error, Secret, Zeroizing};
+use crate::commands::Limit;
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use reqwest::{Client, Method, RequestBuilder, Response};
@@ -7,7 +8,7 @@ use serde::Deserialize;
 use std::{
     convert::Infallible,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -21,6 +22,7 @@ pub enum Delivery {
     NotSent,
     Lost,
     Answered,
+    ConfirmedRefusal,
 }
 #[derive(Debug)]
 pub struct Failure(pub Error, pub Delivery);
@@ -30,9 +32,17 @@ impl From<Error> for Failure {
     }
 }
 
+/// The page can call a command without end, and a server can fail as often.
+const MAX_REPORTS: u64 = 100;
+
 pub fn report(operation: &'static str, error: &Error) {
+    static LIMIT: LazyLock<Limit> = LazyLock::new(|| Limit::new("server failures", MAX_REPORTS));
     #[cfg(test)]
     crate::log::testing::install();
+    // The tests of one process share the limit.
+    if !cfg!(test) && !LIMIT.allows() {
+        return;
+    }
     tracing::warn!("{operation} failed: {error:?}");
 }
 
@@ -144,7 +154,6 @@ pub struct Http {
     /// For plain HTTP, which only goes to this computer: a proxy must not see it.
     local: Client,
     silence: Duration,
-    log: crate::commands::Limit,
 }
 pub struct Answer {
     pub bytes: Zeroizing<Vec<u8>>,
@@ -167,7 +176,6 @@ impl Http {
                 .build()
                 .map_err(|_| Error::Unexpected)?,
             silence,
-            log: crate::commands::Limit::new("server failures", 100),
         })
     }
 
@@ -244,13 +252,60 @@ impl Http {
             read(response, self.silence, limit, token).await
         }
         .await;
-        if let Err(Failure(e, _)) = &result
-            && self.log.allows()
-        {
+        if let Err(Failure(e, _)) = &result {
             report(if token { "token" } else { "request" }, e);
         }
         result
     }
+}
+
+// Only status/code pairs the envelope update route can return. A proxy
+// can also answer with JSON. Unknown pairs must never enable a fresh send.
+fn signxline_refusal(status: u16, body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(rename = "errorCode")]
+        code: String,
+        message: String,
+    }
+    let Ok(reply) = serde_json::from_slice::<Reply>(body) else {
+        return false;
+    };
+    !reply.message.is_empty()
+        && matches!(
+            (status, reply.code.as_str()),
+            (
+                400,
+                "ENVELOPE_INVALID_STATUS"
+                    | "ENVELOPE_DOES_NOT_EXIST"
+                    | "ENVELOPE_IS_INCOMPLETE"
+                    | "ENVELOPE_HAS_DUPLICATE_RECIPIENTS"
+                    | "INVALID_REQUEST_PARAMETER"
+                    | "INVALID_REQUEST_BODY"
+                    | "ACCOUNT_NOT_AUTHORIZED_FOR_ENVELOPE"
+                    | "ACCOUNT_LACKS_PERMISSIONS"
+                    | "ENVELOPE_ALLOWANCE_EXCEEDED"
+                    | "DOCUMENT_DOES_NOT_EXIST"
+                    | "NO_DOCUMENT_RECEIVED"
+                    | "UNABLE_TO_LOAD_DOCUMENT"
+                    | "PDF_VALIDATION_FAILED"
+                    | "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
+                    | "INVALID_USERNAME_FOR_RECIPIENT"
+                    | "NOT_IMPLEMENTED_IN_THIS_RELEASE"
+                    | "ANCHOR_TAB_STRING_NOT_FOUND"
+                    | "ANCHOR_TAG_PROCESSING_FAILURE"
+                    | "WORKFLOW_UPDATE_NOT_ALLOWED"
+                    | "STORAGE_LIMIT_EXCEEDED"
+            ) | (401, "USER_AUTHENTICATION_FAILED")
+                | (403, "USER_LACKS_PERMISSIONS" | "ACCOUNT_SUSPENDED")
+                | (404, "RESOURCE_NOT_FOUND")
+                | (413, "REQUEST_TOO_LARGE")
+                | (415, "INVALID_REQUEST_BODY")
+                | (
+                    429,
+                    "HOURLY_APIINVOCATION_LIMIT_EXCEEDED" | "BURST_APIINVOCATION_LIMIT_EXCEEDED"
+                )
+        )
 }
 
 async fn read(
@@ -262,6 +317,14 @@ async fn read(
     let code = response.status().as_u16();
     let ok = response.status().is_success();
     let limit = if ok { limit } else { JSON };
+    if response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|n| n > limit as u64)
+    {
+        return Err(Failure(Error::TooLarge, Delivery::Lost));
+    }
     let retry = response
         .headers()
         .get("retry-after")
@@ -303,7 +366,15 @@ async fn read(
         } else {
             status(code, retry, &bytes)
         };
-        return Err(Failure(error, Delivery::Answered));
+        let confirmed = !token && signxline_refusal(code, &bytes);
+        return Err(Failure(
+            error,
+            if confirmed {
+                Delivery::ConfirmedRefusal
+            } else {
+                Delivery::Answered
+            },
+        ));
     }
     Ok(Answer { bytes, code, pdf })
 }
@@ -363,6 +434,27 @@ mod tests {
 
     #[tokio::test]
     async fn limits_and_refusals() {
+        let body = br#"{"errorCode":"ENVELOPE_INVALID_STATUS","message":"private"}"#;
+        assert!(signxline_refusal(400, body));
+        for code in [403, 408, 500, 502, 503] {
+            assert!(!signxline_refusal(code, body));
+        }
+        assert!(!signxline_refusal(
+            400,
+            br#"{"errorCode":"PROXY","message":"bad"}"#
+        ));
+        assert_eq!(PDF, 256 * 1024 * 1024);
+        let big: Response = tauri::http::Response::builder()
+            .status(200)
+            .header("content-length", (PDF + 1).to_string())
+            .body(reqwest::Body::from("%PDF-"))
+            .unwrap()
+            .into();
+        assert!(matches!(
+            read(big, SILENCE, PDF, false).await,
+            Err(Failure(Error::TooLarge, _))
+        ));
+
         for (code, body, token, expected) in [
             (400, r#"{"error":"invalid_grant"}"#, true, Error::LoggedOut),
             (401, r#"{"error":"invalid_client"}"#, true, Error::LoggedOut),
@@ -382,7 +474,7 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(read(response(code,body),SILENCE,JSON,token).await,Err(Failure(e,Delivery::Answered)) if e==expected)
+                matches!(read(response(code,body),SILENCE,JSON,token).await,Err(Failure(e,Delivery::Answered|Delivery::ConfirmedRefusal)) if e==expected)
             );
         }
         assert!(read(response(200, "1234"), SILENCE, 4, false).await.is_ok());

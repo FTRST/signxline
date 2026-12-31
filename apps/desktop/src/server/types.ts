@@ -106,7 +106,8 @@ export interface SendEntries {
 }
 
 export interface SendView {
-  // Set by the page, higher with each change. 0 if there are no entries.
+  // Set by the page, higher with each change. The next one must be higher than this,
+  // also after the entries were discarded.
   revision: number;
   entries: SendEntries | null;
   unsaved: boolean;

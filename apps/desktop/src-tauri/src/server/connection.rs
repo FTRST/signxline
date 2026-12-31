@@ -56,7 +56,7 @@ struct Inner {
     waiting: Option<oneshot::Sender<()>>,
     attempt: u64,
     generation: u64,
-    sending: bool,
+    sending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     warnings: Vec<IntegrationKeyId>,
 }
 impl Inner {
@@ -84,7 +84,7 @@ impl Inner {
         self.waiting = None;
     }
     fn idle(&self) -> Result<(), Error> {
-        if self.sending {
+        if self.sending.load(std::sync::atomic::Ordering::Acquire) {
             Err(Error::Busy { seconds: None })
         } else {
             Ok(())
@@ -99,8 +99,17 @@ impl Inner {
     }
 }
 
+pub struct Sending(
+    pub IntegrationKeyId,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.1.store(false, std::sync::atomic::Ordering::Release)
+    }
+}
 pub struct Connection {
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     store: Store,
     pub(super) settings: Settings,
     http: Http,
@@ -111,7 +120,6 @@ pub struct Connection {
 }
 
 pub struct Target {
-    pub login: IntegrationKeyId,
     pub rest: Address,
     pub account: AccountId,
 }
@@ -310,16 +318,13 @@ impl Connection {
         self.state().await
     }
 
-    pub async fn begin_send(&self) -> Result<IntegrationKeyId, Error> {
+    pub async fn begin_send(&self) -> Result<Sending, Error> {
         let mut i = self.inner().await?;
         i.idle()?;
         let id = i.record.as_ref().ok_or(Error::LoggedOut)?.id;
         i.cancel();
-        i.sending = true;
-        Ok(id)
-    }
-    pub async fn end_send(&self) {
-        self.inner.lock().await.sending = false;
+        i.sending.store(true, std::sync::atomic::Ordering::Release);
+        Ok(Sending(id, i.sending.clone()))
     }
 
     async fn renew(&self, r: &Record, refresh: Option<Secret>) -> Result<(), Error> {
@@ -446,7 +451,6 @@ impl Connection {
         }
         Ok((
             Target {
-                login: id,
                 rest: i.rest.clone().ok_or(Error::NoAccount)?,
                 account: r.account,
             },
@@ -455,6 +459,7 @@ impl Connection {
         ))
     }
 
+    #[cfg(test)]
     pub async fn target(&self) -> Result<Target, Error> {
         let id = self
             .inner()
@@ -476,27 +481,54 @@ impl Connection {
         body: Option<bytes::Bytes>,
         limit: usize,
     ) -> Result<Answer, Failure> {
+        self.transfer(id, method, suffix, body, limit, None).await
+    }
+    pub async fn transfer(
+        &self,
+        id: IntegrationKeyId,
+        method: reqwest::Method,
+        suffix: &str,
+        body: Option<bytes::Bytes>,
+        limit: usize,
+        cancel: Option<&tokio::sync::Notify>,
+    ) -> Result<Answer, Failure> {
         let mut rejected = None;
         loop {
             let (target, token, generation) = self.access(id, rejected).await?;
             let path = format!("/restapi/v2.1/accounts/{}/{}", target.account, suffix);
-            let answer = self
-                .http
-                .bearer(
-                    &target.rest,
-                    &token,
-                    method.clone(),
-                    &path,
-                    body.clone(),
-                    limit,
+            let sending = self.http.bearer(
+                &target.rest,
+                &token,
+                method.clone(),
+                &path,
+                body.clone(),
+                limit,
+            );
+            // Refresh may rotate the token. Only the HTTP transfer can be interrupted.
+            let answer = if let Some(stop) = cancel {
+                login::first(
+                    async {
+                        stop.notified().await;
+                        Err(Error::Cancelled.into())
+                    },
+                    sending,
                 )
-                .await;
+                .await
+            } else {
+                sending.await
+            };
             self.inner
                 .lock()
                 .await
                 .check(id)
                 .map_err(|e| Failure(e, Delivery::Lost))?;
-            if rejected.is_some() || !matches!(answer, Err(Failure(Error::LoggedOut, _))) {
+            // An unrecognised 401 might be from an intermediary after delivery.
+            // A GET can be retried, but never erase that doubt about a PUT.
+            if rejected.is_some()
+                || !matches!(answer, Err(Failure(Error::LoggedOut, _)))
+                || (method == reqwest::Method::PUT
+                    && !matches!(answer, Err(Failure(_, Delivery::ConfirmedRefusal))))
+            {
                 return answer;
             }
             rejected = Some(generation);
@@ -598,14 +630,23 @@ mod tests {
         c.state().await.unwrap();
         let account = AccountId::new();
         c.install(login(account), account, 0).await.unwrap();
-        let id = c.begin_send().await.unwrap();
+        let guard = c.begin_send().await.unwrap();
+        let id = guard.0;
+        assert!(matches!(c.begin_send().await, Err(Error::Busy { .. })));
         assert!(matches!(c.disconnect().await, Err(Error::Busy { .. })));
         assert!(matches!(
             c.connect("https://example.org", IntegrationKeyId::new())
                 .await,
             Err(Error::Busy { .. })
         ));
-        c.end_send().await;
+        assert!(
+            std::panic::catch_unwind(move || {
+                let _guard = guard;
+                panic!("send stopped")
+            })
+            .is_err()
+        );
+        drop(c.begin_send().await.unwrap());
         store.no_delete.store(true, Ordering::SeqCst);
         assert_eq!(c.disconnect().await.unwrap().removal_failed, [id]);
     }

@@ -450,3 +450,130 @@ async fn replacement_during_exchange_cannot_install_the_first_login() {
     assert_eq!(c.state().await.unwrap().current.unwrap().key, second);
     assert_eq!(store.entries.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn send_restart_retry_and_download() {
+    use super::{
+        envelopes::Session,
+        sent::{List, Origins, Phase},
+    };
+    use serde_json::json;
+    use signxline_core::EnvelopeId;
+    let server = bind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = app(&dir, Arc::new(Memory::default()));
+    let account = AccountId::new();
+    let r = login(&mut c, &server, &[account], 3600)
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let path = dir.path().join("sent.json");
+    let docs = crate::document::Documents::default();
+    let mut origins = Origins::default();
+    let mut op = Session {
+        c: &c,
+        r,
+        list: List::load(path.clone()).unwrap(),
+        origins: &mut origins,
+        docs: &docs,
+    };
+    let id = EnvelopeId::new();
+    let root = format!("/restapi/v2.1/accounts/{account}/envelopes");
+    let stop = tokio::sync::Notify::new();
+    let check =
+        |status: &str| json!({"envelopeId":id,"emailSubject":"a","status":status}).to_string();
+    let flow = async {
+        let (s, req) = receive(&server).await;
+        assert!(req.starts_with(&format!("POST {root} ")));
+        reply(s, 201, &check("created")).await;
+        let (s, req) = receive(&server).await;
+        assert!(req.starts_with(&format!("PUT {root}/{id} ")));
+        assert!(List::load(path.clone()).unwrap().rows[0].state == Phase::Unknown);
+        drop(s);
+        let (s, req) = receive(&server).await;
+        assert!(req.starts_with(&format!("GET {root}/{id} ")));
+        reply(s, 200, &check("created")).await;
+    };
+    let outcome = tokio::join!(op.upload("{}".into(), &stop, (1, 1)), flow)
+        .0
+        .unwrap();
+    assert!(outcome.state == Phase::Unknown);
+    op.list = List::load(path.clone()).unwrap();
+    for code in [400, 503] {
+        let flow = async {
+            let (s, req) = receive(&server).await;
+            assert!(req.starts_with(&format!("PUT {root}/{id} ")));
+            reply(
+                s,
+                code,
+                r#"{"errorCode":"ENVELOPE_INVALID_STATUS","message":"private"}"#,
+            )
+            .await;
+            let (s, req) = receive(&server).await;
+            assert!(req.starts_with(&format!("GET {root}/{id} ")));
+            reply(s, 200, &check("created")).await;
+        };
+        let result = tokio::join!(op.retry(id, true), flow).0.unwrap();
+        assert!(result.state == Phase::Unknown);
+    }
+    let flow = async {
+        let (s, req) = receive(&server).await;
+        assert!(req.starts_with(&format!("GET {root}?envelope_ids={id} ")));
+        reply(
+            s,
+            200,
+            &format!(r#"{{"envelopes":[{}]}}"#, check("completed")),
+        )
+        .await;
+    };
+    let page = tokio::join!(op.page(0), flow).0.unwrap();
+    assert_eq!(json!(page)["items"][0]["id"], json!(id));
+    assert!(List::load(path).unwrap().rows[0].state == Phase::Sent);
+    for cut in [true, false] {
+        let flow = async {
+            let (s, req) = receive(&server).await;
+            assert!(req.starts_with(&format!("GET {root}/{id}?include=documents ")));
+            reply(s,200,&json!({"envelopeId":id,"emailSubject":"a","status":"completed","envelopeDocuments":[{"documentId":"certificate"}]}).to_string()).await;
+            let (mut s, req) = receive(&server).await;
+            assert!(req.starts_with(&format!(
+                "GET {root}/{id}/documents/combined?certificate=true "
+            )));
+            let n = if cut { 9 } else { 5 };
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n%PDF-").as_bytes()).await.unwrap();
+        };
+        assert_eq!(tokio::join!(op.pdf(id, &stop), flow).0.is_err(), cut);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_waits_for_rotated_token() {
+    for method in [Method::POST, Method::GET] {
+        let server = bind().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Memory::default());
+        let mut c = app(&dir, store.clone());
+        let r = login(&mut c, &server, &[AccountId::new()], 299)
+            .await
+            .unwrap()
+            .current
+            .unwrap();
+        let stop = tokio::sync::Notify::new();
+        let flow = async {
+            let (socket, request) = receive(&server).await;
+            assert!(request.contains("grant_type=refresh_token"));
+            stop.notify_one();
+            reply(socket, 200, &grant("rotated", 3600)).await;
+        };
+        let result = tokio::join!(
+            c.transfer(r.id, method, "envelopes", None, JSON, Some(&stop)),
+            flow
+        )
+        .0;
+        assert!(matches!(result, Err(Failure(Error::Cancelled, _))));
+        let saved = vault::get(&(store as vault::Store), r.id, &r.server, r.key)
+            .await
+            .unwrap();
+        assert!(saved.as_str() == "rotated");
+    }
+}

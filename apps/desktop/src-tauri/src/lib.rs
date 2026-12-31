@@ -12,7 +12,6 @@ mod log;
 mod notice;
 mod save;
 mod seal_key;
-#[allow(dead_code, reason = "The server commands follow in Task 9.")]
 mod server;
 mod settings;
 #[cfg(test)]
@@ -194,6 +193,24 @@ pub fn configure<R: Runtime>(
             commands::set_signature,
             commands::set_values,
             commands::watch,
+            server::commands::connection,
+            server::commands::connect,
+            server::commands::choose_account,
+            server::commands::cancel_connect,
+            server::commands::disconnect,
+            server::commands::open_console,
+            server::commands::send_entries,
+            server::commands::set_send_entries,
+            server::commands::discard_send_entries,
+            server::commands::send_document,
+            server::commands::cancel_send,
+            server::commands::cancel_download,
+            server::commands::check_send,
+            server::commands::send_draft,
+            server::commands::new_sent_list,
+            server::commands::sent,
+            server::commands::envelope,
+            server::commands::download,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -264,6 +281,7 @@ fn start<R: Runtime>(app: &AppHandle<R>) {
             SettingsStore::without_folder()
         }
     };
+    server::commands::setup(app);
     app.manage(settings);
     app.manage(SealKeys::new(app.path().app_data_dir().ok()));
 }
