@@ -109,7 +109,10 @@ pub(crate) fn request_id(state: &OAuthState, pre: &str) -> Secret {
         random::token()
     }
 }
-fn db(_: StoreError) -> PageError {
+fn db(e: StoreError) -> PageError {
+    if matches!(e, StoreError::Busy(_)) {
+        return PageError::Busy;
+    }
     tracing::error!(kind = "store", "OIDC failed");
     PageError::ServerError
 }

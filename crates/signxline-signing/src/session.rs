@@ -444,7 +444,7 @@ fn signer<'a>(writer: &Writer, fresh: &'a Fresh) -> Result<&'a RecipientRow, Api
 }
 
 pub(crate) fn fault(e: signxline_store::StoreError) -> SigningError {
-    ApiError::internal("store", &e).into()
+    signxline_api::envelopes::store_error(e).into()
 }
 
 /// The signer of a request below `/signing/api/sessions/{id}`, for the steps

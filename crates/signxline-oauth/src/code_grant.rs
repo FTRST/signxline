@@ -331,7 +331,11 @@ pub(crate) fn refused(
 /// Logs why a grant could not be completed, then answers `server_error`.
 /// The error texts of the store, the signing keys and the token name key
 /// IDs and database errors, never a code, a secret or a token.
-pub(crate) fn server_error(what: &str, error: &dyn std::error::Error) -> OAuthError {
+pub(crate) fn server_error(what: &str, error: &(dyn std::error::Error + 'static)) -> OAuthError {
+    if crate::limits::is_busy(error) {
+        tracing::warn!(source = what, "the store stayed locked");
+        return OAuthError::Busy;
+    }
     tracing::error!(source = what, error = %error, "token grant failed");
     OAuthError::ServerError
 }
