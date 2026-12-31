@@ -483,7 +483,7 @@ export async function brandRequest(path = "", method = "GET", revision?: string,
     headers.set("X-Request-ID", crypto.randomUUID());
     if (typeof body === "string") headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(base() + "brands" + path, { ...options, headers, method, body, signal: requests.signal });
+  const response = await fetch(base() + "brands" + path, { ...options, referrerPolicy: "same-origin", headers, method, body, signal: requests.signal });
   await check(response);
   return response;
 }
