@@ -22,6 +22,8 @@ pub(super) struct FileKey {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
+    allow_sms_delivery: bool,
+    allow_phone_authentication: bool,
     #[serde(serialize_with = "serialize_version")]
     pub(super) version: u64,
     pub(super) revision: String,
@@ -255,7 +257,11 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         rights.push("discard")
     }
     rights.retain(|r| ctx.entry.allows(r) && permissions::offered(ctx.rights, r));
+    let (allow_sms_delivery, allow_phone_authentication) =
+        crate::account_settings::phones(ctx.tx, ctx.state, row.account_id).await?;
     Ok(Snapshot {
+        allow_sms_delivery,
+        allow_phone_authentication,
         version: row.version,
         revision,
         locks,

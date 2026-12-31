@@ -67,7 +67,7 @@ pub(crate) struct Applied {
 /// or on one of the binary's that was skipped.
 pub(crate) fn check(applied: &[Applied], list: &[Migration]) -> Result<SchemaState, StoreError> {
     let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
-    let binary = list.iter().map(|m| m.version).max().unwrap_or(0);
+    let binary = latest(list);
     let newer = applied.iter().filter(|a| a.version > binary);
     let works = |a: &Applied| a.oldest_server.is_some_and(|oldest| oldest <= binary);
     if !newer.into_iter().all(works) {
@@ -104,6 +104,11 @@ pub(crate) fn check(applied: &[Applied], list: &[Migration]) -> Result<SchemaSta
     } else {
         SchemaState::Current { version: db }
     })
+}
+
+/// The version of the last migration that `list` knows.
+pub(crate) fn latest(list: &[Migration]) -> i64 {
+    list.iter().map(|m| m.version).max().unwrap_or(0)
 }
 
 /// Adds what `schema_support` says to the rows of `schema_migration`. Read it

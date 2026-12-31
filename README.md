@@ -29,7 +29,8 @@ A signature can be drawn, typed or uploaded.
 
 Early development. The
 [releases](https://github.com/occupysaas/signxline/releases) are previews.
-Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
+The newest is `v0.2.0-rc.1`. Its [notes](CHANGELOG.md) say what works, what doesn't
+yet, and how to upgrade.
 
 - Plan 1.0 (spikes) is complete; see `spikes/` and the
   [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
@@ -76,13 +77,13 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   image. `make conformance-prepare` and `make conformance` run it locally.
 - Plan 2.5 (workflows) is built, for the API: pauses, planned and delayed sends,
   reminders and deadlines, conditional signers, signing in person, documents that
-  only some recipients see, and bulk sending. The pages for it are other plans.
+  only some recipients see, and bulk sending. There are no pages for it yet.
 - Plan 4.4 adds eight [starter agreements](templates/README.md).
   No lawyer has reviewed these texts yet.
 - Plan 2.2 (the template format) is built. Contracts with blanks, tables and places
   to sign are files that people can read and write; a library turns them into
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
-  example. The pages for filling in, sending and editing them are Plans 2.3 and 4.3.
+  example. The page for editing them is Plan 4.3.
 - Plan 2.1 (templates) is built, for the API: templates with documents, roles,
   tabs and custom fields, and envelopes made from one template or from several
   (`compositeTemplates`). Sharing templates isn't offered yet.
@@ -91,14 +92,22 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   as text that fits a phone's screen, with a switch back to the pages. The
   signing page draws that text itself and never shows the sender's HTML.
 
+- Plan 2.3 (the sending console) is built: a web page to prepare, send and follow
+  envelopes, which other applications can also open for their users.
+- Plan 3.1 lets people sign in with your organisation's OpenID Connect provider.
+  See [the guide](docs/sign-in.md).
 - Plan 3.2 adds users, groups, permission profiles and shared access to
   the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
 - Plan 3.3 (brands and signing groups) is built, for the API. A brand puts your name,
   logo and colours on mails and the signing page. An envelope can go to a group, of
   which any one member signs.
+- Plan 3.4 (SMS and phone) is built: invitations by text, and phone checks before
+  signing, with a provider that you choose.
 - Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
   codes, types of fields, password rules, and custom fields of the account. There
   is no page for it yet.
+- Plan 3.6 is for those who run signxline for others: sign-up, limits, suspension and
+  a master key in a KMS. See [the guide](docs/hosting.md).
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md), for Linux, macOS and Windows. It opens a
@@ -442,7 +451,8 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   cuts off has sent nothing.
 - **Texts and calls.** Leave out `sms` to disable both. With a provider,
   accounts allow text delivery and phone checks by default. Admins can
-  turn them off separately. Providers may charge for each text or call,
+  turn them off separately. In the console, set delivery and phone checks
+  under People in a draft. Providers may charge for each text or call,
   including reminders, resends and repeated requests for a code. Set spending
   limits with the provider. An uncertain send is not retried.
   For Twilio, use for example
@@ -577,9 +587,11 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   `signxline migrate` once, then replace the servers one after the other. Old
   servers go on working meanwhile, and may restart, unless the changelog says
   that all of them must be stopped. Then stop them before `migrate`, those with
-  the role `worker` too. One that is too old for the new schema doesn't start. If it
-  still runs, `/readyz` answers `503` with `"schema": "error"`, but its workers
-  go on. If the changelog doesn't say otherwise, you can also go back to the
+  the role `worker` too. One that is too old for the new schema doesn't start. One that
+  still runs gets no more jobs. Within seconds it takes no new connections, and
+  ends with an error once open requests are done. Its jobs get 30 seconds. Stop it
+  yourself all the same: until then it goes on by the old rules, and versions up to
+  `0.1.0-rc.2` go on. If the changelog doesn't say otherwise, you can also go back to the
   version before without restoring the database. `0.1.0-rc.2` and earlier don't know this yet: they
   don't start on a newer schema.
 

@@ -172,3 +172,21 @@ signup("accessibility: sign up and create the first envelope", async ({ page, se
   await journey(page, "mouse", true);
   await audit(page);
 });
+
+test("accessibility: text delivery and phone numbers", async ({ page, server }) => {
+  await page.goto(await server.visit("console", await server.draft()));
+  await button(page, "Add a person").click();
+  await page.locator("[name=name]").fill("Jo");
+  await page.getByLabel("Send the invitation by").selectOption("text");
+  await page.getByLabel("Country code", { exact: true }).fill("+1");
+  await page.getByLabel("Phone number", { exact: true }).fill("4155550100");
+  await page.locator("select[name=check]").selectOption("call");
+  await page.getByLabel("Number 1", { exact: true }).fill("+14155550101");
+  await button(page, "Add a number").click();
+  await expect(page.locator("#check-1")).toBeFocused();
+  await audit(page);
+  await button(page, "Remove number 2").click();
+  await expect(page.locator("#check-0")).toBeFocused();
+  await button(page, "Apply").click();
+  await expect(button(page, "Change Jo")).toBeVisible();
+});

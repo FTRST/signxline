@@ -20,7 +20,7 @@ use tower::ServiceExt;
 on_both_databases! {
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
-    stage_once, file_dependencies, phone_people, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
 group_review, text_review,
     full_slots, crowded_draft, long_lists, upload_room, one_review, abandoned_review,
     missing,
@@ -2900,6 +2900,121 @@ async fn phone_people() {
     );
 }
 
+async fn phone_edits() {
+    phone_edits_with(true).await;
+}
+
+async fn phone_edits_without_provider() {
+    phone_edits_with(false).await;
+}
+
+async fn phone_edits_with(provider: bool) {
+    let e = common::env_pdf_with(|s| s.sms = provider.then_some(true)).await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let mut signer = common::person(1, 1);
+    signer["clientUserId"] = json!("local");
+    let id = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","emailSubject":"Draft",
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":[signer]}}),
+        )
+        .await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let snap = async || console_snapshot(&app, &c, &s, id).await;
+    let edit = async |fields: Value, status: u16| {
+        let mut person = json!({"op":"person","kind":"signer","id":"1","name":"Jo","email":"jo@example.org","order":1});
+        person
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let response = write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &format!("envelopes/{id}"),
+            snap().await["revision"].as_str(),
+            &json!({"edits":[person]}),
+        )
+        .await;
+        let code = response.status();
+        assert_eq!(code, status);
+        String::from_utf8(
+            to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let address = json!({"countryCode":"+1","number":"415-555-0100"});
+    let text = json!({"method":"text","address":address});
+    let check = json!({"method":"text","numbers":["4155550101"]});
+    let before = snap().await;
+    assert_eq!(before["allowSmsDelivery"], provider);
+    assert_eq!(before["allowPhoneAuthentication"], provider);
+    assert_eq!(before["people"][0]["embedded"], true);
+    if !provider {
+        edit(json!({"delivery":text}), 400).await;
+        edit(json!({"check":check}), 400).await;
+        return;
+    }
+    edit(json!({"id":null,"kind":"carbonCopy","check":check}), 400).await;
+    edit(json!({"id":null,"kind":"certifiedDelivery","name":"Sam","delivery":text,"email":"","check":check}), 200).await;
+    let added = snap().await;
+    assert_eq!(added["people"][1]["delivery"], "text");
+    assert_eq!(added["people"][1]["verification"], check);
+    edit(json!({"delivery":text,"check":check}), 200).await;
+    edit(json!({"email":""}), 200).await;
+    let first = snap().await;
+    assert_eq!(first["people"][0]["address"], address);
+    assert_eq!(first["people"][0]["verification"], check);
+    assert_eq!(first["people"][0]["email"], "");
+    let bad = edit(
+        json!({"check":{"method":"call","numbers":["4155550101","99998"]}}),
+        400,
+    )
+    .await;
+    assert!(bad.contains("check.numbers[1]") && !bad.contains("99998"));
+    let bad = edit(
+        json!({"delivery":{"method":"both","address":{"countryCode":"1","number":"99998"}}}),
+        400,
+    )
+    .await;
+    assert!(bad.contains("additionalNotifications.phoneNumber") && !bad.contains("99998"));
+    edit(json!({"delivery":{"method":"email","extra":true}}), 400).await;
+    let call = json!({"method":"call","numbers":["+14155550102","4155550103"]});
+    edit(
+        json!({"delivery":{"method":"both","address":address},"check":call}),
+        200,
+    )
+    .await;
+    let second = snap().await;
+    assert_eq!(second["people"][0]["delivery"], "both");
+    assert_eq!(second["people"][0]["verification"], call);
+    e.set_settings(&json!({"allowSMSDelivery":"false","allowPhoneAuthentication":"false"}))
+        .await;
+    let off = snap().await;
+    assert_eq!(off["allowSmsDelivery"], false);
+    assert_eq!(off["allowPhoneAuthentication"], false);
+    edit(json!({"delivery":text}), 400).await;
+    edit(json!({"check":check}), 400).await;
+    edit(json!({"name":"Pat"}), 200).await;
+    assert_eq!(snap().await["people"][0]["verification"], call);
+    edit(
+        json!({"delivery":{"method":"email"},"check":{"method":"none"}}),
+        200,
+    )
+    .await;
+    let last = snap().await;
+    assert_eq!(last["people"][0]["delivery"], "email");
+    assert!(last["people"][0]["verification"].is_null());
+}
+
 async fn people_rules() {
     let e = common::env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
@@ -3160,6 +3275,11 @@ async fn people_rules() {
         let id = e.create_envelope(&token, &definition).await.to_string();
         let snap = snapshot(&id).await;
         assert_eq!(snap["people"][0]["locked"], rule, "{snap}");
+        if rule {
+            let mut locked = person(Some("1"), "signer", "Mina", 1);
+            locked["delivery"] = json!({"method":"email"});
+            assert_eq!(edit(&id, json!([locked])).await.status(), 400);
+        }
         let ids: Vec<_> = snap["held"]
             .as_array()
             .unwrap()

@@ -168,3 +168,85 @@ it("keeps no code of a save on an envelope that is gone", async () => {
   expect(work("a")!.pending).toHaveLength(1);
   expect(JSON.stringify(work("a"))).not.toContain("secret-code");
 });
+
+it("sends a text without email and points to the refused check number", async () => {
+  track(snap("2", { allowSmsDelivery: true, allowPhoneAuthentication: true }));
+  await nextTick();
+  await click("Add a person");
+  await type("name", "Lee");
+  await type("delivery", "text");
+  await type("country", "+1");
+  await type("number", "4155550100");
+  await type("check", "call");
+  await type("check-0", "+14155550101");
+  await click("Add a number");
+  expect(document.activeElement?.id).toBe("check-1");
+  await type("check-1", "123");
+  fetch.mockResolvedValueOnce(Response.json({ errorCode: "INVALID_REQUEST_PARAMETER",
+    message: "Invalid: check.numbers[1]" }, { status: 400 }));
+  await click("Apply");
+  await vi.waitFor(() => expect(root.querySelector("#bad-check")).toBeTruthy());
+  const field = root.querySelector<HTMLInputElement>("#check-1")!;
+  expect(field.value).toBe("123");
+  expect(field.getAttribute("aria-describedby")).toContain("bad-check");
+  expect(root.querySelector("#bad-check")!.textContent).not.toContain("123");
+  await click("Remove number 2");
+  expect(document.activeElement?.id).toBe("check-0");
+  await click("Apply");
+  await saved(2);
+  expect(sent()[1][0]).toMatchObject({ email: "", delivery: { method: "text", address: { countryCode: "+1", number: "4155550100" } },
+    check: { method: "call", numbers: ["+14155550101"] } });
+});
+
+it("offers only removal when both settings are off", async () => {
+  await click("Add a person");
+  expect(root.querySelector("[name=delivery], [name=check]")).toBeNull();
+  await click("Cancel");
+  track(snap("2", { people: [person("1", "Mina", 1, { delivery: "both", address: { countryCode: "1", number: "4155550100" },
+    verification: { method: "text", numbers: ["4155550101"] } })] }));
+  await nextTick();
+  await click("Change Mina");
+  expect(root.querySelector("[name=number]")!.closest("fieldset")!.disabled).toBe(true);
+  expect(root.querySelector("#check-0")!.closest("fieldset")!.disabled).toBe(true);
+  await type("delivery", "email");
+  await type("check", "none");
+  await click("Apply");
+  await saved(1);
+  expect(sent()[0][0]).toMatchObject({ delivery: { method: "email" }, check: { method: "none" } });
+});
+
+it("ties a refused text address to both parts and keeps them", async () => {
+  track(snap("2", { allowSmsDelivery: true, allowPhoneAuthentication: true }));
+  await nextTick();
+  await click("Change Jo");
+  expect(root.querySelector("[name=check]")).toBeNull();
+  await type("delivery", "both");
+  await type("country", "1");
+  await type("number", "999");
+  fetch.mockResolvedValueOnce(Response.json({ errorCode: "INVALID_REQUEST_PARAMETER",
+    message: "Invalid: additionalNotifications.phoneNumber" }, { status: 400 }));
+  await click("Apply");
+  await vi.waitFor(() => expect(root.querySelectorAll('[aria-describedby="bad-address"]')).toHaveLength(2));
+  expect(root.querySelector<HTMLInputElement>("[name=number]")!.value).toBe("999");
+  expect(root.querySelector<HTMLInputElement>("[name=country]")!.value).toBe("1");
+});
+
+it("shows a changed number before replacing it and forgets both numbers when gone", async () => {
+  const draft = (revision: string, number: string) => snap(revision, { allowSmsDelivery: true, allowPhoneAuthentication: true,
+    people: [person("1", "Mina", 1, { delivery: "text", number: "+1" + number, address: { countryCode: "1", number } })] });
+  track(draft("2", "4155550101"));
+  await nextTick();
+  await click("Change Mina");
+  await type("number", "4155550102");
+  await type("check", "text");
+  await type("check-0", "4155550103");
+  track(draft("3", "4155550104"));
+  await nextTick();
+  await click("Apply");
+  expect(root.querySelector("[role=alert]")!.textContent).toContain("+14155550104");
+  expect(sent()).toEqual([]);
+  fetch.mockResolvedValueOnce(Response.json({ errorCode: "ENVELOPE_DOES_NOT_EXIST" }, { status: 400 }));
+  await click("Apply");
+  await vi.waitFor(() => expect(work("a")?.halted).toBe("gone"));
+  expect(JSON.stringify(work("a"))).not.toContain("415555");
+});

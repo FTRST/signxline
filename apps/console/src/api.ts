@@ -81,7 +81,7 @@ function cancelReads() {
 
 export class LostSession extends Error {}
 export class Refused extends Error {
-  constructor(readonly status: number, readonly code?: string, readonly wait?: number, readonly badCode = false) { super(String(status)); }
+  constructor(readonly status: number, readonly code?: string, readonly wait?: number, readonly badCode = false, readonly badNumber?: number) { super(String(status)); }
   /** The server decided and changed nothing. After any other answer the outcome is unknown. */
   get final() { return this.status >= 400 && this.status < 500 && ![408, 425, 429].includes(this.status); }
 }
@@ -99,14 +99,19 @@ async function check(response: Response) {
   if (response.status === 401) throw new LostSession("401");
   let code: string | undefined;
   let badCode = false;
+  let badNumber: number | undefined;
   try {
     const body = await response.json();
     code = body.errorCode;
+    if (code === "INVALID_REQUEST_PARAMETER") {
+      const field = /: (?:(?:additionalNotifications\.)?phoneNumber|check\.numbers\[(\d+)\])$/.exec(body.message);
+      if (field) badNumber = field[1] === undefined ? -1 : Number(field[1]);
+    }
     badCode = code === "INVALID_REQUEST_PARAMETER" && body.message?.endsWith(": accessCode");
   } catch { /* An error without a body, such as a 500. */ }
   if (response.status === 403 && code === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
   const wait = Number(response.headers?.get("retry-after") ?? NaN);
-  throw new Refused(response.status, code, wait >= 0 ? wait : undefined, badCode);
+  throw new Refused(response.status, code, wait >= 0 ? wait : undefined, badCode, badNumber);
 }
 
 export function accept(identity: Session) { current = identity; }
@@ -187,6 +192,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
+  allowSmsDelivery?: boolean; allowPhoneAuthentication?: boolean;
   folder?: string; purgeAt?: string;
   documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[]; missing: Missing[];
   fields: FieldInfo[]; fieldTypes: FieldType[];
@@ -284,10 +290,14 @@ export type Edit = { op: TextOp; value: string }
   | { op: "delete"; id: string }
   | { op: "removePerson"; id: string; deleteIds: string[]; assign: Assignment[] };
 export type Kind = "signer" | "carbonCopy" | "certifiedDelivery";
+export interface Address { countryCode: string; number: string }
+export type Invitation = { method: "email" } | { method: "text" | "both"; address: Address };
+export type Verification = { method: "none" } | { method: "text" | "call"; numbers: string[] };
 /** Without an accessCode the stored one stays, an empty one removes it. */
-export interface PersonEdit { op: "person"; id?: string; kind: Kind; name: string; email: string; order: number; accessCode?: string }
+export interface PersonEdit { op: "person"; id?: string; kind: Kind; name: string; email: string; order: number; accessCode?: string; delivery?: Invitation; check?: Verification }
 export interface Assignment { fieldId: string; ownerId: string }
 export interface Person extends Id {
+  address?: Address | null; verification?: Verification | null;
   kind: Kind; name: string; email: string; order: number;
   delivery?: "email" | "text" | "both"; number?: string | null; check?: string | null;
   embedded: boolean; eligible: boolean; role?: string; incomplete: boolean; hasCode: boolean; locked: boolean;

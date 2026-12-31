@@ -209,6 +209,8 @@ pub struct RecipientRef {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientInput {
+    #[serde(skip)]
+    pub(crate) console_person: bool,
     pub delivery_method: Option<String>,
     pub phone_number: Option<Value>,
     pub additional_notifications: Option<Vec<Value>>,
@@ -292,6 +294,7 @@ impl RecipientInput {
     /// What the console says of a person.
     pub(crate) fn person(name: String, email: String, order: u32, code: Option<String>) -> Self {
         RecipientInput {
+            console_person: true,
             name: Some(name),
             email: Some(email),
             routing_order: Some(order.to_string()),
@@ -2340,10 +2343,17 @@ pub(crate) fn edit_people(
         if row.kind != kind || !seen.insert(recipient_id) {
             return Err(ApiError::InvalidRequestParameter);
         }
-        if row.phone.is_some() && input.email.as_deref() == Some("") && row.email.is_empty() {
+        // An omitted delivery keeps the text address, even when clearing email.
+        let clear_email = row.phone.is_some()
+            && input.delivery_method.is_none()
+            && input.email.as_deref() == Some("");
+        if clear_email {
             input.email = None;
         }
         let (mut own, _) = check_change(recipient_id, *input)?;
+        if clear_email {
+            own.email = Some(String::new());
+        }
         if let Some(hash) = hash {
             own.access_code = CodeChange::Set(hash);
         }

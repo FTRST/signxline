@@ -9,78 +9,62 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+## [0.2.0-rc.1]
+
+The third preview. **Senders have a web page of their own now**, and the API has
+templates, workflows, brands, signing groups, users with roles, text messages and
+your own sign-in. It is for trying out, not for production.
+
 ### Upgrade
 
-- **Limits and suspensions: stop all servers and workers for their migration.**
-  Older ones know neither, and could send past them. The migration counts what was
-  sent so far. Recipients who were removed since can't be counted. Take a backup
-  first; older versions refuse to start afterwards.
+From 0.1.0-rc.2, all of this is one upgrade:
 
-- Stop all servers and workers before the SMS migration. Older workers
-  cannot distinguish texts from mail. The migration rebuilds the notice
-  index on the outbox and keeps existing mail and links.
+1. Stop **all** servers and workers. An older one that goes on running doesn't know
+   the new rules. It could send a template as if it were a draft, or send past
+   a pause.
+2. Make a backup of the database, the documents and the master key. Older versions
+   don't start on the new database, so this backup is the only way back.
+3. Run the new version's `signxline migrate` once. Nobody can write to the database
+   meanwhile, and it reads all envelopes.
+4. Start only the new version.
 
-- Stop all servers and workers briefly before migrating to permission
-  profiles. Old processes cannot enforce viewer rights or closed memberships.
-  Existing admins and senders keep their rights as DS Admin and DS Sender.
+What is different afterwards:
+
+- Envelopes that were sent go on as before, without a deadline. New ones expire after
+  120 days, see below.
+- Admins get the profile DS Admin and senders DS Sender, with the rights they had.
   Repeating a seed no longer resets an existing member's profile.
-
-- Stop and drain **all HTTP servers, schedulers and workers** before the
-  workflow migration. Older processes can bypass holds and visibility checks.
-  Take a backup before migrating. SQLite blocks all writes and PostgreSQL
-  takes an exclusive lock on the envelope table until migration commits.
-  The new schema rejects older binaries at startup. To roll back before
-  reopening traffic, restore the backup. Once writes resume, fix forward.
-  Existing envelopes keep their previous behaviour.
-- **Templates are rows of `envelope` with a kind.** Stop and drain **all HTTP
-  servers, schedulers and workers** before the templates migration. An older
-  server reads no kind: it would take a template for a draft and could send it.
-  The new schema rejects older binaries at startup. Take a backup before
-  migrating. To roll back before reopening traffic, restore the backup. Once
-  writes resume, fix forward. Existing envelopes are of kind `envelope` and
-  keep their previous behaviour.
-- **Sending console: the same goes for its migrations.** Stop all servers and
-  workers, take a backup, then migrate. One migration adds two columns to the
-  envelope table and reads every row of it once. Older versions refuse to start
-  afterwards, so going back means restoring the backup.
-- **Account settings: replace all servers and workers first, then change settings.** An
-  older server ignores them: it doesn't add the account's custom fields to envelopes,
-  and lets through what an admin has turned off. An older `signxline seed` can also undo
-  changes. Going back to an older version keeps the settings, without their effect.
-- **Responsive signing: stop all servers and workers for its migration.** It adds
-  empty columns to the document table. An older server that replaced a document
-  sent as HTML would keep its reflowed text beside the new file, so older
-  versions must not run beside the new one. Existing documents are unchanged.
+- An envelope or template with a `brandId` that the account doesn't have is
+  refused. Until now the field was ignored.
 - The operator can't set a password of less than six characters any more. Existing
   passwords stay valid, and a seed file that holds one can run again.
-
-- **Brands and signing groups: stop all servers and workers for their migration.**
-  An older server doesn't know a group as a recipient and would write to an empty
-  address. Take a backup first; older versions refuse to start afterwards.
-- An envelope or template with a `brandId` that the account doesn't have is now
-  refused. Until now the field was ignored.
+- If you set limits for accounts, what was sent this month counts already.
+  Recipients who were removed since can't be counted.
 
 ### Added
 
-- For those who run signxline for others, see [the guide](docs/hosting.md):
+- **Sending console.** Open `/console/` on the OAuth host. Sign in with
+  your password and, when enabled, your second factor. Upload documents,
+  prepare a draft, place fields, send, track progress and download files.
+  Drafts follow account defaults. If a required account field is empty,
+  review names it so an application or administrator can fill it in.
+  Restore deleted drafts before the worker purges them after
+  `api.draft_retention_days` (30 days by default).
+- **Hosting.** For those who run signxline for others, see [the guide](https://github.com/occupysaas/signxline/blob/main/docs/hosting.md):
   people can sign up by themselves, accounts can have limits for envelopes,
   recipients, users, storage and API calls, and an account can be suspended. All of
   this is off until the operator sets it.
 - Metrics for each account at `/metrics/accounts`, and `signxline account usage`.
-- The master key can stay wrapped by Vault, OpenBao or AWS KMS, see [the guide](docs/kms.md).
+- The master key can stay wrapped by Vault, OpenBao or AWS KMS, see [the guide](https://github.com/occupysaas/signxline/blob/main/docs/kms.md).
 - `abuse_url` puts a link "Report abuse" into mails to recipients and the help of the signing page.
-
-- Send invitations by text or by email and text with an optional SMS
+- **Texts and phone checks.** Send invitations by text or by email and text with an optional SMS
   provider. Check a phone by text or call. The console shows delivery and
-  checks. Recipient answers and Connect include authentication results,
+  checks, and senders set them there in a draft. Recipient answers and Connect include authentication results,
   including access codes. Certificates record the signing session’s proof.
-
 - Send envelope notices by text alone or alongside email. The sender gets
   mail if a text is refused or the provider is no longer configured.
-
-- Eight [starter agreements](templates/README.md) with sample values to try
+- Eight [starter agreements](https://github.com/occupysaas/signxline/blob/main/templates/README.md) with sample values to try
   on Letter or A4 paper. No lawyer has reviewed these texts yet.
-
 - **Brands.** Give mails and the signing page your name, logo and colours.
   Add links and landing pages to the signing page. Choose a brand for one
   envelope, a template or the whole account.
@@ -92,14 +76,13 @@ The desktop app has versions and releases of its own.
 - **Sign in with your own login provider.** People can use your organisation's OpenID
   Connect provider beside signxline's passwords, or instead of them with
   `password_login: false`. The operator allows existing users once with
-  `user identity allow`. See [the guide](docs/sign-in.md).
-- Manage users, groups, permission profiles and shared access through the
+  `user identity allow`. See [the guide](https://github.com/occupysaas/signxline/blob/main/docs/sign-in.md).
+- **Users and permissions.** Manage users, groups, permission profiles and shared access through the
   API. Invite members by email or print a replacement link with
-  `user activate`. See [account access](README.md#account-access).
-
+  `user activate`. See [account access](https://github.com/occupysaas/signxline/blob/main/README.md#account-access).
 - **Templates over the API.** These work as in DocuSign's API, unless
-  [the matrix](docs/compat/matrix.md) or the
-  [decisions](docs/compat/decisions.md) (D-0210 to D-0219) say otherwise:
+  [the matrix](https://github.com/occupysaas/signxline/blob/main/docs/compat/matrix.md) or the
+  [decisions](https://github.com/occupysaas/signxline/blob/main/docs/compat/decisions.md) (D-0210 to D-0219) say otherwise:
   - Create, list, read and change a template, with its documents, recipients
     (each a role with a `roleName`), tabs, custom fields and page images.
   - Delete a template by moving it to the recycle bin with `PUT
@@ -112,13 +95,6 @@ The desktop app has versions and releases of its own.
     name, with a name other than the template's, or required and left empty.
   - Sharing templates, and the template settings for locks, notification and
     workflow, aren't offered yet.
-- **Sending console.** Open `/console/` on the OAuth host. Sign in with
-  your password and, when enabled, your second factor. Upload documents,
-  prepare a draft, place fields, send, track progress and download files.
-  Drafts follow account defaults. If a required account field is empty,
-  review names it so an application or administrator can fill it in.
-  Restore deleted drafts before the worker purges them after
-  `api.draft_retention_days` (30 days by default).
 - **Sending views.** Applications can open sender, edit, correct and account
   console views. A console link grants the sender's account rights even when
   it opens one envelope. Only envelope views allow framing. Set
@@ -135,7 +111,7 @@ The desktop app has versions and releases of its own.
 - **Account settings over the API,** for the account's admins. Without a change
   everything stays as it was. Settings that would have no effect are refused by name, so
   a client that sends a full settings object from DocuSign gets an error
-  ([decisions](docs/compat/decisions.md) D-0350 to D-0356):
+  ([decisions](https://github.com/occupysaas/signxline/blob/main/docs/compat/decisions.md) D-0350 to D-0356):
   - The date format of signing dates, the default expiry and reminders of envelopes,
     the envelope ID stamp, and a format for access codes.
   - Switches for bulk sending, embedded signing and six types of fields. What is
@@ -148,8 +124,8 @@ The desktop app has versions and releases of its own.
   If a seed file has a `date_format`, each run of `signxline seed` puts that value back
   over the admin's.
 - **Responsive signing.** These work as in DocuSign's API, unless
-  [the matrix](docs/compat/matrix.md) or the
-  [decisions](docs/compat/decisions.md) (D-0240 to D-0249) say otherwise:
+  [the matrix](https://github.com/occupysaas/signxline/blob/main/docs/compat/matrix.md) or the
+  [decisions](https://github.com/occupysaas/signxline/blob/main/docs/compat/decisions.md) (D-0240 to D-0249) say otherwise:
   - Send a document as HTML with `documents[].htmlDefinition`, on envelope
     create and on a draft's `PUT …/documents`. It is laid out as a US Letter
     PDF at once; fields come from `data-ds-type` tags and from markers that a
@@ -162,8 +138,8 @@ The desktop app has versions and releases of its own.
   - Images, merged cells, hidden text and the field kinds `list`,
     `radioGroup` and `note` are refused by name in HTML sources for now.
 - **Workflows over the API.** These work as in DocuSign's API, unless
-  [the matrix](docs/compat/matrix.md) or the
-  [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:
+  [the matrix](https://github.com/occupysaas/signxline/blob/main/docs/compat/matrix.md) or the
+  [decisions](https://github.com/occupysaas/signxline/blob/main/docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:
   - Pause before an order of signers, and go on when you say so.
   - Send at a planned time, or let an order wait for a time after the one
     before it. The workers look for what is due, so nothing goes out early and
@@ -184,16 +160,19 @@ The desktop app has versions and releases of its own.
 - **A template format of our own,** `.sxl.json`: contracts as text with blanks, lists,
   tables and places to sign. A library turns a template into a PDF (tagged,
   PDF/A-2b) with a field in each place, ready to send as an ordinary envelope. The
-  [guide](docs/template-format/README.md) has an example to try. There is no page or
+  [guide](https://github.com/occupysaas/signxline/blob/main/docs/template-format/README.md) has an example to try. There is no page or
   API for it yet.
 - **Upgrades without stopping the service.** Each new migration says which older
   servers still work after it. These may restart on the newer schema now. A server
   that is too old doesn't start, and `/readyz` answers `503` while it runs. Its
-  answer has a new field, `schema`. The [README](README.md#operations-notes) says how
+  answer has a new field, `schema`. The [README](https://github.com/occupysaas/signxline/blob/main/README.md#operations-notes) says how
   to upgrade.
 
 ### Changed
 
+- A running server or worker that is too old for a migrated database gets no
+  more jobs and shuts down with an error. Stop all of them before such a migration
+  as before: until they have ended, they go on by the old rules.
 - The worker converts and prepares Office and other documents of a draft soon after
   they arrive, also for drafts made over the API. Before, only the send did. The
   worker therefore needs to reach the converter. While it can't, it tries again. A
@@ -251,6 +230,30 @@ The desktop app has versions and releases of its own.
   came free in time, as a send does, instead of `UNABLE_TO_LOAD_DOCUMENT`.
 - A change to a list tab's items, also a swap of two items with the same value, now
   drops the value that the PDF's own field gave it, as any other change does.
+
+### Known limits
+
+- The console has no pages yet for templates, users and groups, brands
+  ([#131](https://github.com/occupysaas/signxline/issues/131)), account settings or
+  bulk sending. These work through the API.
+- AWS KMS was tested against a server of our own that speaks its protocol, not
+  against AWS.
+- Formula fields aren't offered
+  ([#127](https://github.com/occupysaas/signxline/issues/127)).
+- With SQLite, many requests at the same time can wait long or fail
+  ([#118](https://github.com/occupysaas/signxline/issues/118)). Use PostgreSQL
+  for more than a few people.
+- Sending or finishing very large envelopes can run out of time
+  ([#83](https://github.com/occupysaas/signxline/issues/83)).
+- PDF readers can call the signer unknown or not trusted, as signxline's own
+  authority isn't in their lists. A certificate from an authority that they trust
+  can change that.
+- The wording of the disclosure and of the certificate hasn't had its review yet, and
+  no lawyer has read the starter agreements.
+- The signing page hasn't been tried by hand with VoiceOver and TalkBack
+  ([#76](https://github.com/occupysaas/signxline/issues/76)).
+- The [list of differences](https://github.com/occupysaas/signxline/blob/main/docs/compat/matrix.md)
+  says what else differs from DocuSign.
 
 ## [0.1.0-rc.2]
 

@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { LostSession, type Edit } from "./api";
 import { discard, isText, key, valid, reapply, stored, type Work } from "./queue";
 import { label } from "./display";
-import { effect, kinds, labels, place } from "./strings";
+import { checks, details, invitations, effect, kinds, labels, place } from "./strings";
 import { reveal, visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
@@ -28,7 +28,19 @@ const open = computed(() => props.work.halted !== "gone" && !!props.work.fresh?.
 
 function describe(edit: Edit) {
   if (edit.op === "notices") return props.work.fresh ? effect(edit.value, props.work.fresh.defaults).join(" ") : "";
-  if (edit.op === "person") return visible(`${edit.name} · ${edit.email} · ${edit.order}`);
+  if (edit.op === "person") {
+    const { delivery, check } = edit;
+    const parts = [edit.name, edit.email, String(edit.order)];
+    if (delivery) {
+      parts.push(invitations[delivery.method]);
+      if (delivery.method !== "email") parts.push(delivery.address.countryCode + " " + delivery.address.number);
+    }
+    if (check) {
+      parts.push(checks[check.method]);
+      if (check.method !== "none") parts.push(...check.numbers);
+    }
+    return visible(parts.join(" · "));
+  }
   if (edit.op === "place") return [label(kinds, edit.type), place.page(edit.page), place.at(edit.box.x, edit.box.y)].join(" · ");
   if (edit.op === "properties" || edit.op === "duplicate" || edit.op === "delete") {
     const field = props.work.fresh?.fields.find(f => f.id === edit.id);
@@ -66,7 +78,13 @@ onMounted(() => reveal(heading.value));
     <form @submit.prevent="apply">
       <section v-for="(edit, i) in work.pending" :key="i">
         <h4>{{ labels[edit.op] }}</h4>
-        <p v-if="!isText(edit)">{{ describe(edit) }}</p>
+        <template v-if="edit.op === 'person'">
+          <p v-for="p in work.fresh?.people.filter(p => p.id === edit.id)" :key="p.id">
+            {{ words.current }} · {{ visible(p.name) }} · {{ visible(p.email) }} · {{ p.order }} · {{ details(p) }}
+          </p>
+          <p>{{ words.yours }} · {{ describe(edit) }}</p>
+        </template>
+        <p v-else-if="!isText(edit)">{{ describe(edit) }}</p>
         <div v-else class="versions">
           <div v-if="work.fresh"><strong>{{ words.current }}</strong>
             <p><bdi>{{ visible(stored(work.fresh, edit.op)) || words.empty }}</bdi></p></div>

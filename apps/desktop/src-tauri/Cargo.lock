@@ -4740,7 +4740,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-core"
-version = "0.1.0-rc.2"
+version = "0.2.0-rc.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4804,7 +4804,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-fonts"
-version = "0.1.0-rc.2"
+version = "0.2.0-rc.1"
 dependencies = [
  "harfrust",
  "icu_properties",
@@ -4818,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-pdf"
-version = "0.1.0-rc.2"
+version = "0.2.0-rc.1"
 dependencies = [
  "flate2",
  "hayro",
@@ -4841,7 +4841,7 @@ dependencies = [
 
 [[package]]
 name = "signxline-seal"
-version = "0.1.0-rc.2"
+version = "0.2.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "cms",

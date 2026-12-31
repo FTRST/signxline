@@ -4755,8 +4755,20 @@ pub(crate) async fn save_draft(
         return Ok(Vec::new());
     }
     let row = change.envelope(&fresh.envelope, target.now);
-    let recipients = change.recipients(&fresh.recipients)?;
+    let mut recipients = change.recipients(&fresh.recipients)?;
     let people = recipients != RecipientWrites::default() || !change.recipients_removed.is_empty();
+    if people {
+        check_contacts(
+            tx,
+            target.state,
+            fresh,
+            &row,
+            &mut recipients,
+            &change.recipients_removed,
+            crate::workflow::open_slot(&fresh.steps)?,
+        )
+        .await?;
+    }
     // The workflow's rows are written again only with what they rest on.
     let mut policy = None;
     if change.writes_items() || people || change.notice.is_some() {

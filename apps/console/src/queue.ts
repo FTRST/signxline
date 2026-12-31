@@ -1,6 +1,6 @@
 import { markRaw, reactive, ref } from "vue";
 import { LostSession, Refused, affected, connected, createDraft, receipt, save, snapshot, upload,
-  type ActionRequest, type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PropertiesEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
+  type ActionRequest, type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PropertiesEdit, type Person, type Address, type Verification, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
 import { changed as withProperties, current, same as sameProperties } from "./properties";
 
@@ -8,7 +8,10 @@ import { changed as withProperties, current, same as sameProperties } from "./pr
 // hidden tab, and are dropped with the session that made them.
 interface Attempt<T extends RequestKey> { request: T; at: number; uncertain: boolean; confirmed?: Receipt }
 interface Staging extends RequestKey { file: File; revision?: string; replaces?: Replaced; failed?: boolean }
-export interface PersonForm { before?: string; warning?: string; id?: string; kind: PersonEdit["kind"]; name: string; email: string; order: string; code: string; clear: boolean }
+export interface PersonForm {
+  delivery: NonNullable<Person["delivery"]>; address: Address;
+  check: Verification["method"]; numbers: string[];
+  before?: string; warning?: string; id?: string; kind: PersonEdit["kind"]; name: string; email: string; order: string; code: string; clear: boolean }
 export interface Replaced { revision: string; id: string; deleteIds: string[] }
 export interface Work {
   id: string;
@@ -23,6 +26,8 @@ export interface Work {
   // A person being typed, not applied yet.
   form?: PersonForm;
   badCode?: boolean;
+  // -1 for delivery, otherwise the index of the check number.
+  badNumber?: number;
   // Settings of fields being typed, by the field's ID, not applied yet.
   originals?: Record<string, PropertiesEdit>;
   settings?: Record<string, PropertiesEdit>;
@@ -84,6 +89,7 @@ export function stageAction(fresh: Snapshot) {
 function start(fresh: Snapshot, old?: Work): Work {
   const work: Work = { id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved",
     action: old?.action, upload: old?.upload, fileChanged: old?.fileChanged, form: old?.form,
+    badNumber: old?.badNumber, badCode: old?.badCode,
     settings: old?.settings, originals: old?.originals };
   checkFile(work);
   return work;
@@ -148,7 +154,7 @@ const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
     matches: (s, e) => !s.documents.some(d => d.id === e.id) },
   person: { target: e => e.id ?? JSON.stringify([e.kind, e.name, e.email, e.order]), valid: () => true, replaces: true,
     matches: (s, e) => e.accessCode === undefined && s.people.some(p => p.id === e.id && p.kind === e.kind
-      && p.name === e.name && p.email === e.email && p.order === e.order) },
+      && p.name === e.name && p.email === e.email && p.order === e.order && sameContact(p, e)) },
   place: { target: e => e.id ?? JSON.stringify(e), valid: () => true, replaces: true,
     matches: (s, e) => s.fields.some(f => f.id === e.id && same(f, e)) },
   properties: { target: e => e.id, valid: () => true, replaces: true,
@@ -206,6 +212,20 @@ export function valid(edit: Edit) {
   return rule(edit).valid(edit);
 }
 
+export function contact(p?: Person) {
+  return { delivery: p?.delivery ?? "email", address: { countryCode: p?.address?.countryCode ?? "", number: p?.address?.number ?? "" },
+    check: p?.verification?.method ?? "none", numbers: p?.verification && p.verification.method !== "none" ? [...p.verification.numbers] : [""] };
+}
+
+export function sameContact(p: Person | undefined, edit: Pick<PersonEdit, "delivery" | "check">) {
+  const saved = contact(p);
+  const { delivery, check } = edit;
+  return (!delivery || (delivery.method === saved.delivery && (delivery.method === "email"
+    || (delivery.address.countryCode === saved.address.countryCode && delivery.address.number === saved.address.number))))
+    && (!check || (check.method === saved.check && (check.method === "none"
+      || JSON.stringify(check.numbers) === JSON.stringify(saved.numbers))));
+}
+
 function merge(older: Edit[], newer: Edit[]) {
   const all = [...older, ...newer];
   return all.filter((e, i) => {
@@ -229,6 +249,7 @@ export function enqueue(id: string, edits: Edit[]): void {
   if (!work || work.staging) return;
   work.refused = false;
   work.badCode = false;
+  work.badNumber = undefined;
   work.pending = merge(work.pending, edits)
     .filter((e, i, all) => needed(work, e, i, all));
   if (work.state === "saving" || work.halted) return;
@@ -442,16 +463,29 @@ async function refused(work: Work, error: unknown) {
   else if (work.attempt?.confirmed) return;
   else if (error.status === 412 || error.code === "ENVELOPE_INVALID_STATUS") await halt(work, "changed");
   else {
-    if (error.badCode) {
+    if (error.badCode || error.badNumber !== undefined) {
       release(work);
       // The person's form comes back with it, also if the save was a later attempt.
-      const coded = (e: Edit): e is PersonEdit => e.op === "person" && !!e.accessCode;
-      const edit = work.pending.find(coded);
+      const invalidPerson = (e: Edit): e is PersonEdit => e.op === "person" && (error.badCode ? !!e.accessCode
+        : error.badNumber === -1 ? !!e.delivery : !!e.check);
+      const edit = work.pending.find(invalidPerson);
       const now = work.base?.people.find(p => p.id === edit?.id);
-      if (edit) work.form ??= { before: JSON.stringify(now), id: edit.id, kind: edit.kind, name: edit.name, email: edit.email,
-        order: String(edit.order), code: edit.accessCode!, clear: false };
-      work.pending = work.pending.filter(e => !coded(e));
-      work.badCode = true;
+      if (edit) {
+        const fields = contact(now);
+        if (edit.delivery) {
+          fields.delivery = edit.delivery.method;
+          if (edit.delivery.method !== "email") fields.address = edit.delivery.address;
+        }
+        if (edit.check) {
+          fields.check = edit.check.method;
+          if (edit.check.method !== "none") fields.numbers = edit.check.numbers;
+        }
+        work.form ??= { ...fields, before: JSON.stringify(now), id: edit.id, kind: edit.kind, name: edit.name, email: edit.email,
+          order: String(edit.order), code: edit.accessCode ?? "", clear: edit.accessCode === "" };
+      }
+      work.pending = work.pending.filter(e => e !== edit);
+      work.badCode = error.badCode;
+      work.badNumber = error.badNumber;
       work.state = edited(work) ? "unsaved" : "saved";
       return;
     }
@@ -539,7 +573,7 @@ export function gone(id: string) {
   item.base = item.fresh = item.upload = item.form = item.settings = item.originals = undefined;
   item.revision = "";
   // Nobody can send it any more.
-  item.pending = item.pending.map(e => e.op === "person" ? { ...e, accessCode: undefined } : e);
+  item.pending = item.pending.map(e => e.op === "person" ? { ...e, accessCode: undefined, delivery: undefined, check: undefined } : e);
   if (!item.pending.length) return abandon(id);
   item.state = "conflict";
   item.halted = "gone";

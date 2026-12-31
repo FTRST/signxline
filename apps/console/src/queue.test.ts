@@ -422,3 +422,20 @@ it("keeps later placements and drops moves of a field the refused attempt would 
   await flush("a");
   expect(JSON.parse(writes()[1].body).edits).toEqual([later]);
 });
+
+for (const changed of ["delivery", "check", "neither"]) {
+  it(`compares both numbers after losing a save with ${changed} changed`, async () => {
+    const person = { id: "1", name: "Pat", kind: "signer" as const, order: 1, email: "pat@example.test" };
+    const address = { countryCode: "1", number: "4155550100" };
+    fetch.mockRejectedValue(new TypeError("offline"));
+    enqueue("a", [{ op: "person", ...person, delivery: { method: "both", address },
+      check: { method: "text", numbers: ["4155550101"] } }]);
+    await flush("a");
+    await vi.advanceTimersByTimeAsync(24 * 3600000);
+    fetch.mockResolvedValueOnce(ok(snap("2", "", { people: [{ ...person, delivery: "both",
+      address: changed === "delivery" ? { ...address, number: "4155550102" } : address,
+      verification: { method: "text", numbers: [changed === "check" ? "4155550103" : "4155550101"] } }] })));
+    await flush("a");
+    expect(work("a")!.state).toBe(changed === "neither" ? "saved" : "conflict");
+  });
+}
