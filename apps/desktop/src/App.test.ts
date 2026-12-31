@@ -1989,15 +1989,19 @@ describe("the document", () => {
       expect(text).not.toContain(strings.saveDialog.key(info.subject));
       expect(text).toContain(strings.sealErrors.otherCertificate);
       // The app doesn't seal with a key that it couldn't show. Now it can read it again.
-      answers.save_copy = () => {
-        answers.seal_key = () => ({ ...info, selfSigned: true });
-        throw { kind: "sealKey", error: { kind: "otherCertificate" } };
-      };
+      const copy = later<string>();
+      answers.save_copy = () => copy.promise;
       type();
       await page.pressInDialog(strings.saveDialog.save);
+      // Both refusals have the same text, so the first one has to go before the second.
+      const alert = () => page.dialog()?.querySelector("[role=alert]")?.textContent;
+      expect(alert()).toBe("");
+      answers.seal_key = () => ({ ...info, selfSigned: true });
+      copy.reject({ kind: "sealKey", error: { kind: "otherCertificate" } });
+      await pass();
       expect(page.dialog()?.textContent).toContain(strings.saveDialog.key(info.subject));
       expect(page.dialog()?.textContent).not.toContain(strings.saveDialog.keyUnusable);
-      expect(page.dialog()?.textContent).toContain(strings.sealErrors.otherCertificate);
+      expect(alert()).toBe(strings.sealErrors.otherCertificate);
       const sealed = { seal: true, passphrase: "a long passphrase" };
       expect(calls("save_copy")).toMatchObject([sealed, sealed]);
       answers.save_copy = () => "saved";

@@ -914,7 +914,8 @@ async function watchUpdate({ app, readLog, expected, stop }) {
   );
   await waitFor(() => stop.aborted, TIMES.after);
   const problems = isOver ? [] : [`the update isn't over after ${TIMES.update / 1000} s`];
-  // After a stop, nobody has waited for its end.
+  // After a stop, nobody has waited for its end. A stop is noticed up to 0.1 s late, so an
+  // app that ended in that time is reported too.
   if (expected.installs && app.ended === null && !stop.aborted) {
     problems.push("the old app still runs");
   }

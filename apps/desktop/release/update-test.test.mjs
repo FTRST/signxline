@@ -778,15 +778,24 @@ async function stopStartedCase(t, expected, then, isReady) {
   const server = { serve: () => [] };
   const folders = { home, temp: join(home, "temp"), data };
   const running = runCase({ ...folders, platform, offers, server, stop: stop.signal }, expected);
+  let isOver = false;
+  const noteEnd = () => {
+    isOver = true;
+  };
+  running.then(noteEnd, noteEnd);
   const readPid = () => {
     const text = existsSync(started) ? readFileSync(started, "utf8") : "";
     return text.endsWith("\n") ? Number(text) : null;
   };
   // Only a broken test waits that long.
-  const isStarted = await waitFor(() => readPid() !== null && isReady(readPid()), 60_000);
+  const isInTime = await waitFor(
+    () => isOver || (readPid() !== null && isReady(readPid())),
+    60_000,
+  );
+  const isStopped = isInTime && !isOver;
   stop.abort("the limit of 30 min");
   const result = await running;
-  assert.ok(isStarted);
+  assert.ok(isStopped, `the app wasn't ready before the case ended: ${JSON.stringify(result)}`);
   return { ...result, reads };
 }
 
@@ -794,8 +803,9 @@ function isRunning(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Any other error says nothing about its end.
+    return error.code !== "ESRCH";
   }
 }
 
@@ -811,11 +821,13 @@ test("stop_after_the_start_is_no_fault_of_the_app", notOnWindows, async (t) => {
 
 test("app_that_ended_before_the_stop_is_reported", notOnWindows, async (t) => {
   const isGone = (pid) => !isRunning(pid);
+  const others = { log: "a line\n", requests: [], reads: 1 };
   const good = await stopStartedCase(t, CASES.good, "exit 3", isGone);
-  assert.deepEqual(good.problems, ["stopped", "the old app ended with exit code 3"]);
+  assert.deepEqual(good, { problems: ["stopped", "the old app ended with exit code 3"], ...others });
   const refused = { ...CASES.changed, offer: "good" };
   const bad = await stopStartedCase(t, refused, "exit 0", isGone);
-  assert.deepEqual(bad.problems, ["stopped", "the app ended by itself, with exit code 0"]);
+  const problems = ["stopped", "the app ended by itself, with exit code 0"];
+  assert.deepEqual(bad, { problems, ...others });
 });
 
 test("machine_is_described", () => {
