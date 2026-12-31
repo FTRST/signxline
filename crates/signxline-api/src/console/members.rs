@@ -119,7 +119,13 @@ fn revision(v: Value) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(v.to_string()))
 }
 fn member_revision(u: &DirectoryUser) -> String {
-    revision(json!([u.id, u.status, u.profile, u.groups]))
+    revision(json!([
+        u.id,
+        u.status,
+        u.profile,
+        u.groups,
+        u.expires.map(|t| t.unix_timestamp_nanos().to_string())
+    ]))
 }
 fn group_revision(g: &DirectoryGroup) -> String {
     revision(json!([g.id, g.name, g.profile]))
@@ -247,7 +253,7 @@ async fn list(
             let admin = profiles.iter().any(|p| p.id == u.profile && p.admin);
             json!({"id":u.id,"name":u.name,"email":u.email,"status":u.status,
             "profile":u.profile,"groups":u.groups,"admin":admin,
-            "self":actor==u.id,"revision":member_revision(u)})
+            "self":actor==u.id,"invited":u.invited,"revision":member_revision(u)})
         })
         .collect::<Vec<_>>();
     Ok(json!({"members":members,"total":page.total}))

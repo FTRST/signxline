@@ -116,8 +116,9 @@ const ofField = (e: Edit): e is FieldEdit => ["place", "properties", "duplicate"
 function edited(work: Work) {
   return !!work.attempt || !!work.halted || work.pending.length > 0;
 }
-/** The open page and form of the account settings. Like other edits, they outlive a hidden tab. */
-export const settings = ref<{ part?: string; draft?: unknown; original?: string }>({});
+/** The open page and form of the account settings. Like other edits, they outlive a hidden tab.
+    `unsure` is set while a change has no answer. */
+export const settings = ref<{ part?: string; draft?: unknown; original?: string; unsure?: boolean }>({});
 export const editingSettings = ref(false);
 export function resetSettings(part?: string) {
   settings.value = { part };

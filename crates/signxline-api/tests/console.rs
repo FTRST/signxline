@@ -7529,6 +7529,15 @@ async fn console_members() {
     let u = member().await;
     assert_eq!(u["groups"], invite["groups"]);
     let user = format!("members/{}", u["id"].as_str().unwrap());
+    // A new link is a change for another admin who also wants to send one.
+    let first = member().await["revision"].clone();
+    e.clock.advance(Duration::seconds(1));
+    let resend = format!("{user}/resend");
+    for expected in [204, 412] {
+        let r = call("POST", &resend, first.as_str(), &json!({})).await;
+        assert_eq!(r.status(), expected);
+    }
+    assert_eq!(member().await["invited"], true);
     for (suffix, m, v) in [
         ("", "PATCH", json!({"profile":profile,"groups":[]})),
         ("/resend", "POST", json!({})),
@@ -7628,6 +7637,7 @@ async fn console_members() {
         actions.ends_with(&[
             "group.create",
             "user.invite",
+            "user.update",
             "user.update",
             "user.update",
             "user.close",

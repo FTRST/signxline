@@ -8,7 +8,7 @@ export interface Group {
 }
 interface Person { id: string; name: string; email: string }
 export interface Member extends Person {
-  status: string; profile: number; groups: number[]; self: boolean; admin: boolean; revision: string;
+  status: string; profile: number; groups: number[]; self: boolean; admin: boolean; invited: boolean; revision: string;
 }
 export interface Grant {
   id: string; principal: Person; agent: Person; permission: string;

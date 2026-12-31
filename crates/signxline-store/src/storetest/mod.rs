@@ -9396,6 +9396,7 @@ async fn oldest_live_invitation(store: Arc<dyn Store>) {
         let profile = tx.profiles(a.id).await.unwrap()[0].id;
         let mail = crate::InvitationMail {
             user: crate::DirectoryUser {
+                expires: None,
                 id: UserId::new().to_string(),
                 name: "A".into(),
                 email: "Invite@example.test".into(),

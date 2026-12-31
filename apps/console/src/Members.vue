@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { LostSession, settingsRequest } from "./api";
 import { discard, type Group, type Profile, type Member, type Grant, type Save } from "./members";
 import { resetSettings, settings } from "./queue";
+import { en } from "./strings";
 import People from "./AccountPeople.vue";
 import Groups from "./Groups.vue";
 import SharedAccess from "./SharedAccess.vue";
@@ -38,6 +39,7 @@ onUnmounted(() => { active = false; });
 
 async function request(path: string, method = "GET", revision?: string, body?: object) {
   const response = await settingsRequest("members", path, method, revision, JSON.stringify(body));
+  settings.value.unsure = false;
   if (response.ok) return response;
   const reason = (await response.json().catch(() => null))?.reason;
   if (response.status === 401) throw new LostSession();
@@ -85,6 +87,7 @@ function show(name: string, start = 0, query = filter.value) {
 }
 const save: Save = (path, method, message, revision, body, leave) => run(async () => {
   const form = settings.value;
+  form.unsure = true;
   await request(path, method, revision, body);
   if (settings.value === form) resetSettings(form.part);
   if (!active) return;
@@ -93,7 +96,11 @@ const save: Save = (path, method, message, revision, body, leave) => run(async (
   version.value = 0;
   await load();
 });
-onMounted(() => run(load));
+onMounted(async () => {
+  const unsure = settings.value.unsure;
+  await run(load);
+  if (unsure && active) error.value ||= en.settingsUnsure;
+});
 </script>
 
 <template>

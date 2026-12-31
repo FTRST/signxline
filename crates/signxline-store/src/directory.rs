@@ -39,6 +39,8 @@ pub struct DirectoryUser {
     pub status: String,
     pub profile: i64,
     pub added: Option<OffsetDateTime>,
+    /// When the link of an invitation ends. Each new link has another time.
+    pub expires: Option<OffsetDateTime>,
     pub invited: bool,
     pub elsewhere: bool,
     pub groups: BTreeSet<i64>,
@@ -297,11 +299,11 @@ impl Dialect {
         } else {
             format!(" AND u.id IN ({})", self.values("$2"))
         };
-        let users = format!("SELECT u.id,u.name,u.email,m.profile_id,m.added_at,
+        let users = format!("SELECT u.id,u.name,u.email,m.profile_id,m.added_at,NULL AS expires_at,
         CASE WHEN u.status!='active' THEN 'Disabled' WHEN m.status='active' THEN 'Active' ELSE 'Closed' END AS status,
         EXISTS(SELECT 1 FROM membership x WHERE x.user_id=u.id AND x.account_id<>m.account_id) AS elsewhere,
         false AS invited FROM membership m JOIN app_user u ON u.id=m.user_id WHERE m.account_id=$1 {named}
-        UNION ALL SELECT u.id,u.name,u.email,u.profile_id,u.added_at,
+        UNION ALL SELECT u.id,u.name,u.email,u.profile_id,u.added_at,u.expires_at,
         CASE WHEN u.closed_at IS NULL THEN 'ActivationSent' ELSE 'Closed' END,false,true
         FROM invitation u WHERE u.account_id=$1 AND u.user_id IS NULL {named}");
         if !page {
@@ -815,6 +817,7 @@ macro_rules! directory_tx {
                             profile: r.try_get("profile_id")?,
                             status: r.try_get("status")?,
                             added: r.try_get("added_at")?,
+                            expires: r.try_get("expires_at")?,
                             invited: r.try_get("invited")?,
                             elsewhere: r.try_get("elsewhere")?,
                             groups: Default::default(),

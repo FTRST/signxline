@@ -577,12 +577,13 @@ pub(crate) async fn handle(
             codes: codes?,
         },
     )
-    .await?;
+    .await;
     if read {
         tx.rollback().await.map_err(store_error)?;
-    } else {
-        tx.commit_for(held).await.map_err(store_error)?;
+        return result;
     }
+    let result = result?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok(result)
 }
 

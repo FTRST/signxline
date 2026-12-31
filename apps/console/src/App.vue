@@ -130,6 +130,7 @@ function adopt(user: Session) {
   scope = user.scope;
   if (visit) openVisit(user);
   identity.value = user;
+  if (managing.value && !page.value) leaveSettings();
   clearTimeout(expiry);
   ending.value = undefined;
   if (!visit) expiry = window.setTimeout(lost, remaining);

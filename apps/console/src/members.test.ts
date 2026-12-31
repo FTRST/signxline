@@ -127,32 +127,104 @@ it("returns to envelopes with fresh rights when access is withdrawn", async () =
   expect(fetch.mock.calls.at(-1)?.[0]).toContain("/envelopes?");
 });
 
-it("keeps a half-filled invitation while the tab is hidden, and drops it on another account", async () => {
-  fetch.mockImplementation(async (path: string) => {
-    if (path.endsWith("/session")) return Response.json({
-      account: "42", scope: "tab", name: "Jo", csrf: "secret", accounts: [], rights: ["list", "members"],
-      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+/** The whole console, with one more account to switch to. */
+async function mountConsole() {
+  const state = { account: "42", rights: ["list", "switch", "members", "brands"], hang: false };
+  fetch.mockImplementation(async (path: string, init: RequestInit) => {
+    if (path.endsWith("/account")) state.account = JSON.parse(init.body as string).accountId;
+    if (path.endsWith("/account") || path.endsWith("/session")) return Response.json({
+      account: state.account, scope: "scope" + state.account, name: "Jo", csrf: "secret", rights: state.rights,
+      accounts: ["42", "43"].map(id => ({ id, name: id })), expiresAt: new Date(Date.now() + 3600000).toISOString(),
     });
-    return Response.json(path.endsWith("/groups") ? directory : { total: 0, rows: [], members: [] });
+    if (state.hang && init.method === "POST") return new Promise((_, no) =>
+      init.signal!.addEventListener("abort", () => no(new DOMException("", "AbortError"))));
+    return Response.json(path.endsWith("/brands") ? [] : path.endsWith("/groups") ? directory :
+      { total: 0, rows: [], members: [] });
   });
   vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("confirm", () => true);
   document.body.appendChild(root);
   app = createApp(App);
   app.mount(root);
   await vi.waitFor(() => expect(root.textContent).toContain("Manage people"));
-  await click("Manage people");
-  await vi.waitFor(() => expect(root.textContent).toContain("Invite"));
-  await click("Invite");
-  const name = () => root.querySelector<HTMLInputElement>("form input:not([type])");
-  name()!.value = "Sam";
+  return state;
+}
+async function openForm(link: string, button: string) {
+  await click(link);
+  await vi.waitFor(() => expect(root.querySelector("fieldset:not([disabled])")?.textContent).toContain(button));
+  await click(button);
+  await vi.waitFor(() => expect(name()).toBeTruthy());
+}
+const name = () => root.querySelector<HTMLInputElement>("form input:not([type])");
+async function type(text: string) {
+  name()!.value = text;
   name()!.dispatchEvent(new Event("input"));
+  await nextTick();
+}
+async function hide(meanwhile = () => {}) {
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
   document.dispatchEvent(new Event("visibilitychange"));
   await vi.waitFor(() => expect(name()).toBeNull());
-  expect(dirty()).toBe(true);
+  meanwhile();
   hidden.mockRestore();
   document.dispatchEvent(new Event("visibilitychange"));
+}
+
+it("keeps a half-filled invitation while the tab is hidden, but not in another account", async () => {
+  await mountConsole();
+  await openForm("Manage people", "Invite");
+  await type("Sam");
+  await hide(() => expect(dirty()).toBe(true));
   await vi.waitFor(() => expect(name()?.value).toBe("Sam"));
-  keep("other");
+  const select = root.querySelector("select")!;
+  select.value = "43";
+  select.dispatchEvent(new Event("change"));
+  await vi.waitFor(() => expect(root.querySelector("#manage-people")).toBeTruthy());
   expect(dirty()).toBe(false);
+  await openForm("Manage people", "Invite");
+  expect(name()!.value).toBe("");
+});
+
+it("drops the form of a page that is no longer allowed", async () => {
+  const state = await mountConsole();
+  await openForm("Manage brands", "New brand");
+  await type("Ocean");
+  await hide(() => { state.rights = ["list", "members"]; });
+  await vi.waitFor(() => expect(root.querySelector("#manage-people")).toBeTruthy());
+  expect(dirty()).toBe(false);
+  await openForm("Manage people", "Invite");
+  expect(name()!.value).toBe("");
+});
+
+it.each([["Manage people", "Invite", "Send invitation"], ["Manage brands", "New brand", "Save brand"]])(
+  "says that a change on %s without an answer may have been made", async (link, button, send) => {
+    const state = await mountConsole();
+    await openForm(link, button);
+    await type("Sam");
+    if (button === "Invite") {
+      const profile = root.querySelector<HTMLSelectElement>("form select")!;
+      profile.selectedIndex = 1;
+      profile.dispatchEvent(new Event("change"));
+      const email = root.querySelector<HTMLInputElement>("input[type=email]")!;
+      email.value = "sam@example.test";
+      email.dispatchEvent(new Event("input"));
+      await nextTick();
+    }
+    state.hang = true;
+    await click(send);
+    expect(fetch.mock.calls.at(-1)![1].method).toBe("POST");
+    await hide();
+    await vi.waitFor(() => expect(root.textContent).toContain("may already have been made"));
+    expect(name()!.value).toBe("Sam");
+  });
+
+it.each([[true, "activate"], [false, "Membership opened."]])("says what opening again did, invited=%s", async (invited, text) => {
+  await mount();
+  fetch.mockImplementation(async (path: string) => Response.json(path.endsWith("groups") ? directory :
+    { members: [{ ...person, status: "Closed", invited }], total: 1 }));
+  await click("Search");
+  await vi.waitFor(() => expect(root.querySelector("li")?.textContent).toContain("Closed"));
+  await click("Edit Jo");
+  await click("Open again");
+  await vi.waitFor(() => expect(root.textContent).toContain(text));
 });

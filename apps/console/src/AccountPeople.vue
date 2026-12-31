@@ -14,7 +14,7 @@ const notice = props.mail ? "Invitation mail queued." :
   "The operator can make the invitation link with signxline user activate.";
 const warning = " You will lose access to this page.";
 function invite() {
-  open({ id: "", name: "", email: "", status: "", profile: 0, groups: [], admin: false, self: false, revision: "" });
+  open({ id: "", name: "", email: "", status: "", profile: 0, groups: [], admin: false, self: false, invited: true, revision: "" });
 }
 function submit(m: Member) {
   const body = { profile: m.profile, groups: m.groups };
@@ -26,7 +26,7 @@ function submit(m: Member) {
 function act(m: Member, action: "close" | "reopen" | "resend") {
   if (!discard()) return;
   if (action === "close" && !confirm("Close this membership? Signing in to this account and shared access to and from this person will end. Envelopes already sent will continue." + (m.self ? warning : ""))) return;
-  props.save("members/" + m.id + "/" + action, "POST", action === "resend" ? notice :
+  props.save("members/" + m.id + "/" + action, "POST", action === "resend" || action === "reopen" && m.invited ? notice :
     action === "close" ? "Membership closed." : "Membership opened.", m.revision, undefined, m.self && action === "close");
 }
 </script>

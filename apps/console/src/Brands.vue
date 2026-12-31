@@ -54,6 +54,12 @@ function release() {
 let active = true;
 watch(() => !!draft.value && form(draft.value) !== settings.value.original, now => { editingSettings.value = now; }, { flush: "sync" });
 onUnmounted(() => { active = false; release(); });
+async function write(...request: Parameters<typeof brandRequest>) {
+  settings.value.unsure = true;
+  const response = await brandRequest(...request);
+  settings.value.unsure = false;
+  return response;
+}
 async function run(task: () => Promise<void>, target: string, problem: string) {
   if (busy.value) return;
   busy.value = true;
@@ -62,6 +68,7 @@ async function run(task: () => Promise<void>, target: string, problem: string) {
   catch (e) {
     if (!active) return;
     if (e instanceof LostSession) return emit("lost");
+    if (e instanceof Refused) settings.value.unsure = false;
     const code = e instanceof Refused ? e.status : 0;
     if ([400, 413].includes(code)) {
       field.value = target;
@@ -87,10 +94,14 @@ async function list() {
 }
 function reload() { return run(list, "brands", "Could not load brands."); }
 function back() { if (!editingSettings.value || confirm(en.abandon)) return reload(); }
-onMounted(() => draft.value ? run(async () => {
-  await load();
-  for (const slot of draft.value!.logos) await image(draft.value!, slot);
-}, "brand-name", "Could not load the logos.") : reload());
+onMounted(async () => {
+  const unsure = settings.value.unsure;
+  await (draft.value ? run(async () => {
+    await load();
+    for (const slot of draft.value!.logos) await image(draft.value!, slot);
+  }, "brand-name", "Could not load the logos.") : reload());
+  if (unsure && active) error.value ||= en.settingsUnsure;
+});
 function path(b: Brand, slot: string) { return "/" + b.id + "/logos/" + slot; }
 async function image(b: Brand, slot: string) {
   const blob = await (await brandRequest(path(b, slot))).blob();
@@ -112,7 +123,7 @@ function save(b: Brand) {
     return focus(bad.key);
   }
   return run(async () => {
-    await brandRequest(b.id ? "/" + b.id : "", b.id ? "PUT" : "POST", b.revision, JSON.stringify({
+    await write(b.id ? "/" + b.id : "", b.id ? "PUT" : "POST", b.revision, JSON.stringify({
       brandName: b.name, isSigningDefault: b.signing, isSendingDefault: b.sending,
       colors: Object.entries(b.colors).filter(([, v]) => v).map(([name, value]) => ({ name, value })),
     }));
@@ -123,7 +134,7 @@ function save(b: Brand) {
 function remove(b: Brand) {
   if (!confirm("Delete “" + visible(b.name) + "”? Its envelopes will go back to signxline’s own look.")) return;
   return run(async () => {
-    await brandRequest("/" + b.id, "DELETE", b.revision);
+    await write("/" + b.id, "DELETE", b.revision);
     await list();
     status.value = "Brand deleted.";
   }, "brands", "Could not delete this brand.");
@@ -134,7 +145,7 @@ function logo(b: Brand, slot: string, event?: Event) {
   if (input && !file) return;
   if (input) input.value = "";
   return run(async () => {
-    const saved: Brand = await (await brandRequest(path(b, slot), file ? "PUT" : "DELETE", b.revision, file)).json();
+    const saved: Brand = await (await write(path(b, slot), file ? "PUT" : "DELETE", b.revision, file)).json();
     b.revision = saved.revision;
     b.logos = saved.logos;
     if (images.value[slot]) URL.revokeObjectURL(images.value[slot]);
