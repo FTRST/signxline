@@ -57,6 +57,7 @@ export function keep(scope?: string, remaining = 0) {
   if (scope === undefined || scope !== owner) {
     works.clear();
     creation.value = undefined;
+    resetSettings();
   }
   owner = scope;
   clearTimeout(expiry);
@@ -115,9 +116,15 @@ const ofField = (e: Edit): e is FieldEdit => ["place", "properties", "duplicate"
 function edited(work: Work) {
   return !!work.attempt || !!work.halted || work.pending.length > 0;
 }
-/** The brand form has changes of its own. */
-export const editingBrand = ref(false);
-export function dirty() { return editingBrand.value || !!creation.value || [...works.values()].some(changed); }
+/** The open page and form of the account settings. Like other edits, they outlive a hidden tab.
+    `unsure` is set while a change has no answer. */
+export const settings = ref<{ part?: string; draft?: unknown; original?: string; unsure?: boolean }>({});
+export const editingSettings = ref(false);
+export function resetSettings(part?: string) {
+  settings.value = { part };
+  editingSettings.value = false;
+}
+export function dirty() { return editingSettings.value || !!creation.value || [...works.values()].some(changed); }
 
 type Variant<O extends Edit["op"]> = Edit & { op: O };
 interface Rule<E extends Edit> {

@@ -79,7 +79,7 @@ impl Directory {
         own: bool,
     ) -> Result<(), &'static str> {
         if u.status == "Disabled" {
-            return Err(BAD);
+            return Err("disabled");
         }
         if let Some(mode) = delete {
             u.status = "Closed".into();
@@ -327,6 +327,7 @@ struct Edits {
     answer: Value,
 }
 struct UserBudget {
+    console: bool,
     invitations: i64,
     suspended: bool,
     seats: i64,
@@ -387,6 +388,13 @@ impl Directory {
             let left = admins - i64::from(self.admin(old)) + i64::from(self.admin(&new));
             if change.is_err() || left == 0 && admins != 0 {
                 if one.is_some() {
+                    if budget_left.console {
+                        return Err(refused(match change {
+                            Ok(()) => "last-admin",
+                            Err("disabled") => "disabled",
+                            _ => "invalid",
+                        }));
+                    }
                     if change == Err("USER_NAME_TOO_LONG") {
                         return Err(ApiError::InvalidSetting(
                             "userName (maximum 100 characters)".into(),
@@ -394,7 +402,11 @@ impl Directory {
                     }
                     return Err(Invalid);
                 }
-                results.push(failure(change.err().unwrap_or(BAD), "userId", v));
+                results.push(failure(
+                    change.err().filter(|s| *s != "disabled").unwrap_or(BAD),
+                    "userId",
+                    v,
+                ));
                 continue;
             }
             let opening = old.status == "Closed" && new.status != "Closed";
@@ -420,6 +432,9 @@ impl Directory {
             let sending =
                 new.invited && new.status == "ActivationSent" && v.get("userStatus").is_some();
             if sending && budget_left.invitations <= 0 {
+                if budget_left.console {
+                    return Err(refused("mails"));
+                }
                 if one.is_some() {
                     return Err(Invalid);
                 }
@@ -476,10 +491,7 @@ pub(crate) async fn handle(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     use crate::Operation::*;
-    let groups = matches!(
-        op,
-        GroupsGetGroups | GroupsPutGroups | GroupsPostGroups | GroupsDeleteGroups
-    );
+
     let Query(q) = q.map_err(|_| Invalid)?;
     let one = if matches!(op, UserGetUser | UserPutUser) {
         Some(path_param(&params, "userId")?)
@@ -500,7 +512,7 @@ pub(crate) async fn handle(
     };
     let method = req.method().clone();
     let ip = client_ip(&req);
-    let mut input = if method == Method::GET || method == Method::HEAD {
+    let input = if method == Method::GET || method == Method::HEAD {
         None
     } else {
         let bytes = body_of(req).await?;
@@ -530,7 +542,7 @@ pub(crate) async fn handle(
     };
     let account = caller.account.id;
     let user = &caller.guard.principal.user;
-    let actor = user.id.to_string();
+
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let lock = if input.is_some() {
         tx.change_rights(account).await
@@ -544,7 +556,84 @@ pub(crate) async fn handle(
         .map_err(store_error)?
         .ok_or(Denied)?;
     caller.check.member(held.rights, held.suspension)?;
-    let codes = codes?;
+    let read = input.is_none();
+    let result = apply(
+        &mut *tx,
+        Access {
+            state: &state,
+            lock: &lock,
+            held: &held,
+            user,
+            ip,
+            console: false,
+        },
+        RequestData {
+            op,
+            method,
+            q,
+            input,
+            one,
+            group,
+            codes: codes?,
+        },
+    )
+    .await;
+    if read {
+        tx.rollback().await.map_err(store_error)?;
+        return result;
+    }
+    let result = result?;
+    tx.commit_for(held).await.map_err(store_error)?;
+    Ok(result)
+}
+
+pub(crate) struct Access<'a> {
+    pub state: &'a ApiState,
+    pub lock: &'a signxline_store::RightsLock,
+    pub held: &'a signxline_store::Held,
+    pub user: &'a signxline_store::User,
+    pub ip: Option<String>,
+    pub console: bool,
+}
+pub(crate) struct RequestData<'a> {
+    pub op: crate::Operation,
+    pub method: Method,
+    pub q: Options,
+    pub input: Option<Value>,
+    pub one: Option<&'a str>,
+    pub group: Option<i64>,
+    pub codes: Vec<Option<signxline_core::Secret>>,
+}
+pub(crate) async fn apply(
+    tx: &mut dyn signxline_store::Tx,
+    access: Access<'_>,
+    request: RequestData<'_>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use crate::Operation::*;
+    let Access {
+        state,
+        lock,
+        held,
+        user,
+        ip,
+        console,
+    } = access;
+    let RequestData {
+        op,
+        method,
+        q,
+        mut input,
+        one,
+        group,
+        codes,
+    } = request;
+    let creating = matches!(op, UsersPostUsers);
+    let account = lock.account();
+    let actor = user.id.to_string();
+    let groups = matches!(
+        op,
+        GroupsGetGroups | GroupsPutGroups | GroupsPostGroups | GroupsDeleteGroups
+    );
     let admin = held.rights.has(Right::Admin);
     let rows = match input.as_ref() {
         None => &[][..],
@@ -651,7 +740,6 @@ pub(crate) async fn handle(
                 .directory_groups(account, &query)
                 .await
                 .map_err(store_error)?;
-            tx.rollback().await.map_err(store_error)?;
             return Ok((StatusCode::OK, Json(groups::list(page, &q)?)));
         }
         filters(&mut query, &q, group)?;
@@ -667,7 +755,7 @@ pub(crate) async fn handle(
         query.groups.extend(group);
         // Memberships in other accounts can change under their own rights locks.
         if renaming {
-            tx.lock_members(&lock, &query.ids)
+            tx.lock_members(lock, &query.ids)
                 .await
                 .map_err(store_error)?;
         }
@@ -705,7 +793,6 @@ pub(crate) async fn handle(
         }
     }
     let Some(input) = input else {
-        tx.rollback().await.map_err(store_error)?;
         let v = if let Some(id) = one {
             let v = d.show(d.users.get(id).ok_or(Missing)?, true)?;
             bounded(v)?
@@ -734,15 +821,15 @@ pub(crate) async fn handle(
     let mut closed = vec![];
     let batch = crate::invitations::Batch {
         account,
-        lock: &lock,
+        lock,
         keys: &state.oauth.keyring,
         at,
     };
     let (answer, action, audit) = if creating {
-        let seats = crate::limits::seats(&mut *tx, &state, account).await?;
-        batch.create(&mut *tx, &d, &input, codes, seats).await?
+        let seats = crate::limits::seats(tx, state, account).await?;
+        batch.create(tx, &d, &input, codes, seats).await?
     } else if groups {
-        groups::write(&mut *tx, &lock, &d, &method, &input).await?
+        groups::write(tx, lock, &d, &method, &input, console).await?
     } else {
         if let Some(id) = group
             && d.groups.get(&id).ok_or(Missing)?.builtin.is_some()
@@ -750,9 +837,9 @@ pub(crate) async fn handle(
             return Err(Invalid);
         }
         let delete = (method == Method::DELETE).then(|| q.get("delete").map_or("", String::as_str));
-        d.admins = tx.active_admins(&lock).await.map_err(store_error)?;
+        d.admins = tx.active_admins(lock).await.map_err(store_error)?;
         let quota = if d.users.values().any(|u| u.invited) {
-            tx.invitation_budget(&lock, at).await.map_err(store_error)?
+            tx.invitation_budget(lock, at).await.map_err(store_error)?
         } else {
             0
         };
@@ -763,12 +850,13 @@ pub(crate) async fn handle(
             delete,
             &actor,
             UserBudget {
+                console,
                 invitations: quota,
                 suspended: held.suspension.is_some(),
-                seats: crate::limits::seats(&mut *tx, &state, account).await?,
+                seats: crate::limits::seats(tx, state, account).await?,
             },
         )?;
-        batch.resend(&mut *tx, edits.resend).await?;
+        batch.resend(tx, edits.resend).await?;
         closed.extend(
             edits
                 .rows
@@ -776,7 +864,7 @@ pub(crate) async fn handle(
                 .filter(|u| !u.invited && u.status == "Closed")
                 .map(|u| u.id.clone()),
         );
-        tx.save_users(&lock, &edits.rows, &edits.renamed, at)
+        tx.save_users(lock, &edits.rows, &edits.renamed, at)
             .await
             .map_err(store_error)?;
         let action = match (group, delete) {
@@ -800,14 +888,13 @@ pub(crate) async fn handle(
         })
         .collect();
     if !closed.is_empty() {
-        tx.remove_authorizations(&lock, &closed, changes.first().ok_or(ApiError::Internal)?)
+        tx.remove_authorizations(lock, &closed, changes.first().ok_or(ApiError::Internal)?)
             .await
             .map_err(store_error)?;
     }
-    tx.audit_directory(&lock, &changes)
+    tx.audit_directory(lock, &changes)
         .await
         .map_err(store_error)?;
-    tx.commit_for(held).await.map_err(store_error)?;
     Ok((
         if method == Method::POST {
             StatusCode::CREATED
@@ -816,4 +903,10 @@ pub(crate) async fn handle(
         },
         Json(answer),
     ))
+}
+
+pub(crate) fn refused(reason: &str) -> ApiError {
+    ApiError::InvalidParameterAt {
+        path: format!("members.{reason}"),
+    }
 }

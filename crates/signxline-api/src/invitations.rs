@@ -75,6 +75,7 @@ fn validate(d: &Directory, v: &Value, code: bool) -> Result<DirectoryUser, &'sta
         invited: true,
         elsewhere: false,
         added: None,
+        expires: None,
     })
 }
 

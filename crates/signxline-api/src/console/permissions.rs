@@ -32,6 +32,7 @@ pub(super) fn offered(rights: signxline_core::rights::Rights, action: &str) -> b
         "list" | "logout" | "switch" | "history" | "download" | "snapshot" | "pages" => {
             Operation::List.check()
         }
+        "members" => Operation::Members(super::members::Action::List).check(),
         "files" => Operation::Upload(None).check(),
         "create" => Operation::Create.check(),
         _ => crate::access::Check::console(crate::access::Need::Right(
@@ -93,7 +94,7 @@ impl Entry {
             self.target(id)?
         }
         self.require(match op {
-            Brands(_) => {
+            Members(_) | Brands(_) => {
                 return if self == Self::Normal {
                     Ok(())
                 } else {

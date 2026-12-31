@@ -3922,6 +3922,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   GET's `email`. List `email` filters by address. Either `alternate_admins_only`
   or `domain_users_only` set to true gives an empty list. The delete option
   `SigningGroupsEmail` does nothing.
+- **Console** Admins manage people, groups and shared access on a page of our
+  own. It runs the same code as the API. A console visit never shows it, and
+  senders and viewers see no change.
 - **Dispatch** We check the sender at first dispatch. A scheduled send
   goes back to draft if the sender is inactive or lacks Send. Closing
   the membership does not stop routing after first dispatch.

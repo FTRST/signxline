@@ -113,6 +113,7 @@ pub async fn hosted_accounts(store: Arc<dyn Store>) {
     .unwrap();
     let invitation = crate::InvitationMail {
         user: crate::DirectoryUser {
+            expires: None,
             id: Uuid::new_v4().to_string(),
             name: "Sam".into(),
             email: "sam@example.test".into(),

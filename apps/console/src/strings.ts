@@ -41,6 +41,7 @@ export const codeError = "Enter a code that meets this account’s access code r
 export const disabledField = "This document contains a form field type disabled by your account administrator.";
 
 export const en = {
+  settingsUnsure: "The last change may already have been made. Load the list again to check.",
   ends: {
     done: "Done. You can close this page.",
     over: "This visit has ended. Go back to the application and open it again.",

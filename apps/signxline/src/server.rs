@@ -119,6 +119,11 @@ fn plain_state(
     state.abuse_url = app.config.abuse_url.clone();
     state.quotas = app.config.quotas;
     state.texter = crate::config::sms_config(&app.config).expect("checked SMS configuration");
+    state.mail = app
+        .config
+        .email
+        .as_ref()
+        .is_some_and(|e| e.driver == signxline_mail::Driver::Smtp);
     state.sms = state.texter.as_ref().map(|p| p.calls());
     if let Some(signing) = &app.config.signing {
         state.session_idle = signing.session_idle();

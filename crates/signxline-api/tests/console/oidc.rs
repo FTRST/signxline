@@ -189,6 +189,7 @@ async fn invite_with_access(e: &Env, access: Option<Secret>) {
         .unwrap()[0]
         .id;
     let user = DirectoryUser {
+        expires: None,
         id: uuid::Uuid::new_v4().to_string(),
         name: "New".into(),
         email: EMAIL.into(),

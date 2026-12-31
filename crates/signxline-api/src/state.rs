@@ -50,6 +50,8 @@ pub struct ApiState {
     pub abuse_url: Option<url::Url>,
     pub quotas: signxline_core::quotas::Quotas,
     pub(crate) calls: Arc<crate::limits::Calls>,
+    /// Whether mails leave the server.
+    pub mail: bool,
     /// Whether the configured text provider can also call.
     pub sms: Option<bool>,
     pub texter: Option<Arc<dyn signxline_sms::Texter>>,
@@ -100,6 +102,7 @@ impl ApiState {
             abuse_url: None,
             quotas: Default::default(),
             calls: Default::default(),
+            mail: false,
             sms: None,
             texter: None,
             oauth,

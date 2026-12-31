@@ -58,7 +58,7 @@ pub(crate) fn list(
         }),
     )
 }
-fn edit(d: &Directory, v: &Value, old: Option<&Group>) -> Option<Group> {
+fn edit(d: &Directory, v: &Value, old: Option<&Group>) -> Result<Group, &'static str> {
     let mut g = old.cloned().unwrap_or(Group {
         id: 0,
         name: String::new(),
@@ -66,34 +66,34 @@ fn edit(d: &Directory, v: &Value, old: Option<&Group>) -> Option<Group> {
         profile: None,
     });
     if g.builtin.as_deref() == Some("administrators") {
-        return None;
+        return Err("invalid");
     }
     if let Some(name) = v.get("groupName") {
-        let name = name.as_str()?.trim();
+        let name = name.as_str().ok_or("invalid")?.trim();
         if name.is_empty()
             || name.contains('\0')
             || name.chars().count() > 100
             || g.builtin.is_some() && name != g.name
         {
-            return None;
+            return Err("invalid");
         }
         g.name = name.into();
     }
     if g.name.is_empty() {
-        return None;
+        return Err("invalid");
     }
     if let Some(p) = v.get("permissionProfileId") {
         g.profile = if p.is_null() || p == "" {
             None
         } else {
-            let id = number(p)?;
-            if d.profiles.get(&id)?.admin {
-                return None;
+            let id = number(p).ok_or("invalid")?;
+            if d.profiles.get(&id).ok_or("invalid")?.admin {
+                return Err("admin-group");
             }
             Some(id)
         };
     }
-    Some(g)
+    Ok(g)
 }
 pub(crate) async fn write(
     tx: &mut dyn Tx,
@@ -101,6 +101,7 @@ pub(crate) async fn write(
     d: &Directory,
     m: &Method,
     input: &Value,
+    console: bool,
 ) -> Result<(Value, &'static str, Vec<Value>), ApiError> {
     let mut names: BTreeMap<_, _> = d
         .groups
@@ -147,11 +148,16 @@ pub(crate) async fn write(
             seen.insert(g.id);
             results[index] = show(g);
         } else {
-            let Some(g) = edit(d, v, old) else {
-                continue;
+            let g = match edit(d, v, old) {
+                Ok(g) => g,
+                Err(reason) if console => return Err(crate::users::refused(reason)),
+                Err(_) => continue,
             };
             let name = g.name.to_lowercase();
             if names.get(&name).is_some_and(|id| *id != g.id || g.id == 0) {
+                if console {
+                    return Err(crate::users::refused("name-taken"));
+                }
                 continue;
             }
             names.insert(name, g.id);

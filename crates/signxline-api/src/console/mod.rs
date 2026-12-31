@@ -7,6 +7,7 @@ mod denied_cells;
 mod dependencies;
 mod edit;
 mod fields;
+mod members;
 mod pages;
 mod people;
 mod permissions;
@@ -45,6 +46,7 @@ use time::OffsetDateTime;
 pub fn console_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .merge(brands::routes())
+        .merge(members::routes())
         .route("/console/", get(assets::page))
         .route("/console/assets/{name}", get(assets::file))
         .route(
@@ -217,11 +219,13 @@ async fn dispatch(
     mut request: Option<Request>,
     file: Option<crate::intake::Received>,
 ) -> Result<Response, ApiError> {
+    let ip = request.as_ref().and_then(crate::envelopes::client_ip);
     let mut bytes = axum::body::Bytes::new();
-    let queried = matches!(
-        op,
-        Operation::List | Operation::Pages(_) | Operation::Image(_)
-    );
+    let queried = matches!(op,Operation::Members(a) if !a.writes())
+        || matches!(
+            op,
+            Operation::List | Operation::Pages(_) | Operation::Image(_)
+        );
     if !queried && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
     }
@@ -295,6 +299,9 @@ async fn dispatch(
                 now,
                 match op {
                     Operation::Switch(c) => Some(console::AccountLock::Switch(c.account_id)),
+                    Operation::Members(a) if a.writes() && !before_body => {
+                        Some(console::AccountLock::Change)
+                    }
                     Operation::Brands(a) if a.writes() && !before_body => {
                         Some(console::AccountLock::Change)
                     }
@@ -461,6 +468,9 @@ async fn dispatch(
                 }
                 Operation::Finish(finish) => {
                     Json(visit::finish(&mut ctx, finish).await?).into_response()
+                }
+                Operation::Members(action) => {
+                    members::handle(&mut ctx, action, destination, &bytes, ip.clone()).await?
                 }
                 Operation::Brands(action) => {
                     match brands::handle(&mut ctx, action, destination, &bytes, staged_logo.clone())
