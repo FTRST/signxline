@@ -339,3 +339,27 @@ fn guest_and_host() {
     }
     assert!(!t.contains("Email link") && !t.contains("Signature of Hedda"));
 }
+
+#[test]
+fn phone_evidence() {
+    let fonts = Fonts::load(None).unwrap();
+    for email in [false, true] {
+        let mut facts = sample();
+        facts.recipients[0].identification = vec![Identification::TextLink { email }];
+        let text = pages(render(&facts, &fonts).unwrap()).concat();
+        assert!(text.contains(if email { "Email and text" } else { "Text" }));
+        assert!(!text.contains("Code by"));
+        facts.recipients[0]
+            .identification
+            .push(Identification::Phone {
+                way: "call".into(),
+                number: "••••12".into(),
+                at: "2026-12-30T00:00:00Z".into(),
+            });
+        let text = pages(render(&facts, &fonts).unwrap()).concat();
+        assert!(
+            text.contains("Code by call to ••••12") && text.contains("2026-12-30T00:00:00Z"),
+            "{text}"
+        );
+    }
+}

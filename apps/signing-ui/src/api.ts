@@ -11,6 +11,8 @@ export type Step =
   | "guest_identity"
   | "returned"
   | "access_code"
+  | "phone"
+  | "phone_code"
   | "locked"
   | "disclosure"
   | "overview"
@@ -64,7 +66,24 @@ export interface InPerson {
   guestEmail?: string;
 }
 
-export interface State {
+export type Way = "text" | "call";
+export type PhoneRequest = { index: number; way: Way } | { code: string };
+export interface Challenge {
+  step: string;
+  numbers?: string[];
+  calls?: boolean;
+  refused?: boolean;
+  unavailable?: boolean;
+  senderName?: string;
+  index?: number;
+  way?: Way;
+  retryAt?: string;
+  retrySeconds?: number;
+  lockSeconds?: number;
+  expiresAt?: string;
+}
+
+export interface State extends Challenge {
   brand?: import("./brand.ts").Brand;
   timeoutPage?: string;
   step: Step;
@@ -351,6 +370,7 @@ export function resume(id: string): Promise<State> {
 }
 
 export const getState = (): Promise<State> => get("");
+export const phone = (body: PhoneRequest): Promise<State> => post("code" in body ? "/phone-code" : "/phone", body);
 export const sendCode = (code: string): Promise<State> => post("/access-code", { code });
 export const disclosure = (): Promise<Disclosure> => get("/disclosure");
 export const accept = (hash: string): Promise<State> => post("/disclosure", { hash });

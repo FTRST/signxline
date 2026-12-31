@@ -1,6 +1,6 @@
 # Plan 3.4 (SMS and phone) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Text messages as a way of delivery, and a phone code as a check of a signer.
 
@@ -45,9 +45,9 @@ async fn call(&self, id: Uuid, to: &Number, code: &str) -> Outcome; fn calls(&se
 `Number::parse(country: &str, number: &str) -> Result<Number, BadNumber>`, `Number::masked()`,
 `SmsConfig`.
 
-- [ ] Tests: `taken`, `refused_for_good`, `opted_out`, `cut_off_is_in_doubt`, `no_redirect`,
+- [x] Tests: `taken`, `refused_for_good`, `opted_out`, `cut_off_is_in_doubt`, `no_redirect`,
   `nothing_in_the_log`, `numbers_people_paste`, `numbers_that_cannot_exist`, `config_problems`
-- [ ] Implementation, `make lint`, licence list, commit
+- [x] Implementation, `make lint`, licence list, commit
 
 ### Task 2: Recipients with a phone
 
@@ -58,12 +58,12 @@ async fn call(&self, id: Uuid, to: &Number, code: &str) -> Outcome; fn calls(&se
 **Produces:** `RecipientRow { delivery: Delivery, phone: Option<Phone>, also: Option<Phone>,
 check: Option<PhoneCheck> }`.
 
-- [ ] Tests by spec §4.1 and §5.1: each accepted form stored and returned as given; each
+- [x] Tests by spec §4.1 and §5.1: each accepted form stored and returned as given; each
   refusal names its field; ten recipients under two writers; every row of the table of changes;
   templates, roles and conflicts; reachable without email wherever that is asked; the table of
   spec §6; nothing accepted without a provider; upgrade from Plan 3.3's schema
-- [ ] `GET …/identity_verification`, in `api/operations.yaml` and `tests/rights.rs`
-- [ ] Implementation, commit
+- [x] `GET …/identity_verification`, in `api/operations.yaml` and `tests/rights.rs`
+- [x] Implementation, commit
 
 ### Task 3: Messages
 
@@ -72,10 +72,10 @@ check: Option<PhoneCheck> }`.
 
 **Consumes:** `Texter`, `RecipientRow`. **Produces:** `MailRow.channel: Channel { Email, Sms }`.
 
-- [ ] Tests by spec §4.2 and §4.3: `each_message_by_its_way`, `second_reminder_by_mail`,
+- [x] Tests by spec §4.2 and §4.3: `each_message_by_its_way`, `second_reminder_by_mail`,
   `fifty_and_no_more` (two workers), `number_changed_on_the_way`, `opted_out_is_told`,
   `both_ways_at_once`, `no_provider_any_more`, `name_with_line_breaks`
-- [ ] Implementation, commit
+- [x] Implementation, commit
 
 ### Task 4: The proof on the server
 
@@ -86,34 +86,34 @@ check: Option<PhoneCheck> }`.
 **Produces:** steps `phone` and `phone_code` of the page's state, with masked numbers, `calls`,
 `retryAt` and `lockedUntil`.
 
-- [ ] Tests by spec §5.2, among them `every_route_before_the_proof`, `five_wrong_from_two_sessions`,
+- [x] Tests by spec §5.2, among them `every_route_before_the_proof`, `five_wrong_from_two_sessions`,
   `a_used_code_is_used`, `limits_of_sending`, `replaced_code_isnt_sent`, `downloads_ask_too`
-- [ ] Implementation, commit
+- [x] Implementation, commit
 
 ### Task 5: The page
 
 **Files:** `apps/signing-ui/src/screens/{Phone,PhoneCode,Download}.vue`, `api.ts`, `session.ts`, `strings.ts`,
 `e2e/`.
 
-- [ ] Unit tests, axe at 320, 390, 768 and 1280 in light and dark, one journey with the `log` driver
-- [ ] Implementation, commit
+- [x] Unit tests, axe at 320, 390, 768 and 1280 in light and dark, one journey with the `log` driver
+- [x] Implementation, commit
 
 ### Task 6: Records and console
 
 **Files:** `api/src/{audit,recipients,complete}.rs`, `crates/signxline-certificate`,
 `api/src/console/{people,review}.rs`, `apps/console/src`.
 
-- [ ] Tests: results for each form, right and failed; certificate and trail with masked numbers;
+- [x] Tests: results for each form, right and failed; certificate and trail with masked numbers;
   certificate without a check byte for byte as before; review says *by text*; an edit in the
   console keeps the phone fields
-- [ ] Implementation, commit
+- [x] Implementation, commit
 
 ### Task 7: Clients and documents
 
 **Files:** `tests/conformance` (scenarios 37 to 39, drivers, `server.yaml` with the `log` driver),
 `docs/compat/{decisions,matrix}.md`, `README.md` (operations notes), `CHANGELOG.md`.
 
-- [ ] Scenarios with unit tests, live run in four languages
-- [ ] D-0340 to D-0348, and the older entries that call these fields refused
-- [ ] Review of the whole branch by someone who didn't build it, then one round of fixes
-- [ ] Follow-up tickets of spec §10, full run and matrix
+- [x] Scenarios with unit tests, live run in four languages
+- [x] D-0340 to D-0348, and the older entries that call these fields refused
+- [x] Review of the whole branch by someone who didn't build it, then one round of fixes
+- [x] Follow-up tickets of spec §10, full run and matrix

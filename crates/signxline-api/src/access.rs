@@ -143,6 +143,7 @@ pub(crate) fn least(op: Operation) -> Need {
         | RecipientsDeleteTemplateRecipientTabs
         | CustomFieldsPostTemplateCustomFields
         | CustomFieldsPutTemplateCustomFields
+        | AccountIdentityVerificationGetAccountIdentityVerification
         | CustomFieldsDeleteTemplateCustomFields => Need::Right(Right::Send),
         ConsumerDisclosurePutConsumerDisclosure
         | ConnectGetConnectConfigs
@@ -271,6 +272,7 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | BrandsPutGroupBrands
         | BrandsDeleteGroupBrands
         | BrandsGetGroupBrands
+        | AccountIdentityVerificationGetAccountIdentityVerification
         | SigningGroupsGetSigningGroups
         | SigningGroupsGetSigningGroup
         | SigningGroupsGetSigningGroupUsers
@@ -412,7 +414,12 @@ impl Check {
             && (!self.upload || r.has(Right::Upload))
             && match self.need {
                 Need::Member => true,
-                Need::Right(right) => r.has(right),
+                Need::Right(right) => r.has(right)
+                    || (self.op
+                        == Some(
+                            Operation::AccountIdentityVerificationGetAccountIdentityVerification,
+                        )
+                        && r.has(Right::Admin)),
             }
     }
     pub fn require(self, r: Rights) -> Result<(), ApiError> {

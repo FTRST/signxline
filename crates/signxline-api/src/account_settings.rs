@@ -204,6 +204,7 @@ enum Origin {
 
 /// What values come from, besides constants.
 struct Facts {
+    has_provider: bool,
     account_name: String,
     dates: DateSettings,
     /// `api.default_expiry_days`.
@@ -253,6 +254,8 @@ const fn days(path: &'static str) -> Property {
 
 /// Every property that is shown.
 const ROWS: &[Property] = &[
+    switch("allowSMSDelivery", "true"),
+    switch("allowPhoneAuthentication", "true"),
     switch("allowSigningGroups", "true"),
     fixed("maximumSigningGroups", Kind::Number(50), Origin::Is("50")),
     fixed(
@@ -478,6 +481,7 @@ struct Change {
 
 /// The settings of an account, as one transaction sees them.
 struct Current<'r> {
+    has_provider: bool,
     /// [`ROWS`], except in tests.
     rows: &'r [Property],
     /// The value of each row, in their order.
@@ -495,6 +499,7 @@ impl Current<'static> {
 
     fn of(setup: AccountSetup, state: &ApiState, account: AccountId) -> Result<Self, ApiError> {
         let facts = Facts {
+            has_provider: state.sms.is_some(),
             account_name: setup.name,
             dates: setup.dates,
             expiry_days: state.config.default_expiry_days,
@@ -524,6 +529,7 @@ impl<'r> Current<'r> {
         let current = Current {
             rows,
             values,
+            has_provider: facts.has_provider,
             dates: facts.dates,
             stored,
         };
@@ -590,14 +596,14 @@ impl<'r> Current<'r> {
     fn change(&self, at: usize, value: &Value) -> Result<Option<Change>, ApiError> {
         let row = &self.rows[at];
         let new = row.kind.read(row.path, value)?;
-        if new == self.values[at] {
+        if new == self.shown(at) {
             return Ok(None);
         }
         // A number out of range is one also where no number can be set.
         if row.class == Class::Enforced || matches!(row.kind, Kind::Number(_)) {
             row.kind.check(row.path, &new)?;
         }
-        if row.class == Class::Fixed {
+        if row.class == Class::Fixed || self.unavailable(row) {
             return Err(ApiError::UnsupportedOption(row.path.to_owned()));
         }
         Ok(Some(Change { row: at, new }))
@@ -718,10 +724,24 @@ impl<'r> Current<'r> {
         }
     }
 
+    fn unavailable(&self, row: &Property) -> bool {
+        !self.has_provider && PHONE_SETTINGS.contains(&row.path)
+    }
+
+    // Compare a request with what the admin sees, even during a provider outage.
+    fn shown(&self, at: usize) -> &str {
+        if self.unavailable(&self.rows[at]) {
+            "false"
+        } else {
+            &self.values[at]
+        }
+    }
+
     /// The contract's `accountSettingsInformation`.
     fn answer(&self, admin: bool) -> Map<String, Value> {
         let mut answer = Map::new();
-        for (row, value) in self.rows.iter().zip(&self.values) {
+        for (at, row) in self.rows.iter().enumerate() {
+            let value = self.shown(at);
             let mut object = &mut answer;
             let (parents, name) = split(row.path);
             for parent in parents {
@@ -947,6 +967,21 @@ pub async fn set_dates(
     Ok(true)
 }
 
+const PHONE_SETTINGS: [&str; 2] = ["allowSMSDelivery", "allowPhoneAuthentication"];
+pub(crate) async fn phones(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+) -> Result<(bool, bool), ApiError> {
+    if state.sms.is_none() {
+        return Ok((false, false));
+    }
+    let c = Current::read(tx, state, account).await?;
+    Ok((
+        c.flag("allowSMSDelivery"),
+        c.flag("allowPhoneAuthentication"),
+    ))
+}
 pub(crate) async fn allow_signing_groups(
     tx: &mut dyn Tx,
     state: &ApiState,
@@ -979,6 +1014,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            has_provider: true,
             account_name: "Account".to_owned(),
             dates: DateSettings {
                 date_format: "MM/dd/yyyy".to_owned(),

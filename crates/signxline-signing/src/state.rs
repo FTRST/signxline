@@ -125,6 +125,8 @@ pub enum Step {
     /// The device goes back to the host. It says nothing of the envelope.
     Returned,
     AccessCode,
+    Phone,
+    PhoneCode,
     Locked,
     Disclosure,
     Overview,
@@ -156,6 +158,8 @@ pub struct PageBrand {
 #[serde(rename_all = "camelCase")]
 pub struct State {
     pub step: Step,
+    #[serde(flatten)]
+    pub phone: Option<signxline_api::entry::phone::Challenge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brand: Option<PageBrand>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,6 +170,8 @@ pub struct State {
     /// RFC 3339, in UTC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_seconds: Option<i64>,
     /// How long a session lasts without a request.
     pub idle_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,10 +232,12 @@ impl State {
     pub(crate) fn only(step: Step, idle: Duration) -> State {
         State {
             step,
+            phone: None,
             redirect: None,
             brand: None,
             timeout_page: None,
             locked_until: None,
+            lock_seconds: None,
             idle_seconds: idle.as_secs(),
             sender: None,
             envelope: None,

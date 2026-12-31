@@ -198,10 +198,13 @@ fn check_template_body(raw: &[u8], recipients_at: Option<&str>) -> Result<(), Ap
 
 /// [`crate::recipients::read_recipients`] for a template: the envelope's checks, then
 /// [`REFUSED_ON_TEMPLATE_RECIPIENT`].
-async fn read_template_recipients(req: Request) -> Result<TemplateRecipientsInput, ApiError> {
+async fn read_template_recipients(
+    req: Request,
+    sms: bool,
+) -> Result<TemplateRecipientsInput, ApiError> {
     let raw = optional_json_body(req).await?;
     let body = Body::new(&raw, TemplateRecipientsInput::CONTRACT)?;
-    crate::fields::check_recipients_fields_of(&body)?;
+    crate::fields::check_recipients_fields_of(&body, sms)?;
     check_template_body(&raw, None)?;
     body.parse()
 }
@@ -764,7 +767,7 @@ pub async fn add_template_recipients(
 ) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
     let subject = template_subject(&params)?;
     let client_ip = client_ip(&req);
-    let TemplateRecipientsInput(input) = read_template_recipients(req).await?;
+    let TemplateRecipientsInput(input) = read_template_recipients(req, state.sms.is_some()).await?;
     crate::recipients::add_recipients_to(&state, &caller, subject, client_ip, input).await
 }
 
@@ -779,7 +782,7 @@ pub async fn update_template_recipients(
 ) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
     let subject = template_subject(&params)?;
     let client_ip = client_ip(&req);
-    let TemplateRecipientsInput(input) = read_template_recipients(req).await?;
+    let TemplateRecipientsInput(input) = read_template_recipients(req, state.sms.is_some()).await?;
     crate::recipients::update_recipients_of(&state, &caller, subject, client_ip, input).await
 }
 

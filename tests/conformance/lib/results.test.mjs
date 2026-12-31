@@ -885,7 +885,7 @@ test("the matrix names the part of 43 left out and explains the profile example 
 test("only the listed cells can report a feature not offered", () => {
   const entry = ["33, node", { field: "formulaTabs", reason: "missing" }];
   assert.throws(() => notOffered([entry, entry]));
-  assert.throws(() => notOffered([["37, node", entry[1]]]));
+  assert.throws(() => notOffered([[`${labels.length + 1}, node`, entry[1]]]));
   assert.throws(() => notOffered([["33, other", entry[1]]]));
   const made = report();
   assert.match(toMatrix(made, pins), /^- 33, Node: not offered: .*formulaTabs/m);

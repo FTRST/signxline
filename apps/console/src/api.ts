@@ -289,6 +289,7 @@ export interface PersonEdit { op: "person"; id?: string; kind: Kind; name: strin
 export interface Assignment { fieldId: string; ownerId: string }
 export interface Person extends Id {
   kind: Kind; name: string; email: string; order: number;
+  delivery?: "email" | "text" | "both"; number?: string | null; check?: string | null;
   embedded: boolean; eligible: boolean; role?: string; incomplete: boolean; hasCode: boolean; locked: boolean;
 }
 /** Those who act together, in the order of their turns. */
@@ -387,7 +388,7 @@ export type Proposal = { action: "move"; folder: "recyclebin" } | { action: "res
 export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
 export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
 /** Sent `now`, `later` with their turn, or at the `end`. */
-export interface MailInfo { members?: number; name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
+export interface MailInfo { channel?: "mail" | "text"; members?: number; name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
 export interface Problem { target: "envelope" | "file" | "person" | "field" | "text"; path: string; message: string }
 /** What an action would do. Without a token it can't be confirmed. */
 export interface Review {

@@ -30,7 +30,15 @@ use crate::state::ApiState;
 /// The fields of a template's recipient that go into its definition; the
 /// others of the answer (`recipientIdGuid`, `status`, times) are the
 /// template's own.
-const RECIPIENT_FIELDS: [&str; 14] = [
+const RECIPIENT_FIELDS: [&str; 22] = [
+    "deliveryMethod",
+    "phoneNumber",
+    "additionalNotifications",
+    "identityVerification",
+    "requireIdLookup",
+    "idCheckConfigurationName",
+    "smsAuthentication",
+    "phoneAuthentication",
     "signingGroupId",
     "recipientId",
     "roleName",
@@ -96,7 +104,7 @@ impl Used {
 /// otherwise be dropped with the role, or with a recipient left out for want
 /// of a name and an email. `defaultRecipient` true is refused there too
 /// (D-0216).
-fn check_role_fields(request: &Value) -> Result<(), ApiError> {
+fn check_role_fields(request: &Value, sms: bool) -> Result<(), ApiError> {
     let any = crate::templates::field_any_case;
     let mut objects = Vec::new();
     if let Some(roles) = any(request, "templateRoles").filter(|r| r.is_array()) {
@@ -124,7 +132,7 @@ fn check_role_fields(request: &Value) -> Result<(), ApiError> {
             &bytes,
             crate::contract_names::ContractType::EnvelopeDefinition,
         )?;
-        crate::fields::check_fields_of(&body)?;
+        crate::fields::check_fields_of(&body, sms)?;
         if let Some(field) =
             crate::templates::refused_on_recipients(recipients, &["defaultRecipient"])
         {
@@ -155,7 +163,7 @@ const LOST_FROM_INLINE_ENVELOPE: [&str; 10] = [
 /// the create refuses, such as `anySigner` or `signingLocation` asking for
 /// something, is refused here too), then a field of
 /// [`LOST_FROM_INLINE_ENVELOPE`] with a value is refused by name.
-fn check_inline_envelopes(request: &Value) -> Result<(), ApiError> {
+fn check_inline_envelopes(request: &Value, sms: bool) -> Result<(), ApiError> {
     let any = crate::templates::field_any_case;
     for item in any(request, "compositeTemplates")
         .and_then(Value::as_array)
@@ -176,7 +184,7 @@ fn check_inline_envelopes(request: &Value) -> Result<(), ApiError> {
                 &bytes,
                 crate::contract_names::ContractType::EnvelopeDefinition,
             )?;
-            crate::fields::check_fields_of(&body)?;
+            crate::fields::check_fields_of(&body, sms)?;
             if let Some(field) = LOST_FROM_INLINE_ENVELOPE
                 .iter()
                 .copied()
@@ -230,8 +238,8 @@ pub(crate) async fn resolve_request(
     if !ids.is_empty() && caller.permission().is_some() {
         return Err(ApiError::UserLacksPermissions);
     }
-    check_role_fields(&request)?;
-    check_inline_envelopes(&request)?;
+    check_role_fields(&request, state.sms.is_some())?;
+    check_inline_envelopes(&request, state.sms.is_some())?;
     // A replacement or purge may remove a blob after the snapshot.
     for _ in 0..=2 {
         if let Some(resolved) = resolve_once(state, caller, &request, &ids).await? {

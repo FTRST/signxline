@@ -77,6 +77,25 @@ signing:
 #   user: signxline                # leave out both if the server asks for none
 #   password: "..."                # or SIGNXLINE_EMAIL__PASSWORD
 #   dir: ./data/mail               # for log; nobody else may be able to open it (mode 0700)
+# Texts and phone checks are off without sms. Choose one driver.
+# sms:
+#   driver: twilio
+#   account_sid: AC...
+#   auth_token_file: /run/secrets/twilio  # or auth_token, never both
+#   from: "+14155550100"                 # or messaging_service: MG... for texts only
+#   calls: true                          # off by default for every driver
+# The http driver posts JSON to your adapter with a bearer secret. Use the
+# Idempotency-Key (also id) to drop repeats. Each request has to, kind and
+# either body (text) or code (call). HTTP needs loopback or dev mode.
+# sms:
+#   driver: http
+#   url: https://adapter.example.com/send
+#   secret_file: /run/secrets/adapter     # or secret
+# For tests only. Nothing is sent. Keep the folder private (0700) and remove
+# files yourself. Each holds a number and may hold a working link or code.
+# sms:
+#   driver: log
+#   dir: ./data/sms
 # Fonts for the values drawn into signed documents. Those for Latin, Greek,
 # Cyrillic and Hebrew are built in; the .ttf, .otf, .ttc and .otc files of this
 # folder add characters.

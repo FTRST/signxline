@@ -3823,7 +3823,10 @@ async fn a_signer_is_barred_until_the_code() {
         try_code(&e, &writer, "right").await.unwrap(),
         CodeEntry::Right
     );
-    let after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
+    // Nothing changes but what the last code came to.
+    let mut after = (read_envelope(&e, id).await, read_recipients(&e, id).await);
+    let result = after.1[0].access_result.take();
+    assert_eq!(result.unwrap()["status"], "Pass");
     assert_eq!(after, before);
     let read = Fresh::load_for_signer(&target).await;
     assert!(matches!(read, Ok(SignerView::Envelope(_))));

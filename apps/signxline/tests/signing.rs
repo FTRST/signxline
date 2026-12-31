@@ -213,6 +213,7 @@ async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
         .await
         .unwrap();
     let mail = MailRow {
+        channel: signxline_core::mail::Channel::Email,
         notice: None,
         carries_warning: false,
         id: Uuid::new_v4(),

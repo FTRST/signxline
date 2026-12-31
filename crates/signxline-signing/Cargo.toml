@@ -14,6 +14,7 @@ serde_json.workspace = true
 signxline-api.workspace = true
 signxline-core.workspace = true
 signxline-mail.workspace = true
+signxline-sms.workspace = true
 signxline-oauth.workspace = true
 signxline-store.workspace = true
 # The tree of a reflowed document (Plan 2.4).

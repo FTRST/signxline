@@ -318,13 +318,14 @@ async fn queue_notice(
         NoticeKind::Reminder => MailKind::Reminder,
         NoticeKind::Warning => MailKind::Warning,
     };
-    for to in crate::mails::targets(tx, r, kind)
+    for (channel, to) in crate::mails::targets(tx, r, kind)
         .await
         .map_err(store_error)?
     {
         enqueue_mail(
             tx,
             &MailRow {
+                channel,
                 id: Uuid::new_v4(),
                 to,
                 kind,

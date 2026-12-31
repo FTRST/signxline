@@ -212,9 +212,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused recipient types:** `editors`, `agents`, `intermediaries`,
     `witnesses`, `notaries`, `seals`,
     `authorizedSignatories`, `participants`, `notaryWitnesses`.
-  - **Refused on a recipient:** `identityVerification`,
-    `phoneAuthentication`, `smsAuthentication`,
-    `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
+  - **Refused on a recipient:** `idCheckInformationInput` (for phone checks
+    see D-0345); on a signer also
     `recipientSignatureProviders` and `requireSignerCertificate`.
     All of the above count as sent whatever their value, an empty one too.
     `null` counts as sent at the top level and in a recipient type. In a
@@ -236,7 +235,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       `isDocGenDocument`, `remoteUrl`, and `signerMustAcknowledge` other
       than `no_interaction`.
     - On a recipient, in a create and in `POST` and `PUT …/recipients`:
-      `deliveryMethod` other than `email`, `documentVisibility`,
+      `deliveryMethod` outside D-0342, `documentVisibility`,
       `excludedDocuments`,
       `socialAuthentications`; on a signer also `isBulkRecipient`,
       `notaryId`, `requireSignOnPaper`, `requireUploadSignature` and
@@ -244,8 +243,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused on `PUT /envelopes/{envelopeId}`:** `recipients`,
     `envelopeDocuments` and `documentBase64`, which this call does not
     change; they have operations of their own.
-  - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
-    a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
+  - **Refused values:** `allowReassign` true on a create or an update
+    of an envelope is `INVALID_REQUEST_PARAMETER`.
   - **Ignored and logged:** `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
     create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
@@ -256,7 +255,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`,
     `useDisclosure`, `display`, `includeInDownload`,
     `signatureInfo`, `embeddedRecipientStartURL`,
-    `additionalNotifications`, `phoneNumber` and `suppressEmails`.
+    and `suppressEmails`.
     `signerMustAcknowledgeUseAccountDefault` names an account setting
     signxline does not have. `password` belongs to the creation of a user,
     `expireAfter` and `expireEnabled` are documented as unused, and
@@ -2610,14 +2609,14 @@ explicit opt-out.
 
 ## D-0184: Who runs an example and what counts as a pass
 
-- **Basis:** signxline's own choice. Example — All 21 scenarios.
+- **Basis:** signxline's own choice. All 39 scenarios.
 - **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** A test that stops at an envelope ID cannot tell whether
   someone can sign or retrieve the promised file.
 - **Sources:** Plan 1.8 design §4 and the harness in `tests/conformance`,
   in particular `pins.toml` and `lib/{results,scenarios,sealed}.mjs`.
 - **Decision:** In Node, Python, Java and C#, our driver calls each of
-  examples 1 to 21 and checks the result against a separate API read.
+  the 39 examples and checks the result against a separate API read.
   For 1, 2 and 10 the upstream suite must also pass exactly the pinned
   tests. For 1, 2, 10 and 11 the driver has a browser sign at both B-T
   and B-B, waits for completion and checks the seals with pyHanko and
@@ -2626,8 +2625,18 @@ explicit opt-out.
   source fails, its dependants count as `not run`. 16 needs 15. An
   example that can't work at the pinned commit counts as `faulty example`.
   `results.mjs` names each with its reason, the run has to see that very
-  fault, and the corrected request has to work. Today that is Node's 16.
-- **Rationale:** Each of the 84 cells needs the pinned source and a
+  fault, and the corrected request has to work.
+- For 37 (example 20), look up Phone Authentication by name. Open the mail
+  link and ask for a text on the signing page. The envelope stays hidden
+  until the right code follows a rejected one. Sign and check completion,
+  `identityVerificationResult` (`Pass`), the masked number in the trail
+  and the proof on the certificate.
+- For 38 and 39 (examples 37 and 46), choose SMS on the form. Sign through
+  the text link. Both people get the completed documents by text. In 38
+  neither gets mail. In 39 each message also comes by mail with a separate
+  link. Count each message once per channel and check the recipients.
+  All three scenarios read the files of the log driver.
+- **Rationale:** Each of the 156 cells needs the pinned source and a
   passing report with exactly one of each required run, each with its
   own log and a nonnegative elapsed time. A missing check cannot earn
   a pass. Elapsed time is evidence only.
@@ -2865,7 +2874,7 @@ explicit opt-out.
   recipient operations) `templateLocked` and `defaultRecipient` true. A role
   of `templateRoles` and a recipient of an inline template get the checks of
   a create's recipient before the template is filled (so
-  `recipientSignatureProviders` and `deliveryMethod` other than `email` are
+  `recipientSignatureProviders` and `deliveryMethod` outside D-0342 are
   refused by name, as on a create, even on a role that is then left out), and
   `defaultRecipient` true is refused there too. An inline template's
   `envelope` gives only `emailSubject` and `emailBlurb`: it gets a create's
@@ -4132,6 +4141,116 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   recipient or the group's. The certificate adds the group's name. The trail names the
   member whose link was used, and records each taking, giving back and lapse.
   When the envelope ends, `signingGroupUsers` is kept as it was.
+
+## D-0340: Text and call providers
+
+- **Basis:** The published API description and the public guides to SMS delivery
+  and phone authentication. The choice of provider is ours.
+- **Status:** Plan 3.4, like D-0341 and D-0342.
+- **Decision:** The operator can use Twilio, an HTTP adapter or files for tests.
+  A provider may offer calls too. Without one, both account switches read false,
+  the list of checks is empty and requests for texts or checks fail by field name.
+  The account keeps its choices for when the provider returns.
+
+## D-0341: Phone numbers
+
+- **Basis:** The published recipient phone number fields and the guide to phone
+  authentication.
+- **Decision:** Keep the country code and number as given. Accept spaces, dots,
+  dashes and brackets, and a leading plus on the country code. Check with
+  `phonenumber` and compare and dial in international form. An older request
+  gives a single string per number. Without a plus we use country code 1.
+  An impossible number gives `INVALID_REQUEST_PARAMETER` with the field name.
+
+## D-0342: Delivery by text
+
+- **Basis:** The public SMS delivery guide, the developer blog on SMS delivery
+  and the published API description.
+- **Decision:** Signers, carbon copies and certified deliveries can use SMS alone
+  or as the one additional notification beside email. At most ten recipients
+  get texts. Count embedded recipients too, though they get no invitations.
+  We also accept these fields on templates and roles. A role replaces delivery
+  and authentication separately. A new primary address ends links and sessions.
+  Removing or replacing the additional number ends signing and download
+  links sent to it and sessions opened from them. Email links and their
+  sessions stay valid. Restoring the number does not restore old links.
+- **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
+  copies, in-person signing or conditional recipients.
+
+## D-0343: Which messages go by text, and their words
+
+- **Basis:** The public SMS delivery guide and the developer blog on SMS delivery.
+- **Decision:** Send invitations, the first reminder, deadline warnings and a
+  link to the completed documents. We also tell people by text of a void or
+  decline so that people without email hear too. Only later reminders use
+  an SMS recipient's optional email. An additional number gets texts alongside
+  email. The sender and signing groups get mail only.
+- A reminder counts when handed over for that recipient and number. Changing
+  the plan or resending keeps that history. Each envelope has 50 texts, apart
+  from codes. Only a busy provider gives an attempt back.
+- Our English texts use the brand or account name, on one line and at most
+  40 characters, and a separate link where one is needed. They leave out the
+  sender's subject and message.
+
+## D-0344: Undeliverable and opted out
+
+- **Basis:** The published secondary delivery status values. How to handle an
+  uncertain result and how long to remember an opt-out are our choices.
+- **Decision:** A refusal goes in the trail with the provider's code and causes
+  one mail to the sender. A missing provider also ends the text and causes
+  that mail. An uncertain handoff counts as sent and is never tried again.
+- Ask the provider each time. Report `optedout` for the additional number
+  until the provider takes a text for it on this envelope. Report
+  `limitreached` when the envelope runs out of texts.
+
+## D-0345: Phone Authentication
+
+- **Basis:** The published identity verification workflow and the older
+  SMS and phone authentication fields. The number limit is ours.
+- **Decision:** A signer or certified delivery recipient can choose among
+  one to five numbers supplied by the sender. Show only the last two
+  digits. SMS Auth $ allows texts only. Phone Auth $ and the workflow
+  also allow calls when the provider supports them.
+- Ask after the access code, including for embedded signing. Ask again
+  for downloads except for the signer's own copy for 20 minutes.
+  A sender needs neither check. Changing the check ends existing sessions.
+
+## D-0346: Codes and their limits
+
+- **Basis:** The documented ten-minute lifetime. We chose the limits to
+  bound guessing and the cost of repeated requests.
+- **Decision:** Keep one encrypted six-digit code per session. A new
+  request replaces it. Count requests across sessions for the recipient,
+  at least 30 seconds apart, up to five in any 15 minutes and 20 in any
+  24 hours. Count even if delivery fails. An uncertain send stays final.
+- Five consecutive wrong answers clear all outstanding codes and lock
+  the recipient for 15 minutes. A correct answer clears the failure count
+  and proves only that session. Asking again keeps the count.
+
+## D-0347: Authentication records
+
+- **Basis:** The published `authenticationStatus` and `eventResult` schemas.
+  We chose when to show results and how to record proof.
+- **Decision:** Omit `recipientAuthenticationStatus` until the first attempt.
+  Return the latest `Pass` or `Fail` and `eventTimestamp` for each check in
+  recipient answers and Connect. Use `accessCodeResult` for access codes,
+  `identityVerificationResult` for the workflow and `smsAuthResult` or
+  `phoneAuthResult` for older requests.
+- The trail names attempts, locks and delivery outcomes. Only the last two
+  digits of the number appear. Keep the acting session’s proof at completion
+  or decline. The certificate gives the invitation method and any recorded
+  proof, including how and when the phone was checked. A later download
+  cannot change that proof. Leave earlier envelopes without invented results.
+
+## D-0348: Phone settings and the console
+
+- **Basis:** The published account settings. Console behaviour is our choice.
+- **Decision:** `allowSMSDelivery` and `allowPhoneAuthentication` default to
+  on with a provider. Keep the admin’s choices when the provider goes away,
+  but report both off and refuse to enable them until it returns.
+  Check again at send time. Disabling either leaves sent envelopes alone.
+- Show delivery, numbers and checks in the console and mark texts in the
+  review. Edits preserve those fields. Set them through the API.
 
 ## D-0440: Original agreements and the sender's notice
 

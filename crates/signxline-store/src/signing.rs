@@ -165,6 +165,7 @@ pub struct SigningSessionRow {
     pub view: Option<[u8; 32]>,
     /// The access code was given in this session.
     pub access_ok: bool,
+    pub phone_proved_at: Option<OffsetDateTime>,
     pub read_only: bool,
     /// It is the host's, who only hands the device over.
     pub host: bool,
@@ -338,6 +339,7 @@ pub struct NoticeStamp {
 /// A mail to send. Its text and its link are made when it is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailRow {
+    pub channel: crate::Channel,
     pub id: Uuid,
     pub to: MailTarget,
     pub notice: Option<NoticeStamp>,
@@ -683,6 +685,58 @@ pub trait SigningTx: Send {
         at: &RecipientAt,
     ) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
 
+    /// End queued texts without ending signing links. Their jobs record the drops.
+    async fn invalidate_texts(&mut self, guid: RecipientIdGuid) -> Result<(), StoreError>;
+
+    /// A handoff for this recipient and number, across reminder plans.
+    async fn text_reminded(
+        &mut self,
+        guid: RecipientIdGuid,
+        number: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Under the envelope lock. False at the limit.
+    async fn reserve_text(&mut self, envelope: EnvelopeId, mail: Uuid) -> Result<bool, StoreError>;
+
+    /// Only for a provider that was busy.
+    async fn return_text(&mut self, envelope: EnvelopeId, mail: Uuid) -> Result<(), StoreError>;
+
+    /// True once, when no outstanding attempt can give a slot back.
+    async fn stop_texts(&mut self, envelope: EnvelopeId) -> Result<bool, StoreError>;
+
+    async fn mark_text_link(&mut self, hash: &[u8; 32], download: bool) -> Result<(), StoreError>;
+    async fn copy_download_origin(
+        &mut self,
+        hash: &[u8; 32],
+        link: &[u8; 32],
+    ) -> Result<(), StoreError>;
+    async fn wait_for_text(
+        &mut self,
+        envelope: EnvelopeId,
+        job: signxline_core::JobId,
+        lease: &str,
+    ) -> Result<bool, StoreError>;
+    async fn reserve_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+        way: &str,
+        masked: &str,
+    ) -> Result<(), StoreError>;
+    /// Job and session IDs of reservations left by failed workers.
+    async fn failed_phone_sends(&mut self) -> Result<Vec<(Uuid, Uuid)>, StoreError>;
+    async fn take_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+    ) -> Result<Option<(String, String)>, StoreError>;
+    async fn report_opt_out(
+        &mut self,
+        envelope: EnvelopeId,
+        number: &str,
+        refused: bool,
+    ) -> Result<(), StoreError>;
+
     /// Stores a mail, and with one to a recipient a hash of the address they
     /// have now. Mails about a guest go to the host's, but for the completed
     /// documents.
@@ -734,6 +788,8 @@ pub trait SigningTx: Send {
 
 /// Who a recipient is, as far as what they entered depends on it.
 pub(crate) struct Person {
+    pub(crate) additional: Option<String>,
+    pub(crate) number: Option<String>,
     pub(crate) group_id: Option<i64>,
     pub(crate) guid: String,
     pub(crate) name: String,
@@ -745,7 +801,8 @@ impl Person {
     /// Whether `row` makes the recipient someone else.
     pub(crate) fn is_replaced_by(&self, row: &RecipientRow) -> bool {
         self.name != row.name
-            || self.email != row.email
+            || self.number.as_deref() != row.number()
+            || (self.number.is_none() && self.email != row.email)
             || self.group_id != row.group_id().map(|id| id.0)
             || self.client_user_id != row.client_user_id
     }
@@ -767,6 +824,7 @@ pub(crate) fn new_session(
         auth_version: at.auth_version,
         view: None,
         access_ok: false,
+        phone_proved_at: None,
         read_only: false,
         host: false,
         ended_at: None,
@@ -826,11 +884,13 @@ pub(crate) enum SaveStep {
 
 /// What an outbox row keeps of a recipient's address. It is tied to the
 /// recipient, so equal addresses don't show as equal.
-pub(crate) fn address_hash(guid: &str, email: &str) -> [u8; 32] {
+pub(crate) fn address_hash(guid: &str, channel: &str, address: &str) -> [u8; 32] {
     Sha256::new()
         .chain_update(guid)
         .chain_update([0])
-        .chain_update(email)
+        // Keep the hashes of existing mail.
+        .chain_update(if channel == "sms" { "sms\0" } else { "" })
+        .chain_update(address)
         .finalize()
         .into()
 }
@@ -849,6 +909,7 @@ pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
         MailKind::Completed => "completed",
         MailKind::NotSent => "not_sent",
         MailKind::NoMatch => "no_match",
+        MailKind::TextFailed => "text_failed",
     }
 }
 
@@ -862,6 +923,7 @@ fn mail_kind_from_db(s: &str) -> Result<MailKind, StoreError> {
         "completed" => Ok(MailKind::Completed),
         "not_sent" => Ok(MailKind::NotSent),
         "no_match" => Ok(MailKind::NoMatch),
+        "text_failed" => Ok(MailKind::TextFailed),
         _ => Err(StoreError::Db(format!("unknown mail kind {s:?}"))),
     }
 }
@@ -901,6 +963,7 @@ pub(crate) fn mail_from_db(
         _ => return Err(StoreError::Db("bad mail target in the database".into())),
     };
     Ok(MailRow {
+        channel: crate::Channel::Email,
         id: crate::time_text::id(id)?,
         to,
         notice: None,
@@ -1139,6 +1202,7 @@ mod tests {
             auth_version: 1,
             view: Some(hash),
             access_ok: false,
+            phone_proved_at: None,
             read_only: false,
             host: false,
             ended_at: None,
@@ -1172,9 +1236,18 @@ mod tests {
     #[test]
     fn an_address_hash_is_one_recipients() {
         let (a, b) = ("guid-a", "guid-b");
-        assert_eq!(address_hash(a, "x@a.test"), address_hash(a, "x@a.test"));
-        assert_ne!(address_hash(a, "x@a.test"), address_hash(a, "y@a.test"));
-        assert_ne!(address_hash(a, "x@a.test"), address_hash(b, "x@a.test"));
+        assert_eq!(
+            address_hash(a, "email", "x@a.test"),
+            address_hash(a, "email", "x@a.test")
+        );
+        assert_ne!(
+            address_hash(a, "email", "x@a.test"),
+            address_hash(a, "email", "y@a.test")
+        );
+        assert_ne!(
+            address_hash(a, "email", "x@a.test"),
+            address_hash(b, "email", "x@a.test")
+        );
     }
 
     #[test]

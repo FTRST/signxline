@@ -60,7 +60,7 @@ async fn fifth_wrong_code_locks() {
     wrong_four_times(&s, &browser).await;
     // 2027-01-15T08:00:00Z is the tests' start.
     let locked = json!({
-        "step": "locked", "idleSeconds": 1200, "lockedUntil": "2027-01-15T08:15:00Z",
+        "step": "locked", "idleSeconds": 1200, "lockSeconds": 900, "lockedUntil": "2027-01-15T08:15:00Z",
     });
     let fifth = s.code(&browser, "wrong").await;
     assert_eq!((fifth.status, &fifth.body), (StatusCode::OK, &locked));

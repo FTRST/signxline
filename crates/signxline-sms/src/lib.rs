@@ -1,0 +1,152 @@
+//! Texts and calls.
+mod config;
+mod http;
+mod log;
+mod twilio;
+pub mod words;
+
+use async_trait::async_trait;
+pub use config::{SmsConfig, SmsConfigError, texter};
+use signxline_core::Secret;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Number(Secret);
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid phone number")]
+pub struct BadNumber;
+
+impl Number {
+    pub fn parse(country: &str, number: &str) -> Result<Self, BadNumber> {
+        fn digits(s: &str) -> Result<String, BadNumber> {
+            let digits: String = s.chars().filter(|c| !" .-()[]".contains(*c)).collect();
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BadNumber);
+            }
+            Ok(digits)
+        }
+        let country = country.trim_start_matches(' ');
+        let country = digits(country.strip_prefix('+').unwrap_or(country))?;
+        let local = digits(number)?;
+        if country.len() > 3 || local.len() > 15 {
+            return Err(BadNumber);
+        }
+        let phone =
+            phonenumber::parse(None, format!("+{country}{local}")).map_err(|_| BadNumber)?;
+        if phone.code().value().to_string() != country || !phonenumber::is_valid(&phone) {
+            return Err(BadNumber);
+        }
+        Ok(Self(Secret(
+            phone.format().mode(phonenumber::Mode::E164).to_string(),
+        )))
+    }
+    pub fn international(value: &str) -> Result<Self, BadNumber> {
+        let digits = value.strip_prefix('+').ok_or(BadNumber)?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BadNumber);
+        }
+        let n = phonenumber::parse(None, value).map_err(|_| BadNumber)?;
+        let country = n.code().value().to_string();
+        Self::parse(&country, digits.strip_prefix(&country).ok_or(BadNumber)?)
+    }
+    pub fn e164(&self) -> &str {
+        self.0.expose()
+    }
+    pub fn masked(&self) -> String {
+        let s = self.e164();
+        format!("••••{}", &s[s.len() - 2..])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NoSuchNumber,
+    OptedOut,
+    Other,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Taken,
+    Refused { why: Refusal, code: Option<String> },
+    Busy,
+    InDoubt,
+}
+
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Taken => f.write_str("Taken"),
+            Self::Busy => f.write_str("Busy"),
+            Self::InDoubt => f.write_str("InDoubt"),
+            Self::Refused { why, .. } => f
+                .debug_struct("Refused")
+                .field("why", why)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl Outcome {
+    fn refused() -> Self {
+        Self::Refused {
+            why: Refusal::Other,
+            code: None,
+        }
+    }
+}
+
+#[async_trait]
+pub trait Texter: Send + Sync {
+    async fn text(&self, id: Uuid, to: &Number, body: &str) -> Outcome;
+    async fn call(&self, id: Uuid, to: &Number, code: &str) -> Outcome;
+    fn calls(&self) -> bool;
+}
+
+#[derive(serde::Serialize)]
+struct Message<'a> {
+    id: Uuid,
+    to: &'a str,
+    #[serde(flatten)]
+    content: Content<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Content<'a> {
+    Text { body: &'a str },
+    Call { code: &'a str },
+}
+
+#[async_trait]
+trait Provider: Send + Sync {
+    async fn send(&self, message: Message<'_>) -> Outcome;
+    fn supports_calls(&self) -> bool;
+}
+
+#[async_trait]
+impl<T: Provider> Texter for T {
+    async fn text(&self, id: Uuid, to: &Number, body: &str) -> Outcome {
+        self.send(Message {
+            id,
+            to: to.e164(),
+            content: Content::Text { body },
+        })
+        .await
+    }
+    async fn call(&self, id: Uuid, to: &Number, code: &str) -> Outcome {
+        if !self.calls() {
+            return Outcome::refused();
+        }
+        self.send(Message {
+            id,
+            to: to.e164(),
+            content: Content::Call { code },
+        })
+        .await
+    }
+    fn calls(&self) -> bool {
+        self.supports_calls()
+    }
+}

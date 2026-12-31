@@ -222,6 +222,7 @@ impl KeyRing {
 pub enum SecretPurpose {
     /// A user's TOTP secret; the owner is the user ID.
     Totp,
+    PhoneCode,
     /// A token signing key's PKCS#8; the owner is its `kid`.
     SigningKey,
     /// An account's Connect HMAC key; the owner is the key's ID.
@@ -238,6 +239,7 @@ impl SecretPurpose {
     /// no other purpose and owner give the same associated data.
     pub fn as_str(self) -> &'static str {
         match self {
+            SecretPurpose::PhoneCode => "phone-code",
             SecretPurpose::Totp => "totp",
             SecretPurpose::SigningKey => "signing-key",
             SecretPurpose::ConnectHmac => "connect-hmac",

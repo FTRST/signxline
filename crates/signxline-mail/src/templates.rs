@@ -107,6 +107,8 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
     } = vars;
     let blank = subject.trim().is_empty();
     match kind {
+        MailKind::TextFailed if blank => "A text could not be delivered".into(),
+        MailKind::TextFailed => format!("Text delivery failed: {subject}"),
         MailKind::NoMatch if blank => "A conditional signer was skipped".into(),
         MailKind::NoMatch => format!("Signer skipped: {subject}"),
         MailKind::NotSent if blank => "Your documents were not sent".into(),
@@ -156,6 +158,10 @@ fn blocks<'a>(
     };
     let mut out = Vec::new();
     match kind {
+        MailKind::TextFailed => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!("A text about {what} could not be delivered. Check the recipient’s number and the envelope history.")));
+        }
         MailKind::NoMatch => {
             out.push(greeting(to_name));
             out.push(Paragraph(format!(

@@ -66,10 +66,32 @@ pub struct NameValue {
     pub value: String,
 }
 
+pub(crate) fn phone_event(
+    action: &str,
+    details: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    let text = details.get("channel").is_some_and(|c| c == "sms");
+    Some(match action {
+        "mail_sent" if text => "Text sent",
+        "mail_failed" if text => "Text delivery failed",
+        "mail_unconfirmed" if text => "Text delivery uncertain",
+        "mail_dropped" if text => "Text cancelled",
+        "texts_stopped" => "Text limit reached",
+        "access_code_accepted" => "Access code accepted",
+        "access_code_failed" => "Access code incorrect",
+        "phone_code_sent" => "Phone code sent",
+        "phone_code_failed" => "Phone code incorrect",
+        "phone_code_accepted" => "Phone code accepted",
+        "phone_locked" => "Phone check locked",
+        "phone_code_refused" => "Provider refused phone code",
+        _ => return None,
+    })
+}
+
 /// The `Message` of an event: the sentence for its action, then, when it
 /// has details, ` (` and the pairs as `key: value`, in key order, joined by
 /// `; `, and `)`. An action without a sentence is named as it is stored.
-fn message(action: &str, details: &BTreeMap<String, String>) -> String {
+pub(crate) fn message(action: &str, details: &BTreeMap<String, String>) -> String {
     let sentence = match action {
         "create" => "Envelope created",
         "update" => "Envelope changed",
@@ -100,7 +122,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "add_custom_field" => "Custom field added",
         "update_custom_field" => "Custom field changed",
         "delete_custom_field" => "Custom field deleted",
-        other => other,
+        other => phone_event(other, details).unwrap_or(other),
     };
     if details.is_empty() {
         return sentence.to_owned();

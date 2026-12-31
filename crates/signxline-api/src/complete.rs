@@ -550,11 +550,12 @@ pub fn download_token(ring: &KeyRing, account: &Account, id: Uuid) -> Result<Str
 /// Whether they get the completed files by mail. A guest who signed in person
 /// may have given no address.
 pub(crate) fn gets_copy(r: &RecipientRow) -> bool {
-    r.client_user_id.is_none() && (r.group.is_some() || !r.email.is_empty())
+    r.client_user_id.is_none() && (r.phone.is_some() || r.group.is_some() || !r.email.is_empty())
 }
 
 async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
     let sender = (
+        signxline_store::Channel::Email,
         MailTarget::Sender(t.envelope_id),
         DownloadTarget::Sender {
             user: input.sender.id,
@@ -563,14 +564,15 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
     );
     let mut deliveries = vec![sender];
     for r in input.fresh.recipients.iter().filter(|r| gets_copy(r)) {
-        for to in crate::mails::targets(tx, r, MailKind::Completed).await? {
+        for (channel, to) in crate::mails::targets(tx, r, MailKind::Completed).await? {
             deliveries.push((
+                channel,
                 to,
                 DownloadTarget::recipient(r.recipient_id_guid, r.link_version, to.member()),
             ));
         }
     }
-    for (to, target) in deliveries {
+    for (channel, to, target) in deliveries {
         let id = Uuid::new_v4();
         let token = download_token(&t.state.oauth.keyring, t.account(), id)?;
         tx.insert_download_link(&DownloadLink {
@@ -581,7 +583,11 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
             expires_at: t.now + Duration::days(90),
         })
         .await?;
+        if channel == signxline_store::Channel::Sms {
+            tx.mark_text_link(&random::hash(&token), true).await?;
+        }
         tx.insert_mail(&MailRow {
+            channel,
             notice: None,
             carries_warning: false,
             id,
@@ -672,11 +678,33 @@ async fn prepare(
                     .cloned()
                     .unwrap_or_default(),
             )
+        } else if r.phone.is_some() || r.also.is_some() {
+            cert::Identification::TextLink {
+                email: r.also.is_some(),
+            }
         } else {
             cert::Identification::EmailLink
         }];
-        if r.access_code_hash.is_some() {
+        if r.final_proof
+            .as_ref()
+            .is_some_and(|proof| proof["accessCode"] == true)
+        {
             identification.push(cert::Identification::AccessCode)
+        }
+        if let Some(proof) = &r.final_proof
+            && proof.get("way").is_some()
+        {
+            let field = |key: &str| {
+                proof[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("invalid phone proof")
+            };
+            identification.push(cert::Identification::Phone {
+                way: field("way")?,
+                number: field("number")?,
+                at: field("eventTimestamp")?,
+            });
         }
         let mut signature = None;
         if let Some((id, recipient, _, _)) = input

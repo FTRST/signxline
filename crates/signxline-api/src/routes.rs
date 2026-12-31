@@ -207,6 +207,7 @@ pub enum Operation {
     BrandsGetGroupBrands,
     BrandsPutGroupBrands,
     BrandsDeleteGroupBrands,
+    AccountIdentityVerificationGetAccountIdentityVerification,
     SigningGroupsGetSigningGroups,
     SigningGroupsPutSigningGroups,
     SigningGroupsPostSigningGroups,
@@ -488,6 +489,9 @@ impl Operation {
             Operation::BrandsGetGroupBrands => "Brands_GetGroupBrands",
             Operation::BrandsPutGroupBrands => "Brands_PutGroupBrands",
             Operation::BrandsDeleteGroupBrands => "Brands_DeleteGroupBrands",
+            Operation::AccountIdentityVerificationGetAccountIdentityVerification => {
+                "AccountIdentityVerification_GetAccountIdentityVerification"
+            }
             Operation::SigningGroupsGetSigningGroups => "SigningGroups_GetSigningGroups",
             Operation::SigningGroupsPutSigningGroups => "SigningGroups_PutSigningGroups",
             Operation::SigningGroupsPostSigningGroups => "SigningGroups_PostSigningGroups",
@@ -1202,6 +1206,11 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
     ),
     (
         Method::GET,
+        "/identity_verification",
+        Operation::AccountIdentityVerificationGetAccountIdentityVerification,
+    ),
+    (
+        Method::GET,
         "/signing_groups",
         Operation::SigningGroupsGetSigningGroups,
     ),
@@ -1641,6 +1650,9 @@ fn handler_for(
         Operation::BrandsGetGroupBrands => get(unsupported).layer(small),
         Operation::BrandsPutGroupBrands => put(unsupported).layer(small),
         Operation::BrandsDeleteGroupBrands => delete(unsupported).layer(small),
+        Operation::AccountIdentityVerificationGetAccountIdentityVerification => {
+            get(crate::phone::list).layer(small)
+        }
         Operation::SigningGroupsGetSigningGroups => get(crate::signing_groups::handle).layer(small),
         Operation::SigningGroupsPutSigningGroups => put(crate::signing_groups::handle).layer(small),
         Operation::SigningGroupsPostSigningGroups => {

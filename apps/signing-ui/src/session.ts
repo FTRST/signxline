@@ -7,7 +7,7 @@ import { ApiError, answered, fetchImage, forgetSecret, getState, handOver, later
 const state = ref<State>({ step: "opening" });
 const busy = ref(false);
 /** The steps that show something of the envelope, or let one enter something. */
-const LIVE: Step[] = ["host_presence", "guest_identity", "access_code", "disclosure", "overview", "fields", "read_only"];
+const LIVE: Step[] = ["host_presence", "guest_identity", "access_code", "phone", "phone_code", "disclosure", "overview", "fields", "read_only"];
 const live = computed(() => LIVE.includes(state.value.step));
 
 /** The kind of address this page was opened at, if it had a token. */
@@ -38,7 +38,7 @@ function closeLost() {
 
 /** One session per page, so everyone gets the same. */
 export function useSession() {
-  return { state, busy, live, run, background, start, handDevice, leave, expire, draft, lost, closeLost, savedDraft };
+  return { state, busy, show, live, run, background, start, handDevice, leave, expire, draft, lost, closeLost, savedDraft };
 }
 
 function show(next: State) {

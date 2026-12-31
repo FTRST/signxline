@@ -369,6 +369,16 @@ fn apply_roles(
             }
             target.insert("signingGroupId".into(), id.clone());
         }
+        for keys in [&PHONE_FIELDS[..3], &PHONE_FIELDS[3..]] {
+            if keys.iter().any(|k| role.get(*k).is_some()) {
+                for &k in keys {
+                    target.remove(k);
+                    if let Some(v) = role.get(k) {
+                        target.insert(k.to_owned(), v.clone());
+                    }
+                }
+            }
+        }
         // The role's `name` and `email` are the person; on an in-person
         // signer they are its host.
         let pairs: [(&str, &str, Same); 2] = [
@@ -463,7 +473,10 @@ fn leave_out_unfilled(recipients: &mut Value, out: &mut Out) -> Result<(), FromT
                 kept.push(r);
                 continue;
             }
-            match (non_empty(r.get(name_field)), non_empty(r.get(email_field))) {
+            match (
+                non_empty(r.get(name_field)),
+                non_empty(r.get(email_field)) || r["phoneNumber"].is_object(),
+            ) {
                 (true, true) => kept.push(r),
                 (false, false) => {
                     if is_true(r.get("templateRequired")) {
@@ -750,6 +763,36 @@ fn merge_custom_fields(template: Option<&Value>, request: Option<&Value>) -> Opt
 }
 
 /// The fields of two joined recipients that may not differ (spec §6).
+const PHONE_FIELDS: [&str; 8] = [
+    "deliveryMethod",
+    "phoneNumber",
+    "additionalNotifications",
+    "identityVerification",
+    "requireIdLookup",
+    "idCheckConfigurationName",
+    "smsAuthentication",
+    "phoneAuthentication",
+];
+// Formatted numbers in otherwise equal requests name the same contact.
+fn contact_value(key: &str, v: &Value) -> Value {
+    match v {
+        Value::String(s) if matches!(key, "countryCode" | "number" | "senderProvidedNumbers") => {
+            let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+            if key == "senderProvidedNumbers" && !s.starts_with('+') {
+                Value::String(format!("1{digits}"))
+            } else {
+                Value::String(digits)
+            }
+        }
+        Value::Array(a) => Value::Array(a.iter().map(|v| contact_value(key, v)).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), contact_value(k, v)))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
 const MUST_AGREE: [&str; 4] = ["clientUserId", "accessCode", "note", "emailNotification"];
 
 /// One template of a composite item, in the order it is applied.
@@ -913,6 +956,7 @@ fn resolve_composite(
                 if group_of(r.get("signingGroupId")).is_none()
                     && !non_empty(r.get(name))
                     && !non_empty(r.get(email))
+                    && r.get("phoneNumber").is_none()
                 {
                     for old in local_ids(r) {
                         local.entry(old).or_default().insert(None);
@@ -1290,6 +1334,13 @@ fn apply_recipient(
         let target = recipients[found][index]
             .as_object_mut()
             .ok_or_else(|| invalid(path))?;
+        for keys in [&PHONE_FIELDS[..3], &PHONE_FIELDS[3..]] {
+            if keys.iter().any(|k| sent.contains_key(*k)) {
+                for &k in keys {
+                    target.remove(k);
+                }
+            }
+        }
         for (k, v) in sent {
             if k != "tabs" {
                 target.insert(k.clone(), v.clone());
@@ -1397,6 +1448,7 @@ fn same_person(list: &str, a: &Value, b: &Value) -> bool {
         && s(a, name) == s(b, name)
         && match (s(a, email), s(b, email)) {
             (Some(x), Some(y)) => same_email(&x, &y),
+            (None, None) => a.get("phoneNumber").is_some() && b.get("phoneNumber").is_some(),
             _ => false,
         }
         && order(a) == order(b)
@@ -1487,7 +1539,12 @@ fn join(
             None => {
                 existing.insert(k, v);
             }
-            Some(x) if *x != v && MUST_AGREE.contains(&k.as_str()) => {
+            Some(x)
+                if *x != v
+                    && (MUST_AGREE.contains(&k.as_str())
+                        || (PHONE_FIELDS.contains(&k.as_str())
+                            && contact_value(&k, x) != contact_value(&k, &v))) =>
+            {
                 return Err(invalid(format!("{at}.recipients.{list}.{k}")));
             }
             Some(_) => {}

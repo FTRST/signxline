@@ -246,6 +246,10 @@ async fn rights_matrix() {
         (SigningGroupsDeleteSigningGroups, Some(Right::Admin)),
         (SigningGroupsGetSigningGroup, None),
         (SigningGroupsGetSigningGroupUsers, None),
+        (
+            AccountIdentityVerificationGetAccountIdentityVerification,
+            Some(Right::Send),
+        ),
         (SigningGroupsGetSigningGroups, None),
         (SigningGroupsPostSigningGroups, Some(Right::Admin)),
         (SigningGroupsPutSigningGroup, Some(Right::Admin)),

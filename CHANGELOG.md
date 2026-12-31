@@ -11,6 +11,10 @@ The desktop app has versions and releases of its own.
 
 ### Upgrade
 
+- Stop all servers and workers before the SMS migration. Older workers
+  cannot distinguish texts from mail. The migration rebuilds the notice
+  index on the outbox and keeps existing mail and links.
+
 - Stop all servers and workers briefly before migrating to permission
   profiles. Old processes cannot enforce viewer rights or closed memberships.
   Existing admins and senders keep their rights as DS Admin and DS Sender.
@@ -52,6 +56,14 @@ The desktop app has versions and releases of its own.
   refused. Until now the field was ignored.
 
 ### Added
+
+- Send invitations by text or by email and text with an optional SMS
+  provider. Check a phone by text or call. The console shows delivery and
+  checks. Recipient answers and Connect include authentication results,
+  including access codes. Certificates record the signing session’s proof.
+
+- Send envelope notices by text alone or alongside email. The sender gets
+  mail if a text is refused or the provider is no longer configured.
 
 - Eight [starter agreements](templates/README.md) with sample values to try
   on Letter or A4 paper. No lawyer has reviewed these texts yet.

@@ -94,6 +94,8 @@ macro_rules! refused {
 refused! {
     access_code "accessCode" "asks",
     client_user_id "clientUserId" "asks",
+    additional "additionalNotifications" "asks",
+    phone_number "phoneNumber" "asks",
     delivery_method "deliveryMethod" "asks_unless_email",
     email_notification "emailNotification" "asks",
     note "note" "asks",
@@ -448,6 +450,7 @@ fn check_source(source: &Gathered, list: &BulkList, owner: Owner) -> Result<(), 
     if f.documents.is_empty() {
         return Err(ApiError::EnvelopeIsIncomplete);
     }
+    crate::phone::reject_bulk(&f.recipients)?;
     for (asked, field) in [
         (
             f.recipients.iter().any(|r| r.group.is_some()),

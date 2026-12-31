@@ -138,6 +138,10 @@ console:
   frame_ancestors: ["${new URL(parent).origin}"]
 limits:
   access_code_per_minute: 100
+sms:
+  driver: log
+  dir: ./data/sms
+  calls: true
 email:
   driver: log
   dir: ./data/mail
@@ -176,15 +180,20 @@ email:
     /**
      * `html`: document 1 is made from this HTML (Plan 2.4) and carries the
      * fields itself; the signers get no positioned fields on it.
-     * @param {{brandId?: string, twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean, html?: string}} [options]
+     * @param {{brandId?: string, twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, phone?: boolean, accessCode?: string, hosted?: boolean, html?: string}} [options]
      */
-    async function send({ brandId = undefined, twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false, html = undefined } = {}) {
+    async function send({ brandId = undefined, twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, phone = false, accessCode = undefined, hosted = false, html = undefined } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
         const at = { documentId: "1", pageNumber: "1", xPosition: "72" };
         return {
           recipientId: number, routingOrder: String(firstOrder + index), name: "Test Signer", email: id + number + "@example.test",
+          identityVerification: phone ? {
+            workflowId: "fd2a2133-6361-4af4-91bf-034000000001",
+            inputOptions: [{ name: "phone_number_list", valueType: "PhoneNumberList",
+              phoneNumberList: [{ countryCode: "1", number: "4155550100" }, { countryCode: "1", number: "4155550101" }] }],
+          } : undefined,
           accessCode, clientUserId: embedded ? "42" : undefined,
           tabs: html !== undefined ? undefined : {
             signHereTabs: [{ ...at, yPosition: String(210 + index * 140), tabLabel: "Mark" + number }],
@@ -234,6 +243,23 @@ email:
               : { clientUserId: "42", userName: signers[0].name, email: signers[0].email }),
             returnUrl: parent + "done?state=keep&event=old", frameAncestors: framed ? [new URL(parent).origin] : undefined,
           })).url;
+        },
+        // Only the full journey asks for a call. The axe checks ask for texts.
+        async callCode() {
+          const dir = join(cwd, "data/sms");
+          let code = "";
+          await waitFor(() => {
+            for (const file of readdirSync(dir).filter(name => name.endsWith(".json"))) {
+              const message = JSON.parse(readFileSync(join(dir, file), "utf8"));
+              if (message.kind === "call") {
+                code = message.code;
+                rmSync(join(dir, file));
+                return true;
+              }
+            }
+            return false;
+          });
+          return code;
         },
         mail: (number = 1, completed = false) => mail(signers[number - 1].email, completed),
       };

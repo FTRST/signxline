@@ -2170,6 +2170,9 @@ fn case(op: Operation) -> Case {
             "/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image",
             Kind::Template,
         ),
+        Operation::AccountIdentityVerificationGetAccountIdentityVerification => {
+            Case::new(Method::GET, "/identity_verification", AccountRead)
+        }
         Operation::SettingsGetSettings => Case::new(Method::GET, "/settings", AccountRead),
         Operation::SettingsPutSettings => Case::new(Method::PUT, "/settings", AdminOnly)
             .body(|_| json!({"signDateFormat": "yyyy-MM-dd"})),

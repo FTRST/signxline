@@ -40,6 +40,7 @@ test("Node supplies the page inputs to the later examples", async () => {
   const code = readFileSync(join(harness, "node/driver.js"), "utf8");
   const person = name => ({ name, email: name + "@example.test" });
   const page = {
+    phoneNumber: "4155550100", ccPhoneNumber: "4155550101",
     brandName: "Company", defaultBrandLanguage: "en", brandId: "b", templateId: "stored", startingView: "tagging",
     profileName: "Team", profileId: "7", groupId: "9", step: "invite", accessCode: "example", userName: "Agent",
     returnUrl: "https://app.example.test/ds-return", envelopeId: "paused", date: "2030-04-05",
@@ -53,6 +54,7 @@ test("Node supplies the page inputs to the later examples", async () => {
     "createPermission", "setPermission", "updatePermissionProfile", "deletePermission", "createAgent",
     "createTemplate", "sendEnvelopeFromTemplate", "addDocToTemplate", "setTemplateTabValues", "sendEnvelope",
     "createBrand", "applyBrandToEnvelope", "applyBrandToTemplate",
+    "phoneAuthentication", "smsDelivery", "sendByMultipleChannels",
   ];
   const inputs = [];
   for (const [i, method] of methods.entries()) {
@@ -97,6 +99,19 @@ test("Node supplies the page inputs to the later examples", async () => {
   assert.equal(inputs[22].brandId, "b");
   assert.equal(inputs[22].templateId, "stored");
   assert.deepEqual(Array.from(inputs[22].templateRoles, r => r.roleName), ["signer", "cc"]);
+  for (const { envelopeArgs } of inputs.slice(23)) {
+    assert.equal(envelopeArgs.countryCode, "1");
+    assert.equal(envelopeArgs.phoneNumber, page.phoneNumber);
+  }
+  assert.equal(inputs[24].envelopeArgs.signerEmail, undefined);
+  assert.equal(inputs[24].envelopeArgs.ccEmail, undefined);
+  assert.equal(inputs[25].envelopeArgs.signerEmail, page.signer.email);
+  assert.equal(inputs[25].envelopeArgs.ccEmail, page.copy.email);
+  for (const { envelopeArgs } of inputs.slice(24)) {
+    assert.equal(envelopeArgs.deliveryMethod, "SMS");
+    assert.equal(envelopeArgs.ccPhoneNumber, page.ccPhoneNumber);
+    assert.equal(envelopeArgs.ccCountryCode, "1");
+  }
   assert.match(inputs[19].envelopeArgs.docFile, /order_form.html$/);
 });
 

@@ -52,6 +52,14 @@ pub struct Host {
 #[derive(Clone)]
 pub enum Identification {
     EmailLink,
+    TextLink {
+        email: bool,
+    },
+    Phone {
+        way: String,
+        number: String,
+        at: String,
+    },
     /// The host pointed them out. Nobody else checked who they are.
     InPerson,
     AccessCode,

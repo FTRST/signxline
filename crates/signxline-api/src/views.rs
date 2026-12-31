@@ -317,7 +317,7 @@ impl Asked {
                 .map(|raw| checked_id(&raw))
                 .transpose()?,
         };
-        if person.guid.is_none() && (person.name.is_none() || person.email.is_none()) {
+        if person.guid.is_none() && person.name.is_none() {
             return Err(ApiError::InvalidRequestParameter);
         }
         // Without a word there is nothing to keep about how they signed in.
@@ -395,6 +395,9 @@ impl Person {
             .iter()
             .filter(|r| r.group.is_none() && self.names(r))
             .collect();
+        if named.is_empty() && self.guid.is_none() && self.email.is_none() {
+            return Err(ApiError::InvalidRequestParameter);
+        }
         if named.is_empty() {
             return Err(ApiError::NoSuchPerson);
         }
@@ -453,6 +456,7 @@ impl Person {
         r.host.is_none()
             && self.guid.as_ref().is_none_or(guid)
             && self.name.as_ref().is_none_or(|name| *name == r.name)
+            && (self.guid.is_some() || self.email.is_some() || r.email.is_empty())
             && self.email.as_ref().is_none_or(|email| *email == r.email)
             && self.recipient_id.is_none_or(|id| id == r.recipient_id)
     }

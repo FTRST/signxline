@@ -436,6 +436,29 @@ passwords or instead of them. See [docs/sign-in.md](docs/sign-in.md).
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document
   to convert, 120 s at most before the completion allowance. A shutdown gives running requests 30 s; a send it
   cuts off has sent nothing.
+- **Texts and calls.** Leave out `sms` to disable both. With a provider,
+  accounts allow text delivery and phone checks by default. Admins can
+  turn them off separately. Providers may charge for each text or call,
+  including reminders, resends and repeated requests for a code. Set spending
+  limits with the provider. An uncertain send is not retried.
+  For Twilio, use for example
+
+  ```yaml
+  sms:
+    driver: twilio
+    account_sid: AC...
+    auth_token_file: /run/secrets/twilio
+    from: "+14155550100"
+    calls: true
+  ```
+
+  For texts alone you can use `messaging_service` instead of `from`.
+  For your own adapter use `driver: http`, `url` and `secret_file`. The
+  adapter receives JSON with a bearer token and an idempotency key.
+  Enable `calls` only if it can read codes aloud.
+  **Use `driver: log` only for tests.** It writes full messages, numbers,
+  links and codes to `dir` (default `./data/sms`). Keep the directory
+  private and delete the files yourself.
 - **Mail.** The `email` section says how invitations and notices are sent.
   `driver: smtp` needs `from` and `host`, and usually `user` and `password`
   (`SIGNXLINE_EMAIL__PASSWORD`; put a password of digits alone in quotes).

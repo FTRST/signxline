@@ -38,7 +38,7 @@ const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url
      frame_ancestors, authentication, created_at, expires_at, used_at";
 
 const SESSION_COLUMNS: &str = "s.id, s.secret_hash, s.recipient_guid, s.auth_version,
-     s.view_hash, s.access_ok, s.read_only, s.ended_at, s.created_at, s.last_seen_at,
+     s.view_hash, s.phone_proved_at, s.access_ok, s.read_only, s.ended_at, s.created_at, s.last_seen_at,
      s.host, s.member_id, s.hold";
 
 /// Where the recipient `r` in the envelope `e` is.
@@ -46,7 +46,7 @@ const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
      r.auth_version AS at_auth_version";
 
-const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
+const MAIL_COLUMNS: &str = "m.id, m.channel, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
 
 fn lock_row(r: &SqliteRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
     Ok(CodeLock {
@@ -104,6 +104,7 @@ fn session_row(r: &SqliteRow) -> Result<SigningSessionRow, StoreError> {
             .map(hash32)
             .transpose()?,
         access_ok: r.try_get("access_ok")?,
+        phone_proved_at: opt_time(r, "phone_proved_at")?,
         read_only: r.try_get("read_only")?,
         host: r.try_get("host")?,
         ended_at: opt_time(r, "ended_at")?,
@@ -139,6 +140,11 @@ fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
         };
         mail.to = MailTarget::Member(guid, crate::MemberId(id(&member)?));
     }
+    mail.channel = match r.try_get::<String, _>("channel")?.as_str() {
+        "email" => crate::Channel::Email,
+        "sms" if matches!(mail.to, MailTarget::Recipient(_)) => crate::Channel::Sms,
+        _ => return Err(StoreError::Db("invalid mail channel".into())),
+    };
     mail.carries_warning = r.try_get("carries_warning")?;
     if let Some(generation) = r.try_get("generation")? {
         mail.notice = Some(crate::NoticeStamp {
@@ -157,7 +163,7 @@ pub(super) async fn person(
     recipient_id: u32,
 ) -> Result<Option<Person>, StoreError> {
     sqlx::query(
-        "SELECT recipient_id_guid, name, email, signing_group_id, client_user_id FROM recipient
+        "SELECT recipient_id_guid, name, email, primary_number, additional_phone ->> 'e164' AS additional, signing_group_id, client_user_id FROM recipient
          WHERE envelope_id = ?1 AND recipient_id = ?2",
     )
     .bind(envelope.to_string())
@@ -166,7 +172,7 @@ pub(super) async fn person(
     .await?
     .map(|r| {
         Ok(Person {
-            group_id: r.try_get("signing_group_id")?,
+            additional:r.try_get("additional")?,number:r.try_get("primary_number")?,group_id: r.try_get("signing_group_id")?,
             guid: r.try_get("recipient_id_guid")?,
             name: r.try_get("name")?,
             email: r.try_get("email")?,
@@ -547,6 +553,8 @@ impl SigningTx for SqliteTx {
             ..new_session(session, secret_hash, &at, now)
         };
         self.insert_session(&row).await?;
+        sqlx::query("UPDATE signing_session SET by_text=(SELECT by_text FROM signing_link WHERE token_hash=$1) WHERE id=$2")
+            .bind(token_hash.to_vec()).bind(session.to_string()).execute(&mut *self.tx).await?;
         Ok(LinkUse::Opened(Box::new(row), at))
     }
 
@@ -1245,7 +1253,195 @@ impl SigningTx for SqliteTx {
         .collect()
     }
 
+    async fn invalidate_texts(&mut self, guid: RecipientIdGuid) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE email_outbox SET contact_version=0
+             WHERE recipient_guid=$1 AND channel='sms' AND status='queued'",
+        )
+        .bind(guid.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn text_reminded(
+        &mut self,
+        guid: RecipientIdGuid,
+        number: &str,
+    ) -> Result<bool, StoreError> {
+        let guid = guid.to_string();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM email_outbox
+             WHERE recipient_guid=?1 AND channel='sms' AND kind='reminder'
+               AND text_reserved=1 AND address_hash=?2)",
+        )
+        .bind(&guid)
+        .bind(address_hash(&guid, "sms", number).to_vec())
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+
+    async fn reserve_text(&mut self, envelope: EnvelopeId, mail: Uuid) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "UPDATE envelope SET text_count=text_count+1 WHERE id=?1 AND text_count<50",
+        )
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE email_outbox SET text_reserved=1 WHERE id=?1")
+            .bind(mail.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(true)
+    }
+
+    async fn return_text(&mut self, envelope: EnvelopeId, mail: Uuid) -> Result<(), StoreError> {
+        sqlx::query("UPDATE envelope SET text_count=text_count-1 WHERE id=?1 AND text_count>0")
+            .bind(envelope.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query("UPDATE email_outbox SET text_reserved=0 WHERE id=?1")
+            .bind(mail.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        self.refuse_mail(mail).await?;
+        Ok(())
+    }
+
+    async fn stop_texts(&mut self, envelope: EnvelopeId) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "UPDATE envelope SET texts_stopped=1 WHERE id=?1 AND text_count=50 AND texts_stopped=0
+             AND NOT EXISTS (SELECT 1 FROM email_outbox m JOIN recipient r
+                 ON r.recipient_id_guid=m.recipient_guid WHERE r.envelope_id=?1
+                 AND m.text_reserved=1 AND m.status='queued')",
+        )
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    async fn mark_text_link(&mut self, hash: &[u8; 32], download: bool) -> Result<(), StoreError> {
+        let statement = if download {
+            "UPDATE download_link SET by_text=1 WHERE hash=$1"
+        } else {
+            "UPDATE signing_link SET by_text=1 WHERE token_hash=$1"
+        };
+        sqlx::query(statement)
+            .bind(hash.as_slice())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn copy_download_origin(
+        &mut self,
+        hash: &[u8; 32],
+        link: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE download_session SET by_text=(SELECT by_text FROM download_link WHERE hash=$1) WHERE hash=$2")
+            .bind(link.as_slice()).bind(hash.as_slice()).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn wait_for_text(
+        &mut self,
+        envelope: EnvelopeId,
+        job: signxline_core::JobId,
+        lease: &str,
+    ) -> Result<bool, StoreError> {
+        // The worker will put the job back with its usual backoff.
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM email_outbox m JOIN recipient r
+              ON r.recipient_id_guid=m.recipient_guid WHERE r.envelope_id=$1
+              AND m.text_reserved=1 AND m.status='queued')",
+        )
+        .bind(envelope.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if !pending {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE job SET attempts=attempts-1
+            WHERE id=$1 AND locked_by=$2 AND attempts>0 AND status='running'",
+        )
+        .bind(job.to_string())
+        .bind(lease)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(true)
+    }
+
+    async fn reserve_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+        way: &str,
+        masked: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO phone_send(job_id,session_id,way,masked) VALUES ($1,$2,$3,$4)")
+            .bind(job.to_string())
+            .bind(session.to_string())
+            .bind(way)
+            .bind(masked)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn failed_phone_sends(&mut self) -> Result<Vec<(Uuid, Uuid)>, StoreError> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT p.job_id, p.session_id FROM phone_send p
+             JOIN job j ON j.id = p.job_id WHERE j.status = 'failed'",
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|(job, session)| Ok((id(&job)?, id(&session)?)))
+        .collect()
+    }
+
+    async fn take_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(sqlx::query_as(
+            "DELETE FROM phone_send WHERE job_id=$1 AND session_id=$2 RETURNING way,masked",
+        )
+        .bind(job.to_string())
+        .bind(session.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?)
+    }
+
+    async fn report_opt_out(
+        &mut self,
+        envelope: EnvelopeId,
+        number: &str,
+        refused: bool,
+    ) -> Result<(), StoreError> {
+        let statement = if refused {
+            "INSERT INTO text_opt_out (envelope_id,number) VALUES ($1,$2) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM text_opt_out WHERE envelope_id=$1 AND number=$2"
+        };
+        sqlx::query(statement)
+            .bind(envelope.to_string())
+            .bind(number)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
     async fn insert_mail(&mut self, m: &MailRow) -> Result<(), StoreError> {
+        if m.channel == crate::Channel::Sms && !matches!(m.to, MailTarget::Recipient(_)) {
+            return Err(StoreError::Db("invalid text target".into()));
+        }
         let (recipient, envelope, address) = match m.to {
             MailTarget::Sender(envelope) => (None, Some(envelope.to_string()), None),
             MailTarget::Member(guid, member) => {
@@ -1261,30 +1457,32 @@ impl SigningTx for SqliteTx {
                     return Ok(());
                 };
                 let guid = guid.to_string();
-                let address = address_hash(&guid, &person.email);
+                let address = address_hash(&guid, "email", &person.email);
                 (Some(guid), None, Some(address.to_vec()))
             }
             MailTarget::Recipient(guid) => {
                 let guid = guid.to_string();
                 let email: Option<String> = sqlx::query_scalar(
-                    "SELECT CASE WHEN ?2 = 'completed' THEN email
+                    "SELECT CASE WHEN ?3 = 'sms' THEN COALESCE(primary_number, additional_phone ->> 'e164')
+                                 WHEN ?2 = 'completed' THEN email
                                      ELSE COALESCE(host_email, email) END
                          FROM recipient WHERE recipient_id_guid = ?1",
                 )
                 .bind(&guid)
                 .bind(mail_kind(m.kind))
+                .bind(m.channel.as_str())
                 .fetch_optional(&mut *self.tx)
                 .await?;
                 let email = email.ok_or_else(|| missing("the recipient"))?;
-                let address = address_hash(&guid, &email);
+                let address = address_hash(&guid, m.channel.as_str(), &email);
                 (Some(guid), None, Some(address.to_vec()))
             }
         };
         sqlx::query(
             "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
                                        address_hash, generation, occurrence, address_version,
-                                       carries_warning,member_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                       carries_warning,member_id,channel,contact_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, (SELECT link_version FROM recipient WHERE recipient_id_guid=?2))",
         )
         .bind(m.id.to_string())
         .bind(recipient)
@@ -1297,6 +1495,7 @@ impl SigningTx for SqliteTx {
         .bind(m.notice.map(|n| n.address_version))
         .bind(m.carries_warning)
         .bind(m.to.member().map(|m| m.0.to_string()))
+        .bind(m.channel.as_str())
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1317,7 +1516,11 @@ impl SigningTx for SqliteTx {
     async fn mail_place(&mut self, mail: Uuid) -> Result<Option<MailPlace>, StoreError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MAIL_COLUMNS}, m.address_hash, m.in_doubt,
-                    CASE WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email' WHEN m.kind = 'completed' THEN r.email
+                    CASE WHEN m.channel='sms' AND m.contact_version<>r.link_version THEN NULL
+                         WHEN m.channel='sms' THEN COALESCE(r.primary_number, r.additional_phone ->> 'e164')
+                         WHEN r.primary_number IS NOT NULL AND m.kind<>'reminder' THEN NULL
+                         WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email'
+                         WHEN m.kind = 'completed' THEN r.email
                          ELSE COALESCE(r.host_email, r.email) END AS email,
                     e.account_id AS at_account,
                     e.id AS at_envelope
@@ -1340,7 +1543,8 @@ impl SigningTx for SqliteTx {
                 let email: Option<String> = row.try_get("email")?;
                 let stored: Option<Vec<u8>> = row.try_get("address_hash")?;
                 email.is_some_and(|email| {
-                    stored.as_deref() == Some(&address_hash(&guid.to_string(), &email)[..])
+                    stored.as_deref()
+                        == Some(&address_hash(&guid.to_string(), mail.channel.as_str(), &email)[..])
                 })
             }
         };
@@ -1395,7 +1599,7 @@ impl SigningTx for SqliteTx {
         sqlx::query(
             "UPDATE email_outbox SET status = ?3
              WHERE recipient_guid = ?1 AND status = ?2 AND (in_doubt > 0 OR generation IS NOT NULL)
-             RETURNING id, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
+             RETURNING id, channel, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
         )
         .bind(guid.to_string())
         .bind(MailStatus::Queued.as_str())
@@ -1443,8 +1647,11 @@ impl SigningTx for SqliteTx {
         envelope: EnvelopeId,
     ) -> Result<HashSet<(RecipientIdGuid, Option<crate::MemberId>)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT r.recipient_id_guid, m.member_id, CASE WHEN m.member_id IS NOT NULL
-                    THEN gm.details ->> 'email' ELSE COALESCE(r.host_email, r.email) END AS email, m.address_hash
+            "SELECT r.recipient_id_guid, m.member_id, m.channel, CASE
+                         WHEN m.channel='sms' THEN COALESCE(r.primary_number, r.additional_phone ->> 'e164')
+                         WHEN r.primary_number IS NOT NULL AND m.kind<>'reminder' THEN NULL
+                         WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email'
+                         ELSE COALESCE(r.host_email, r.email) END AS email, m.address_hash
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
              LEFT JOIN signing_group_member gm ON gm.id=m.member_id AND gm.group_id=r.signing_group_id
@@ -1464,7 +1671,8 @@ impl SigningTx for SqliteTx {
             let Some(email) = row.try_get::<Option<String>, _>("email")? else {
                 continue;
             };
-            if hash32(row.try_get("address_hash")?)? == address_hash(&guid, &email) {
+            let channel: String = row.try_get("channel")?;
+            if hash32(row.try_get("address_hash")?)? == address_hash(&guid, &channel, &email) {
                 let member = row
                     .try_get::<Option<String>, _>("member_id")?
                     .as_deref()
@@ -1488,6 +1696,7 @@ impl SigningTx for SqliteTx {
         deleted += sqlx::query(
             "DELETE FROM signing_session
              WHERE (ended_at <= ?1 OR created_at <= ?2)
+               AND NOT EXISTS (SELECT 1 FROM phone_send p WHERE p.session_id = signing_session.id)
                AND NOT EXISTS (SELECT 1 FROM code_attempt a
                                WHERE a.session_id = signing_session.id)",
         )
@@ -1500,7 +1709,7 @@ impl SigningTx for SqliteTx {
             "DELETE FROM recipient_view
              WHERE expires_at <= ?1
                AND NOT EXISTS (SELECT 1 FROM signing_session s
-                               JOIN code_attempt a ON a.session_id = s.id
+                               JOIN (SELECT session_id FROM code_attempt UNION ALL SELECT session_id FROM phone_send) a ON a.session_id = s.id
                                WHERE s.view_hash = recipient_view.token_hash)",
         )
         .bind(millis(now - EXPIRED_VIEW_KEPT))
@@ -1512,3 +1721,142 @@ impl SigningTx for SqliteTx {
 }
 
 crate::signing::group_hold!(SqliteTx, "", millis);
+
+use crate::{PhoneCode, PhoneLimits, PhoneTx};
+
+#[async_trait]
+impl PhoneTx for SqliteTx {
+    async fn phone_place(
+        &mut self,
+        session: Uuid,
+    ) -> Result<Option<(RecipientAt, [u8; 32])>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {AT_COLUMNS}, s.secret_hash FROM signing_session s
+ JOIN recipient r ON r.recipient_id_guid=s.recipient_guid JOIN envelope e ON e.id=r.envelope_id WHERE s.id=$1")))
+ .bind(session.to_string()).fetch_optional(&mut *self.tx).await?.as_ref().map(|r|Ok((at_row(r)?,hash32(r.try_get("secret_hash")?)?))).transpose()
+    }
+    async fn phone_limits(&mut self, at: &RecipientAt) -> Result<PhoneLimits, StoreError> {
+        let r=sqlx::query("SELECT phone_failures,phone_locked_until,phone_requests FROM recipient WHERE recipient_id_guid=$1 AND auth_version=$2")
+ .bind(at.guid.to_string()).bind(i64::from(at.auth_version)).fetch_one(&mut *self.tx).await?;
+        Ok(PhoneLimits {
+            failures: r.try_get("phone_failures")?,
+            locked_until: opt_time(&r, "phone_locked_until")?,
+            requests: crate::time_text::json(r.try_get("phone_requests")?)?,
+        })
+    }
+    async fn save_phone_limits(
+        &mut self,
+        at: &RecipientAt,
+        limits: &PhoneLimits,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE recipient SET phone_failures=$2,phone_locked_until=$3,phone_requests=$4 WHERE recipient_id_guid=$1")
+ .bind(at.guid.to_string()).bind(limits.failures).bind(opt_millis(limits.locked_until)).bind(crate::time_text::to_json(&limits.requests)).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+    async fn phone_code(&mut self, session: Uuid) -> Result<Option<PhoneCode>, StoreError> {
+        sqlx::query("SELECT * FROM phone_code WHERE session_id=$1")
+            .bind(session.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(|r| {
+                Ok(PhoneCode {
+                    guid: crate::time_text::id(r.try_get("recipient_guid")?)?,
+                    version: u32_from_db(r.try_get("auth_version")?)?,
+                    number: r.try_get("number")?,
+                    way: r.try_get("channel")?,
+                    status: r.try_get("status")?,
+                    encrypted: r
+                        .try_get::<Option<&str>, _>("encrypted_code")?
+                        .map(crate::time_text::json)
+                        .transpose()?,
+                    expires: from_millis(r.try_get("expires_at")?)?,
+                    job: crate::time_text::id(r.try_get("job_id")?)?,
+                    download: r
+                        .try_get::<Option<Vec<u8>>, _>("download_hash")?
+                        .map(hash32)
+                        .transpose()?,
+                })
+            })
+            .transpose()
+    }
+    async fn save_phone_code(&mut self, session: Uuid, code: &PhoneCode) -> Result<(), StoreError> {
+        self.forget_phone_code(session).await?;
+        sqlx::query("INSERT INTO phone_code(session_id,recipient_guid,auth_version,number,channel,encrypted_code,expires_at,job_id,status,download_hash)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)").bind(session.to_string()).bind(code.guid.to_string()).bind(i64::from(code.version)).bind(&code.number).bind(&code.way)
+ .bind(code.encrypted.as_ref().map(crate::time_text::to_json)).bind(millis(code.expires)).bind(code.job.to_string()).bind(&code.status).bind(code.download.map(|h|h.to_vec())).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+    async fn forget_phone_code(&mut self, session: Uuid) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM phone_code WHERE session_id=$1")
+            .bind(session.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn forget_phone_codes(&mut self, at: &RecipientAt) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM phone_code WHERE recipient_guid=$1")
+            .bind(at.guid.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn prove_phone(
+        &mut self,
+        session: Uuid,
+        now: OffsetDateTime,
+        proof: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE signing_session SET phone_proved_at=$2,phone_proof=$3 WHERE id=$1")
+            .bind(session.to_string())
+            .bind(millis(now))
+            .bind(proof)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn keep_phone_proof(
+        &mut self,
+        session: Uuid,
+        at: &RecipientAt,
+        download: Option<[u8; 32]>,
+        finish: bool,
+    ) -> Result<(), StoreError> {
+        if let Some(hash) = download {
+            sqlx::query("UPDATE download_session SET phone_proved_at=(SELECT phone_proved_at FROM signing_session WHERE id=$2) WHERE hash=$1 AND recipient_id_guid=$3").bind(hash.as_slice()).bind(session.to_string()).bind(at.guid.to_string()).execute(&mut *self.tx).await?;
+        }
+        if finish {
+            sqlx::query(
+                r#"UPDATE recipient SET final_proof = (
+                    SELECT CASE WHEN s.access_ok AND recipient.access_code_hash IS NOT NULL
+                            THEN json_set(COALESCE(s.phone_proof, '{}'), '$.accessCode', json('true'))
+                            ELSE s.phone_proof END
+                    FROM signing_session s WHERE s.id=$2 AND s.recipient_guid=$1)
+                   WHERE recipient_id_guid=$1 AND final_proof IS NULL"#,
+            )
+            .bind(at.guid.to_string())
+            .bind(session.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
+    async fn download_proved(&mut self, hash: &[u8; 32]) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT phone_proved_at IS NOT NULL FROM download_session WHERE hash=$1",
+        )
+        .bind(hash.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .unwrap_or(false))
+    }
+    async fn authentication_result(
+        &mut self,
+        at: &RecipientAt,
+        phone: bool,
+        result: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE recipient SET phone_result=CASE WHEN $3 THEN $2 ELSE phone_result END,
+ access_result=CASE WHEN $3 THEN access_result ELSE $2 END WHERE recipient_id_guid=$1 AND auth_version=$4")
+ .bind(at.guid.to_string()).bind(result).bind(phone).bind(i64::from(at.auth_version)).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+}

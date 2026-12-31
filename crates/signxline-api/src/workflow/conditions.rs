@@ -60,6 +60,8 @@ struct GroupInput {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OptionInput {
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
     recipient_label: Option<String>,
     name: Option<String>,
     email: Option<String>,
@@ -277,6 +279,26 @@ impl Filter {
 
 impl OptionInput {
     fn check(self, slot: u32) -> Result<Choice, ApiError> {
+        for field in [
+            "deliveryMethod",
+            "phoneNumber",
+            "additionalNotifications",
+            "identityVerification",
+            "requireIdLookup",
+            "idCheckConfigurationName",
+            "smsAuthentication",
+            "phoneAuthentication",
+        ] {
+            if let Some(v) = self.extra.get(field)
+                && !v.is_null()
+                && v != "email"
+                && v != "false"
+                && v != false
+                && !v.as_array().is_some_and(Vec::is_empty)
+            {
+                return Err(ApiError::InvalidParameterAt { path: field.into() });
+            }
+        }
         if self.signing_group_id {
             return Err(ApiError::NotImplementedInThisRelease {
                 field: "signingGroupId",
@@ -470,6 +492,11 @@ impl Routing {
     ) -> Result<(), ApiError> {
         let slot = recipients.iter().find(|r| r.recipient_id == self.slot);
         let slot = slot.ok_or(Invalid)?;
+        if slot.has_phone() {
+            return Err(ApiError::InvalidParameterAt {
+                path: "conditionalRecipients".into(),
+            });
+        }
         if slot.group.is_some() {
             return Err(crate::signing_groups::bad_group(
                 "A conditional recipient cannot be a group.",
@@ -490,7 +517,8 @@ impl Routing {
         let mut peers = recipients
             .iter()
             .filter(|r| r.routing_order == order && r.recipient_id != self.slot);
-        if peers.any(|p| self.choices().any(|(_, o)| o.is(&p.name, &p.email))) {
+        if peers.any(|p| p.phone.is_none() && self.choices().any(|(_, o)| o.is(&p.name, &p.email)))
+        {
             return Err(Invalid);
         }
         let condition = |c: &Condition| -> Result<_, ApiError> {
