@@ -1,0 +1,456 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Independent contractor agreement",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "client",
+      "name": "Client"
+    },
+    {
+      "id": "contractor",
+      "name": "Contractor"
+    }
+  ],
+  "variables": [
+    {
+      "id": "client",
+      "label": "Client name",
+      "help": "Give the full name of the organization. Example: Elm Press",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "contractor",
+      "label": "Contractor name",
+      "help": "Give the full name of the person. Example: Kit Gray",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "work",
+      "label": "Work and delivery",
+      "help": "Describe what to deliver and how. Example: three finished drawings by email",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "due",
+      "label": "Delivery date",
+      "help": "Give the last day for delivery. Example: 2027-04-15",
+      "type": "date",
+      "format": "MMMM D, YYYY",
+      "required": true
+    },
+    {
+      "id": "fee",
+      "label": "Total fee",
+      "help": "Include expenses and currency. Example: USD 900",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "pay",
+      "label": "Payment period",
+      "help": "Count from delivery. Example: 10 days",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "fix",
+      "label": "Time to fix a missed deadline",
+      "help": "Count from the day the other side receives written notice. Example: 5 calendar days",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "early_payment",
+      "label": "Payment if the job ends early",
+      "help": "Give the rate for completed work, the currency and the payment deadline. Example: USD 300 per finished drawing within 10 days after the job ends",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "ownership",
+      "label": "Who owns the work?",
+      "help": "Choose one sentence. Example: The Client owns the work once it has paid in full.",
+      "type": "choice",
+      "required": true,
+      "options": [
+        "The Client owns the work once it has paid in full.",
+        "The Contractor keeps ownership of the work, but after full payment the Client may use, copy, change and publish the work."
+      ]
+    },
+    {
+      "id": "law",
+      "label": "Governing law",
+      "help": "Name the state or country whose law both sides choose. Example: Oregon",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Check how the work will actually run, who owns the result and what the client may do with it.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Independent contractor agreement"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Client: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "client"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Contractor: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "contractor"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "The job"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The Contractor must deliver the following to the Client by "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "due"
+            }
+          },
+          {
+            "type": "text",
+            "text": ": "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "work"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The Contractor chooses the hours, tools and methods. The working relationship depends on how the two sides actually work together, not what they call this agreement."
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Payment and ownership"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the Contractor completes the job, the Client must pay the full fee, including expenses."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Total fee: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "fee"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Time to pay after delivery: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "pay"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "ownership"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Missed deadlines"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If either side misses a deadline, the other may send written notice describing what is overdue."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Time to fix the problem after receiving notice: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "fix"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the problem remains after that deadline, the side that sent the notice may end the job in writing."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the job ends early, the Client must pay the Contractor for completed work as follows: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "early_payment"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Law both sides choose for this agreement: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "law"
+            }
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Client: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "client"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_name",
+                  "kind": "name",
+                  "role": "client",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "client",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_sign",
+                  "kind": "sign",
+                  "role": "client"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_date",
+                  "kind": "date",
+                  "role": "client"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Contractor: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "contractor"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "contractor_sign",
+                  "kind": "sign",
+                  "role": "contractor"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "contractor_date",
+                  "kind": "date",
+                  "role": "contractor"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

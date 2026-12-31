@@ -1,0 +1,436 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Permission to use photos or recordings",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "person",
+      "name": "Person"
+    },
+    {
+      "id": "organization",
+      "name": "Organization"
+    }
+  ],
+  "variables": [
+    {
+      "id": "person",
+      "label": "Person name",
+      "help": "Give the full name of the person. Example: Lee Bell",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "organization",
+      "label": "Organization name",
+      "help": "Give the full name of the organization. Example: Sky Mill",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "media",
+      "label": "Photos or recordings",
+      "help": "Identify the material and occasion. Example: photos of me from the spring reading",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "project",
+      "label": "Project",
+      "help": "Name the project. Example: the neighborhood book festival",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "channels",
+      "label": "Where to publish",
+      "help": "List the permitted outlets. Example: the festival website and printed programs",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "end",
+      "label": "Last day of use",
+      "help": "Give the final day of permission. Example: 2027-09-30",
+      "type": "date",
+      "format": "MMMM D, YYYY",
+      "required": true
+    },
+    {
+      "id": "contact",
+      "label": "Withdrawal address",
+      "help": "Give an email address the organization checks. Example: events@example.org",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "removal_period",
+      "label": "Time to remove posts",
+      "help": "Count from the end of permission, even if it ends early. Example: 48 hours",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "law",
+      "label": "Governing law",
+      "help": "Name the state or country whose law both sides choose. Example: Oregon",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Confirm the person is an adult. Check the project, outlets, unpaid use and withdrawal address. Leave the ad choice to the person.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Permission to use photos or recordings"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Person: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "person"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Organization: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "organization"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "My permission"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "I am an adult and the person shown or heard. Once we both sign, the Organization may use the material below only for the listed project and only through the listed outlets. I will receive no payment."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Material: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "media"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Project: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "project"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Outlets: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "channels"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "I allow ads for this project only if I check the box below. I allow no other commercial use."
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "How to stop use"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Permission runs through "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "end"
+            }
+          },
+          {
+            "type": "text",
+            "text": ". I may withdraw it sooner. Withdrawal takes effect when the Organization receives my email at this address: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "contact"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "When permission ends, the Organization must stop new uses right away and remove posts it controls within "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "removal_period"
+            }
+          },
+          {
+            "type": "text",
+            "text": ". It need not collect copies already handed out."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the Organization uses the material outside these limits, it must stop and tell me right away."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Law both sides choose for this agreement: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "law"
+            }
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "person_checkbox",
+                  "kind": "checkbox",
+                  "label": "Do you allow commercial use in project ads?",
+                  "required": false,
+                  "role": "person"
+                }
+              },
+              {
+                "type": "text",
+                "text": " May the organization use this material in ads for this project?"
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Person: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "person"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "person_sign",
+                  "kind": "sign",
+                  "role": "person"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "person_date",
+                  "kind": "date",
+                  "role": "person"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Organization: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "organization"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "organization_name",
+                  "kind": "name",
+                  "role": "organization",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "organization_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "organization",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "organization_sign",
+                  "kind": "sign",
+                  "role": "organization"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "organization_date",
+                  "kind": "date",
+                  "role": "organization"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

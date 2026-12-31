@@ -1,0 +1,374 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Change to a signed agreement",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "party_a",
+      "name": "Party A"
+    },
+    {
+      "id": "party_b",
+      "name": "Party B"
+    }
+  ],
+  "variables": [
+    {
+      "id": "party_a",
+      "label": "Party A name",
+      "help": "Give the full name of the organization. Example: Elm Press",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "party_b",
+      "label": "Party B name",
+      "help": "Give the full name of the organization. Example: Sky Mill",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "agreement",
+      "label": "Signed agreement",
+      "help": "Give the title and signing date. Example: Printing agreement of May 1, 2027",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "section",
+      "label": "Passage to replace",
+      "help": "Identify the exact section or paragraph. Example: the first paragraph of section 4",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "replacement",
+      "label": "New wording",
+      "help": "Write the full replacement. Set deadlines that still work if either side signs late. Example: Party B must deliver 500 copies within 30 days after this change takes effect. If delivery is late, Party A may cancel the order.",
+      "type": "multiline",
+      "required": true
+    },
+    {
+      "id": "start",
+      "label": "Change date",
+      "help": "Give the earliest date for the change. Example: 2027-06-01",
+      "type": "date",
+      "format": "MMMM D, YYYY",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Check the original signing requirements, the exact passage and any other sections that refer to it.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Change to a signed agreement"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Party A: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "party_a"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Party B: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "party_b"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "What changes"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Agreement we signed: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "agreement"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Passage we agree to replace: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "section"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Replacement text"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "replacement"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "When the change starts"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The change takes effect on "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "start"
+            }
+          },
+          {
+            "type": "text",
+            "text": " or the date of the last signature below, whichever comes later. Without both signatures, the original wording stays in effect. All other terms stay the same."
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Party A: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "party_a"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_name",
+                  "kind": "name",
+                  "role": "party_a",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "party_a",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_sign",
+                  "kind": "sign",
+                  "role": "party_a"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_date",
+                  "kind": "date",
+                  "role": "party_a"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Party B: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "party_b"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_name",
+                  "kind": "name",
+                  "role": "party_b",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "party_b",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_sign",
+                  "kind": "sign",
+                  "role": "party_b"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_date",
+                  "kind": "date",
+                  "role": "party_b"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

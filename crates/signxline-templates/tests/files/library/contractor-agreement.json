@@ -1,0 +1,12 @@
+{
+  "client": "Elm Press",
+  "contractor": "Kit Gray",
+  "work": "three finished drawings by email",
+  "due": "2027-04-15",
+  "fee": "USD 900",
+  "pay": "10 days",
+  "fix": "5 calendar days",
+  "early_payment": "USD 300 per finished drawing within 10 days after the job ends",
+  "ownership": "The Contractor keeps ownership of the work, but after full payment the Client may use, copy, change and publish the work.",
+  "law": "Oregon"
+}

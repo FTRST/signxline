@@ -14,10 +14,9 @@ labelled `path`. The design behind these rules is
 ## Free today
 
 Sub-project 1 is complete: Plans 1.1 to 1.8 have merged, and so have 2.1 to 2.6,
-3.1 to 3.5 and 4.1. No item is free to claim today.
+3.1 to 3.5, 4.1 and 4.4. No item is free to claim today.
 
-Plans 3.6, 4.2 and 4.4 are claimed. Plan 4.3 waits for 4.2 (the order of its
-track).
+Plans 3.6 and 4.2 are claimed. Plan 4.3 waits for 4.2 (the order of its track).
 
 This section is a snapshot from 2026-12-30. The live status is always the
 issue list:
