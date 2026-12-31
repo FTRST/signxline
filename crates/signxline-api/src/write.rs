@@ -662,8 +662,9 @@ impl Fresh {
     /// returns.
     ///
     /// [`Fresh::load_for_signer`] is the one for a signer.
+    /// It only reads, so it takes no write lock (#118).
     pub async fn load(target: &Target<'_>) -> Result<Fresh, ApiError> {
-        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let mut tx = target.state.store.begin_read().await.map_err(store_error)?;
         let fresh = Fresh::read(&mut *tx, target).await?;
         tx.rollback().await.map_err(store_error)?;
         Ok(fresh)

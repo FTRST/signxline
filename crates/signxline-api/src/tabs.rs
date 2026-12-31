@@ -2190,7 +2190,7 @@ pub(crate) async fn get_recipient_tabs_of(
     let (envelope_id, kind) = subject;
     let writer = caller.writer();
     let target = Target::of(kind, state, &writer, envelope_id, None);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let holder = recipient_of(&fresh, raw)?.recipient_id;
     let (tabs, sources) = read_all(&mut *tx, caller, envelope_id, target.kind).await?;
@@ -2260,7 +2260,7 @@ pub(crate) async fn get_document_tabs_of(
         .transpose()?;
     let writer = caller.writer();
     let target = Target::of(kind, state, &writer, envelope_id, None);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
     if !fresh.documents.iter().any(|d| d.document_id == document_id) {
@@ -2440,7 +2440,7 @@ pub async fn get_form_data(
     let envelope_id = path_envelope_id(&params)?;
     let writer = caller.writer();
     let target = Target::new(&state, &writer, envelope_id, None);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
@@ -2775,7 +2775,7 @@ struct Posted {
 async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, ApiError> {
     let state = target.state;
     let viewer = target.viewer();
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, target).await?;
     let held = Held::read(&mut *tx, target, &fresh).await?;
     let mut sent = SentEnvelope::read(
@@ -3228,7 +3228,7 @@ fn probe_row(envelope_id: EnvelopeId, holder: u32, document_id: u32) -> TabRow {
 async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Opened>, ApiError> {
     let state = target.state;
     let viewer = target.viewer();
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, target).await?;
     let held = Held::read(&mut *tx, target, &fresh).await?;
     fresh.check_open()?;
