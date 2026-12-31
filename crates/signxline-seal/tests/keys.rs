@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Authorities, seal keys and revocation lists (Plan 1.6 spec §6.2), on SQLite and, with
 //! `SIGNXLINE_TEST_PG_URL`, on PostgreSQL. All clocks are set by the test.
 

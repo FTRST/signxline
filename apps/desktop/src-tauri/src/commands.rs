@@ -7,16 +7,29 @@
 //! The page can call a command without end. So whatever a command logs needs a
 //! limit, or it could push everything else out of the log.
 
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use same_file::Handle;
 use serde::Serialize;
+use serde_json::Value;
+use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, Runtime, State};
+use time::OffsetDateTime;
 
+use crate::arrivals::Arrivals;
+use crate::dialogs::Dialogs;
+use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, Values, View, Which};
+use crate::notice::{Notice, Notices};
+use crate::save::{self, SaveError, SaveOutcome, Unlock};
+use crate::seal_key::{KeyError, KeyOutcome, Passphrase, SealKeyInfo, SealKeys};
 use crate::settings::SettingsStore;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
+use crate::workers::Workers;
 
 /// The release that always links to the current version.
 pub(crate) const DOWNLOAD_PAGE: &str =
@@ -25,6 +38,9 @@ pub(crate) const DOWNLOAD_PAGE: &str =
 /// The licence texts of everything in the app. `tauri.package.conf.json` puts the
 /// file into every package, in Tauri's resource folder.
 const LICENCES: &str = "THIRD-PARTY.txt";
+
+/// The name that the dialog for the exported seal key begins with.
+const KEY_FILE: &str = "signxline-seal-key.p12";
 
 /// The most characters of a page error that are logged.
 const MAX_ERROR_CHARS: usize = 500;
@@ -116,6 +132,7 @@ impl Limit {
 /// Everything that the commands in this file log for the page.
 pub(crate) struct PageLog {
     ready: AtomicBool,
+    document_ready: AtomicBool,
     errors: Limit,
     warnings: Limit,
 }
@@ -124,6 +141,7 @@ impl Default for PageLog {
     fn default() -> Self {
         Self {
             ready: AtomicBool::new(false),
+            document_ready: AtomicBool::new(false),
             errors: Limit::new("page errors", MAX_ERRORS),
             warnings: Limit::new("warnings about commands", MAX_WARNINGS),
         }
@@ -135,6 +153,14 @@ impl PageLog {
     fn ready(&self) {
         if !self.ready.swap(true, Ordering::Relaxed) {
             tracing::info!("page ready");
+        }
+    }
+
+    /// The first image of a page was made. Once per start, and without a word about
+    /// the document. `release/open-test.mjs` waits for this line.
+    fn document_ready(&self) {
+        if !self.document_ready.swap(true, Ordering::Relaxed) {
+            tracing::info!("document ready");
         }
     }
 
@@ -279,10 +305,305 @@ fn read_licences(dir: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// An error whose display form is only its name, perhaps with that of another such
+/// error, which says nothing about the document or a file. So it can be logged.
+trait NameOnly: Display {}
+
+impl NameOnly for DocumentError {}
+impl NameOnly for SaveError {}
+impl NameOnly for KeyError {}
+
+/// Logs the error.
+fn logged<T, E: NameOnly>(log: &PageLog, command: &str, result: Result<T, E>) -> Result<T, E> {
+    if let Err(error) = &result {
+        log.warning(&format!("{command} failed: {error}"));
+    }
+    result
+}
+
+/// Asks the person for a file and opens it. The page gets no path, not even of
+/// a file that can't be opened.
+#[tauri::command]
+pub(crate) async fn open_document<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<OpenOutcome, DocumentError> {
+    let result = pick_and_open(&app).await;
+    logged(&app.state::<PageLog>(), "open_document", result)
+}
+
+async fn pick_and_open<R: Runtime>(app: &AppHandle<R>) -> Result<OpenOutcome, DocumentError> {
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    if !documents.may_open()? {
+        return Ok(OpenOutcome::Unsaved);
+    }
+    let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
+    let handle = app.clone();
+    // On a thread of its own, because it waits for the person.
+    let picked = tauri::async_runtime::spawn_blocking(move || dialogs.pick_pdf(&handle)).await;
+    match picked {
+        Ok(Some(path)) => documents.open_file(&workers, path).await,
+        Ok(None) => Ok(OpenOutcome::Cancelled),
+        Err(_) => Err(DocumentError::Unreadable),
+    }
+}
+
+/// Opens a file that came from outside, by the token in the notice `Arrived`. The page
+/// never gets its path.
+#[tauri::command]
+pub(crate) async fn open_dropped<R: Runtime>(
+    app: AppHandle<R>,
+    token: String,
+) -> Result<OpenOutcome, DocumentError> {
+    let result = take_and_open(&app, token).await;
+    logged(&app.state::<PageLog>(), "open_dropped", result)
+}
+
+async fn take_and_open<R: Runtime>(
+    app: &AppHandle<R>,
+    token: String,
+) -> Result<OpenOutcome, DocumentError> {
+    let arrivals = app.state::<Arrivals>();
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    // Before the question about unsaved work: else the person could give it up for a
+    // file that can't be opened any more.
+    if !arrivals.knows(&token) {
+        return Ok(OpenOutcome::Gone);
+    }
+    if !documents.may_open()? {
+        return Ok(OpenOutcome::Unsaved);
+    }
+    // Out before the file is opened, so that two calls at once don't both open it.
+    let Some(path) = arrivals.take(&token) else {
+        return Ok(OpenOutcome::Gone);
+    };
+    let result = documents.open_file(&workers, path.clone()).await;
+    // Work or an update began while the file was prepared. As above, the page can try
+    // again after that.
+    if matches!(
+        result,
+        Ok(OpenOutcome::Unsaved) | Err(DocumentError::Updating)
+    ) {
+        arrivals.put_back(token, path);
+    }
+    result
+}
+
+/// None if no document is open. Not on the window's thread, because it copies
+/// every field.
+#[tauri::command(async)]
+pub(crate) fn document(documents: State<'_, Documents>) -> Option<View> {
+    documents.view()
+}
+
+/// The page as a PNG, in bytes and not as JSON. `document` is the ID in the view.
+#[tauri::command]
+pub(crate) async fn page_image(
+    documents: State<'_, Documents>,
+    workers: State<'_, Workers>,
+    log: State<'_, PageLog>,
+    document: u32,
+    page: u32,
+    width: u32,
+) -> Result<Response, DocumentError> {
+    let result = documents.page_image(&workers, document, page, width).await;
+    if result.is_ok() {
+        log.document_ready();
+    }
+    logged(&log, "page_image", result).map(Response::new)
+}
+
+/// `document` is the ID in the view. `values` is read here and not by Tauri,
+/// whose error would quote what the person typed.
+#[tauri::command(async)]
+pub(crate) fn set_values(
+    documents: State<'_, Documents>,
+    log: State<'_, PageLog>,
+    document: u32,
+    values: Value,
+) -> Result<(), DocumentError> {
+    let values: Option<Values> = serde_json::from_value(values).ok();
+    let result = documents.set_values(document, values);
+    logged(&log, "set_values", result)
+}
+
+#[tauri::command(async)]
+pub(crate) fn set_signature(
+    documents: State<'_, Documents>,
+    log: State<'_, PageLog>,
+    which: Which,
+    png: Vec<u8>,
+) -> Result<(), DocumentError> {
+    let result = documents.set_signature(which, png);
+    logged(&log, "set_signature", result)
+}
+
+/// Builds a copy, asks the person where to save it and writes it. The page gets
+/// no path. `document` is the ID in the view. With `seal`, the copy is sealed with
+/// the person's key, which `passphrase` opens. A call that doesn't say whether to seal
+/// is refused by Tauri, and must be: else a mistake would give a copy without a seal.
+#[tauri::command]
+pub(crate) async fn save_copy<R: Runtime>(
+    app: AppHandle<R>,
+    document: u32,
+    seal: bool,
+    passphrase: Option<Passphrase>,
+) -> Result<SaveOutcome, SaveError> {
+    let result = pick_and_save(&app, document, seal, passphrase).await;
+    logged(&app.state::<PageLog>(), "save_copy", result)
+}
+
+/// With `seal`, the copy is sealed. If there is no passphrase then, that is a wrong
+/// one, but the other reasons not to begin a copy come first.
+async fn pick_and_save<R: Runtime>(
+    app: &AppHandle<R>,
+    document: u32,
+    seal: bool,
+    passphrase: Option<Passphrase>,
+) -> Result<SaveOutcome, SaveError> {
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    // Dropped unused if the copy gets no seal.
+    let passphrase = passphrase.filter(|_| seal);
+    let unlock = seal.then(|| -> Unlock {
+        let handle = app.clone();
+        Box::new(move || {
+            // Never a copy without the seal that the person wanted.
+            let passphrase = passphrase.ok_or(KeyError::WrongPassphrase)?;
+            let keys = handle.state::<SealKeys>();
+            keys.unlock(&passphrase, OffsetDateTime::now_utc())
+        })
+    });
+    let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
+    let handle = app.clone();
+    let pick = move |name: String| dialogs.save_target(&handle, &name);
+    let handle = app.clone();
+    let is_key_file = move |target: &Path, found: Option<&Handle>| {
+        handle.state::<SealKeys>().is_own_file(target, found)
+    };
+    save::save_copy_unless(&documents, &workers, document, unlock, pick, is_key_file).await
+}
+
+/// Does this with the seal key on a thread of its own, because it takes long or
+/// waits for the person.
+async fn with_seal_key<R: Runtime, T: Send + 'static>(
+    app: &AppHandle<R>,
+    command: &str,
+    work: impl FnOnce(&AppHandle<R>, &SealKeys) -> Result<T, KeyError> + Send + 'static,
+) -> Result<T, KeyError> {
+    let handle = app.clone();
+    let work = move || work(&handle, &handle.state::<SealKeys>());
+    let result = tauri::async_runtime::spawn_blocking(work).await;
+    let result = result.unwrap_or(Err(KeyError::Io));
+    logged(&app.state::<PageLog>(), command, result)
+}
+
+/// None if there is no seal key.
+#[tauri::command]
+pub(crate) async fn seal_key<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Option<SealKeyInfo>, KeyError> {
+    with_seal_key(&app, "seal_key", |_, keys| keys.info()).await
+}
+
+/// Makes a seal key, which replaces the one that was there.
+#[tauri::command]
+pub(crate) async fn make_seal_key<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+    email: Option<String>,
+    passphrase: Passphrase,
+) -> Result<(), KeyError> {
+    with_seal_key(&app, "make_seal_key", move |_, keys| {
+        let now = OffsetDateTime::now_utc();
+        keys.make(&name, email.as_deref(), &passphrase, now)
+    })
+    .await
+}
+
+/// Asks the person for a file with a key, which replaces the one that was there.
+/// The page gets no path.
+#[tauri::command]
+pub(crate) async fn import_seal_key<R: Runtime>(
+    app: AppHandle<R>,
+    file_password: Passphrase,
+    passphrase: Passphrase,
+) -> Result<KeyOutcome, KeyError> {
+    with_seal_key(&app, "import_seal_key", move |app, keys| {
+        // Before the person looks for a file in vain.
+        passphrase.check_new()?;
+        let dialogs = app.state::<Arc<dyn Dialogs<R>>>();
+        let Some(file) = dialogs.pick_key(app) else {
+            return Ok(KeyOutcome::Cancelled);
+        };
+        let now = OffsetDateTime::now_utc();
+        keys.import(&file, &file_password, &passphrase, now)?;
+        Ok(KeyOutcome::Done)
+    })
+    .await
+}
+
+/// Asks the person where to put a copy of the key file. The page gets no path.
+#[tauri::command]
+pub(crate) async fn export_seal_key<R: Runtime>(app: AppHandle<R>) -> Result<KeyOutcome, KeyError> {
+    with_seal_key(&app, "export_seal_key", |app, keys| {
+        if !keys.has_key() {
+            return Ok(KeyOutcome::NoKey);
+        }
+        let dialogs = app.state::<Arc<dyn Dialogs<R>>>();
+        let Some(target) = dialogs.key_target(app, KEY_FILE) else {
+            return Ok(KeyOutcome::Cancelled);
+        };
+        // As for a copy, and in any spelling of the path.
+        let documents = app.state::<Documents>();
+        keys.export_unless(&target, |file| documents.is_open_file(file))?;
+        Ok(KeyOutcome::Done)
+    })
+    .await
+}
+
+/// The page asks the person before it calls this.
+#[tauri::command]
+pub(crate) async fn delete_seal_key<R: Runtime>(app: AppHandle<R>) -> Result<KeyOutcome, KeyError> {
+    with_seal_key(&app, "delete_seal_key", |_, keys| keys.delete()).await
+}
+
+/// Also ends the app if that is what the person wanted when the page asked
+/// about unsaved work.
+#[tauri::command(async)]
+pub(crate) fn close_document<R: Runtime>(
+    app: AppHandle<R>,
+    documents: State<'_, Documents>,
+    force: bool,
+) -> CloseOutcome {
+    let (outcome, end) = documents.close(force);
+    if end {
+        app.exit(0);
+    }
+    outcome
+}
+
+/// The page calls this once, after it is ready for notices. A second call
+/// replaces the first, as after the page is loaded again.
+#[tauri::command(async)]
+pub(crate) fn watch(
+    documents: State<'_, Documents>,
+    notices: State<'_, Notices>,
+    channel: Channel<Notice>,
+) {
+    notices.watch(channel, documents.is_close_asked());
+}
+
 #[cfg(test)]
 mod tests {
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
     use super::*;
+    use crate::document::tests::{id, one_page, saved};
     use crate::log;
+    use crate::test_pdfs::save_classic;
+    use crate::worker::tests::workers;
 
     #[test]
     fn page_errors_are_limited() {
@@ -329,6 +650,60 @@ mod tests {
         // Each has its own limit, so the warnings don't hide an error.
         page.error("an error");
         assert!(log::testing::take().ends_with("page error: an error\n"));
+    }
+
+    #[test]
+    fn document_ready_is_logged_once() {
+        log::testing::install();
+        log::testing::take();
+
+        let page = PageLog::default();
+        for _ in 0..50 {
+            page.document_ready();
+        }
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let end = " INFO signxline_desktop_lib::commands: document ready\n";
+        assert!(text.ends_with(end), "{text}");
+
+        // The other line is still to come.
+        page.ready();
+        assert!(log::testing::take().ends_with(": page ready\n"));
+    }
+
+    /// Here and not in `tests/security.rs`, whose log is that of all its apps.
+    #[tokio::test]
+    async fn only_an_image_makes_the_document_ready() {
+        log::testing::install();
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        app.manage(PageLog::default());
+        app.manage(Documents::default());
+        app.manage(workers());
+        let documents = app.state::<Documents>();
+        let (_dir, path) = saved(&save_classic(one_page()));
+        let result = documents.open_file(&app.state::<Workers>(), path).await;
+        assert_eq!(result, Ok(OpenOutcome::Opened));
+        let id = id(&documents);
+        log::testing::take();
+
+        let image = |document: u32, page: u32| {
+            page_image(app.state(), app.state(), app.state(), document, page, 100)
+        };
+        // A page that isn't there, and another document.
+        assert_eq!(image(id, 2).await.err(), Some(DocumentError::Refused));
+        let other = image(id + 1, 1).await.err();
+        assert_eq!(other, Some(DocumentError::NoDocument));
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let is_failure = |line: &str| line.contains(": page_image failed: ");
+        assert!(text.lines().all(is_failure), "{text}");
+
+        for _ in 0..2 {
+            assert!(image(id, 1).await.is_ok());
+        }
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.ends_with(": document ready\n"), "{text}");
     }
 
     #[test]

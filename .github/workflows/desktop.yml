@@ -21,6 +21,11 @@ on:
       - deny.toml
       # All workflows, also new ones, because a test reads them.
       - .github/workflows/**
+      # The app is built with these. Not for pull requests, which would wait for a Mac.
+      - crates/signxline-core/**
+      - crates/signxline-fonts/**
+      - crates/signxline-pdf/**
+      - crates/signxline-seal/**
 
 permissions:
   contents: read

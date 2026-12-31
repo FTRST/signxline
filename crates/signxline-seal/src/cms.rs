@@ -21,6 +21,7 @@ use x509_cert::serial_number::SerialNumber;
 use crate::SealError;
 
 /// `id-aa-signingCertificate` (RFC 2634 section 5.4).
+#[cfg(feature = "server")]
 pub(crate) const SIGNING_CERTIFICATE: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.12");
 /// `id-aa-signingCertificateV2` (RFC 5035 section 3).
@@ -223,6 +224,7 @@ impl Signature {
     }
 
     /// The signature value, which a timestamp is made for.
+    #[cfg(feature = "server")]
     pub fn value(&self) -> &[u8] {
         self.signer.signature.as_bytes()
     }

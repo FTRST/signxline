@@ -1,29 +1,28 @@
 // For the types of what only Vite can import, like the style sheet.
 /// <reference types="vite/client" />
 import { createApp } from "vue";
-import { logError, pageReady } from "./api";
+import { pageReady, report, reportError } from "./api";
 import App from "./App.vue";
 import "./style.css";
 
 // Before the app is mounted, so that an error while mounting is reported.
 window.addEventListener("error", (event) => {
-  void logError(event.error ?? event.message);
+  void reportError(event.error, "window error");
 });
 window.addEventListener("unhandledrejection", (event) => {
-  void logError(event.reason);
+  void reportError(event.reason, "unhandled rejection");
 });
 window.addEventListener("securitypolicyviolation", (event) => {
-  // What was blocked is a word like "inline", or an address, which isn't sent.
-  const blocked = /^[a-z-]+$/.test(event.blockedURI) ? event.blockedURI : "an address";
-  void logError(`content policy: ${event.effectiveDirective} blocked ${blocked}`);
+  // Not what was blocked, which can be an address.
+  void report(`csp ${event.effectiveDirective}`);
 });
 
 const app = createApp(App);
 // Vue catches the errors of components, so the listeners above don't see them.
 app.config.errorHandler = (error) => {
   console.error(error);
-  void logError(error);
+  void reportError(error, "component");
 };
 app.mount("#app");
 
-pageReady().catch(logError);
+pageReady().catch((reason) => reportError(reason, "page_ready"));

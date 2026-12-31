@@ -60,8 +60,14 @@ const FIELDS = [
   "Version",
 ];
 
+// The most for one call, in milliseconds. This only ends one that hangs.
+const TIMEOUT = 5 * 60_000;
+
 function dpkgDeb(...args) {
-  const { error, status, stderr } = spawnSync("dpkg-deb", args, { encoding: "utf8" });
+  const { error, status, stderr } = spawnSync("dpkg-deb", args, {
+    encoding: "utf8",
+    timeout: TIMEOUT,
+  });
   if (error !== undefined) {
     throw error;
   }

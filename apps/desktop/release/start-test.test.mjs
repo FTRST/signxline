@@ -479,6 +479,62 @@ test("command_sets_the_exit_code", onWindows, (t) => {
   assertUntouched();
 });
 
+test("app_gets_the_address_of_no_bus", { skip: !IS_LINUX }, (t) => {
+  const app = makeApp(
+    t,
+    `
+import { existsSync } from "node:fs";
+const address = process.env.DBUS_SESSION_BUS_ADDRESS;
+const socket = decodeURIComponent(address.replace("unix:path=", ""));
+const bus = { address, socket, isThere: existsSync(socket) };
+writeFileSync(join(app.dir, "bus.json"), JSON.stringify(bus));
+write("INFO", "page ready");
+stay();
+`,
+  );
+  const { env, assertUntouched } = makeCaller(app);
+  const DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/callers-bus";
+  const result = run({ ...env, DBUS_SESSION_BUS_ADDRESS }, makeExecutable(app));
+  assert.equal(result.stderr, "");
+  assert.equal(result.status, 0);
+  const bus = JSON.parse(readFileSync(join(app.dir, "bus.json"), "utf8"));
+  assert.ok(bus.address.startsWith("unix:path=/"), bus.address);
+  // In the folder that the command has made.
+  assert.ok(bus.socket.startsWith(join(env.TMPDIR, "start-test-")), bus.socket);
+  assert.equal(bus.isThere, false);
+  assertUntouched();
+});
+
+test("only_new_lines_are_given_to_what_comes_after_ready", async (t) => {
+  // The last line isn't finished.
+  const app = makeApp(
+    t,
+    `
+write("INFO", "new");
+appendFileSync(log, line("INFO", "page ready") + line("INFO", "half").trimEnd());
+stay();
+`,
+  );
+  writeOld(app, line("INFO", "old") + line("INFO", READY));
+  const { signal: stop } = new AbortController();
+  const calls = [];
+  const problems = await startTest({
+    executable: process.execPath,
+    args: [app.program],
+    logs: app.logs,
+    times: { ready: LONG, after: 300, end: LONG },
+    stop,
+    async whenReady(given) {
+      calls.push({ stop: given.stop, lines: given.readLines() });
+      return ["a problem"];
+    },
+  });
+  assert.deepEqual(problems, ["a problem"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].stop, stop);
+  assert.equal(`${calls[0].lines.join("\n")}\n`, line("INFO", "new") + line("INFO", READY));
+});
+
 test("command_without_a_temporary_folder_fails", { skip: !IS_LINUX }, (t) => {
   const app = makeApp(t, `write("INFO", "page ready"); stay();`);
   const { env, assertUntouched } = makeCaller(app);
