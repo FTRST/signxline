@@ -129,7 +129,7 @@ const text = (read: (s: Snapshot) => string, most = Infinity): Rule<Variant<Text
   target: () => "envelope", matches: (s, e) => read(s) === e.value,
   valid: e => [...e.value].length <= most, replaces: true,
 });
-const texts: Record<TextOp, (snapshot: Snapshot) => string> = { setSubject: s => s.subject, setMessage: s => s.message };
+const texts: Record<TextOp, (snapshot: Snapshot) => string> = { setBrand: s => s.brand?.id ?? "", setSubject: s => s.subject, setMessage: s => s.message };
 // What is switched off has no numbers.
 function plain(of: Notice): Notice {
   const none = { remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
@@ -141,6 +141,7 @@ const same = (f: FieldInfo, e: PlaceEdit) => f.ownerId === e.ownerId && f.docume
   && (["x", "y", "width", "height"] as const).every(k => f.box[k] === e.box[k]);
 const whole = (n: number) => Number.isInteger(n) && n >= 0 && n <= 3650;
 const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
+  setBrand: text(texts.setBrand),
   setSubject: text(texts.setSubject),
   setMessage: text(texts.setMessage, longest),
   notices: { target: () => "envelope", replaces: true,

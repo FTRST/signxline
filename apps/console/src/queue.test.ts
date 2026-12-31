@@ -439,3 +439,34 @@ for (const changed of ["delivery", "check", "neither"]) {
     expect(work("a")!.state).toBe(changed === "neither" ? "saved" : "conflict");
   });
 }
+
+it("coalesces brand choices and recognises the same choice after a conflict", async () => {
+  const brand = { id: "blue", name: "Blue" };
+  fetch.mockResolvedValueOnce(no(412)).mockResolvedValueOnce(ok(snap("2", "", { brand })));
+  enqueue("a", [{ op: "setBrand", value: "red" }]);
+  enqueue("a", [{ op: "setBrand", value: brand.id }]);
+  expect(local(work("a")!, "setBrand")).toBe("blue");
+  await flush("a");
+  expect(JSON.parse(writes()[0].body).edits).toEqual([{ op: "setBrand", value: "blue" }]);
+  expect(work("a")!.state).toBe("saved");
+  expect(work("a")!.base?.brand).toEqual(brand);
+});
+
+it("labels the draft brand separately and honours the lock and message rights", async () => {
+  const Draft = (await import("./Draft.vue")).default;
+  const brand = { id: "blue", name: "Blue" };
+  track(snap("2", "", { brand, brands: [brand], brandLock: true }));
+  const root = document.createElement("div");
+  const app = createApp(Draft, { work: work("a")! });
+  app.mount(root);
+  try {
+    expect(root.querySelector("label[for=draft-brand]")?.textContent).toBe("Brand");
+    const select = root.querySelector<HTMLSelectElement>("#draft-brand")!;
+    expect(select.disabled).toBe(true);
+    expect(select.value).toBe("blue");
+    expect(select.options.length).toBe(1);
+    work("a")!.base!.rights = ["save"];
+    await (await import("vue")).nextTick();
+    expect(root.querySelector("#draft-brand")).toBeNull();
+  } finally { app.unmount(); }
+});

@@ -216,6 +216,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
 <template>
   <section ref="root">
     <h3 ref="heading" tabindex="-1">{{ proposal ? button : words.title }}</h3>
+    <p v-if="!proposal && base && allowed(base.rights, 'messages')">Brand · <bdi>{{ base.brand ? visible(base.brand.name) : "None (signxline)" }}</bdi></p>
     <Banner v-if="shown" :visit="shown" />
     <p v-if="!proposal">{{ words.nothing }}</p>
     <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ proposal && proposal.action !== "correct" && proposal.action !== "void" ? words.cancel : words.back }}</button>

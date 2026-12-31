@@ -4042,6 +4042,11 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   deleted. Any member reads them, since a sender picks one. Admins write, and
   only while `canSelfBrandSign` or `canSelfBrandSend` is on. An account has at
   most 100 brands, and names differ by more than case.
+- The sending console offers the draft's brand wherever the sender can edit
+  the subject. An empty ID leaves the draft unchanged, so a sender can switch
+  brands but cannot clear one. Admins can manage names, colours, logos and
+  defaults outside visits. A change to the brand or either default makes an
+  earlier copy stale. Landing pages, links and languages stay with the API.
 - **Not offered:** Resource files, brand export and brands for user groups are
   `NOT_IMPLEMENTED_IN_THIS_RELEASE`. Resource files replace DocuSign's own
   texts, which signxline doesn't have. `emailContent` is refused unless empty.

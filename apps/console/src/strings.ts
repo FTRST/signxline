@@ -2,7 +2,7 @@ import type { Notice } from "./api";
 
 const numbers = new Intl.NumberFormat();
 
-export const labels = { setSubject: "Subject", setMessage: "Message", addFile: "Added file",
+export const labels = { setBrand: "Brand", setSubject: "Subject", setMessage: "Message", addFile: "Added file",
   orderFiles: "Order of the files", replaceFile: "Replaced file", removeFile: "Removed file",
   person: "Person", removePerson: "Removed person", notices: "Reminders and deadline", place: "Field",
   properties: "Settings of a field", duplicate: "Copied field", delete: "Deleted field" };

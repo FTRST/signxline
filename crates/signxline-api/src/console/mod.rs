@@ -1,6 +1,7 @@
 //! Same-origin operations with browser credentials.
 mod actions;
 mod assets;
+mod brands;
 #[cfg(test)]
 mod denied_cells;
 mod dependencies;
@@ -43,6 +44,7 @@ use time::OffsetDateTime;
 
 pub fn console_router(state: Arc<ApiState>) -> Router {
     Router::new()
+        .merge(brands::routes())
         .route("/console/", get(assets::page))
         .route("/console/assets/{name}", get(assets::file))
         .route(
@@ -230,6 +232,7 @@ async fn dispatch(
     let mut refreshed = false;
     let mut retry_list = op == Operation::List;
     let mut staged = None;
+    let mut staged_logo = None;
     let mut hashes = None;
     let mut image: Option<Response> = None;
     let mut losses = 0;
@@ -237,6 +240,7 @@ async fn dispatch(
     let mut reviewed: Option<review::Review> = None;
     let mut tried: Option<ApiError> = None;
     loop {
+        let mut logo = None;
         let mut store_file = None;
         let mut record = op.records_success();
         let mut pending = None;
@@ -290,7 +294,10 @@ async fn dispatch(
                 door,
                 now,
                 match op {
-                    Operation::Switch(c) => Some(c.account_id),
+                    Operation::Switch(c) => Some(console::AccountLock::Switch(c.account_id)),
+                    Operation::Brands(a) if a.writes() && !before_body => {
+                        Some(console::AccountLock::Change)
+                    }
                     _ => None,
                 },
             )
@@ -455,6 +462,17 @@ async fn dispatch(
                 Operation::Finish(finish) => {
                     Json(visit::finish(&mut ctx, finish).await?).into_response()
                 }
+                Operation::Brands(action) => {
+                    match brands::handle(&mut ctx, action, destination, &bytes, staged_logo.take())
+                        .await?
+                    {
+                        brands::Reply::Done(r) => r,
+                        task => {
+                            logo = Some(task);
+                            return Ok(None);
+                        }
+                    }
+                }
                 Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
                 Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
                 Operation::List => {
@@ -512,6 +530,33 @@ async fn dispatch(
                         Err(error) => return Ok(error.into_response()),
                     };
                     continue;
+                }
+                // Blob storage can be slow. A second pass checks the grant and revision again.
+                if let Some(task) = logo {
+                    tx.rollback().await.map_err(store_error)?;
+                    match task {
+                        brands::Reply::Store(account, mime) => {
+                            staged_logo = Some(
+                                state
+                                    .blobs
+                                    .put(&account, mime, &bytes)
+                                    .await
+                                    .map_err(|e| ApiError::internal("store logo", &e))?,
+                            );
+                            continue;
+                        }
+                        brands::Reply::Read(account, meta) => {
+                            let data = state
+                                .blobs
+                                .get(&account, &meta)
+                                .await
+                                .map_err(|e| ApiError::internal("read logo", &e))?;
+                            return Ok(
+                                ([("content-type", meta.content_type)], data).into_response()
+                            );
+                        }
+                        brands::Reply::Done(_) => return Err(ApiError::Internal),
+                    }
                 }
                 if let Some(place) = store_file {
                     tx.commit_for(held.ok_or(ApiError::Internal)?)

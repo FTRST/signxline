@@ -137,16 +137,25 @@ pub fn deleted_cookies(dev_http: bool) -> [HeaderValue; 2] {
     ]
 }
 
+pub enum AccountLock {
+    Switch(signxline_core::AccountId),
+    Change,
+}
+
 pub async fn checked_grant(
     tx: &mut dyn Tx,
     secret: &Secret,
     now: OffsetDateTime,
-    switch: Option<signxline_core::AccountId>,
+    requested: Option<AccountLock>,
 ) -> Result<Option<(ConsoleGrant, Option<signxline_store::RightsLock>)>, StoreError> {
     let hash = random::hash(secret.expose());
     // Discover both accounts before locking the login, then verify the grant.
     let Some(candidate) = tx.console_grant(hash, now, false).await? else {
         return Ok(None);
+    };
+    let switch = match requested {
+        Some(AccountLock::Switch(id)) => Some(id),
+        _ => None,
     };
     let binding = candidate.session_hash;
     let mut accounts: Vec<_> = candidate.account_id.into_iter().collect();
@@ -163,8 +172,13 @@ pub async fn checked_grant(
     accounts.dedup();
     let mut destination = None;
     for id in accounts {
-        let lock = tx.share_rights(id).await?;
-        if Some(id) == switch {
+        let change = matches!(requested, Some(AccountLock::Change));
+        let lock = if change {
+            tx.change_rights(id).await?
+        } else {
+            tx.share_rights(id).await?
+        };
+        if change || Some(id) == switch {
             destination = Some(lock);
         }
     }

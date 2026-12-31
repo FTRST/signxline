@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { allowed } from "./rights";
-import { onMounted, onUnmounted, ref } from "vue";
+import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { accept, cancelSaves, clearSession, finish, logout, LostSession, probe, session, step, switchAccount, type Session } from "./api";
 import { dirty, flushAll, keep } from "./queue";
 import { localInstant, zone } from "./display";
@@ -13,6 +13,13 @@ import SessionBar from "./Session.vue";
 import List from "./List.vue";
 import { en } from "./strings";
 
+import Brands from "./Brands.vue";
+const managing = ref("");
+async function closeBrands() {
+  managing.value = "";
+  await nextTick();
+  document.getElementById("manage")?.focus();
+}
 const identity = ref<Session>();
 const failed = ref(false);
 const unavailable = ref(false);
@@ -308,7 +315,11 @@ onUnmounted(() => {
       </template>
     </div>
     <div :inert="moving">
-    <List v-if="identity?.account && allowed(identity.rights, 'list')" :can-create="allowed(identity.rights, 'create')" :key="identity.scope"
+    <template v-if="identity && !shown && identity.rights.includes('brands')">
+      <a v-if="managing !== identity.scope" id="manage" href="#brands" @click.prevent="managing = identity.scope">Manage brands</a>
+      <Brands v-else :key="identity.scope" @lost="lost" @close="closeBrands" />
+    </template>
+    <List v-if="identity?.account && allowed(identity.rights, 'list') && (managing !== identity.scope || !identity.rights.includes('brands'))" :can-create="allowed(identity.rights, 'create')" :key="identity.scope"
       :start="first" :returns="returns()" @left="left" @lost="lost" />
     <Progress v-else-if="identity && shown?.targetId" :id="shown.targetId" :key="identity.step" @lost="lost" />
     </div>

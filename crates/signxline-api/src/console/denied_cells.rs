@@ -219,6 +219,9 @@ fn cell(entry: Entry, fresh: &Fresh, name: &str, expected: bool) {
         _ => {
             let input = match name {
                 "messages" => {
+                    let brand: super::edit::Edit =
+                        serde_json::from_value(json!({"op":"setBrand","value":"a"})).unwrap();
+                    assert_eq!(entry.require(brand.right()).is_ok(), expected);
                     change.email_subject = Some("new".into());
                     json!({"op":"setSubject","value":"new"})
                 }

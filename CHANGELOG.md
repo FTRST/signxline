@@ -62,6 +62,7 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- In the console, admins can manage brands and senders can choose a draft’s brand.
 - Senders can set text delivery and phone checks in console drafts.
 - For those who run signxline for others, see [the guide](docs/hosting.md):
   people can sign up by themselves, accounts can have limits for envelopes,

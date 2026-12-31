@@ -69,6 +69,15 @@ function store() {
   <form @submit.prevent="store">
     <template v-if="work.base && allowed(work.base.rights, 'messages')">
     <h3>{{ words.title }}</h3>
+    <template v-if="work.base.brands?.length || work.base.brand">
+      <label for="draft-brand">{{ labels.setBrand }}</label>
+      <select id="draft-brand" :disabled="work.base.brandLock" :value="local(work, 'setBrand')"
+        @change="edit('setBrand', $event); store()">
+        <option v-if="!work.base.brand" value="" :disabled="!!local(work, 'setBrand')">None (signxline)</option>
+        <option v-for="b in work.base.brands" :key="b.id" :value="b.id">{{ visible(b.name) }}</option>
+      </select>
+      <p v-if="work.base.brandLock">This brand is locked.</p>
+    </template>
     <label>{{ labels.setSubject }}
       <input name="subject" autocomplete="off" :value="local(work, 'setSubject')"
         @input="edit('setSubject', $event)" @blur="store" />

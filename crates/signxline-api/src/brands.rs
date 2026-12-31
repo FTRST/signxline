@@ -23,7 +23,7 @@ use signxline_core::{AccountId, logo};
 use signxline_store::{Brand, BrandDefaults, BrandId, BrandKind, LandingPage, Link, Logo};
 use std::sync::Arc;
 
-const TYPES: [&str; 3] = ["primary", "secondary", "email"];
+pub(crate) const TYPES: [&str; 3] = ["primary", "secondary", "email"];
 fn flag(v: &Value) -> Result<bool, ApiError> {
     match v {
         Value::Bool(b) => Ok(*b),
@@ -292,18 +292,7 @@ pub(crate) async fn handle(
                 )
                     .into_response());
             }
-            b.logos[slot] = match new_logo {
-                Some(meta) => {
-                    tx.insert_blob_meta(&meta).await.map_err(store_error)?;
-                    Some(Logo {
-                        blob: meta.id,
-                        content_type: meta.content_type,
-                    })
-                }
-                None => None,
-            };
-            b.modified_at = at;
-            tx.save_brand(&lock, &b).await.map_err(store_error)?;
+            save_logo(&mut *tx, &lock, &mut b, slot, new_logo, at).await?;
             tx.commit().await.map_err(store_error)?;
             return Ok(status.into_response());
         }
@@ -344,32 +333,7 @@ pub(crate) async fn handle(
                     .map_err(store_error)?
                     .ok_or(Missing)?
             };
-            edit(&mut b, &v)?;
-            b.modified_at = at;
-            let brands = tx.brands(account).await.map_err(store_error)?;
-            let name = b.name.to_lowercase();
-            if op == BrandsPostBrands && brands.len() >= 100
-                || brands
-                    .iter()
-                    .any(|other| other.id != b.id && other.name.to_lowercase() == name)
-            {
-                return Err(Invalid);
-            }
-            tx.save_brand(&lock, &b).await.map_err(store_error)?;
-            let d = tx.brand_defaults(account).await.map_err(store_error)?;
-            for (key, kind, current) in [
-                ("isSigningDefault", BrandKind::Signing, d.signing),
-                ("isSendingDefault", BrandKind::Sending, d.sending),
-            ] {
-                if let Some(x) = v.get(key) {
-                    let on = flag(x)?;
-                    if on || current == Some(b.id) {
-                        tx.set_brand_default(&lock, kind, on.then_some(b.id))
-                            .await
-                            .map_err(store_error)?;
-                    }
-                }
-            }
+            save(&mut *tx, &lock, &mut b, &v, at, op == BrandsPostBrands).await?;
             vec![b]
         }
         BrandGetBrand => vec![
@@ -456,6 +420,67 @@ pub(crate) async fn validate(
         .ok_or_else(invalid_brand)?;
     Ok(())
 }
+
+pub(crate) async fn save(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    b: &mut Brand,
+    v: &Value,
+    at: time::OffsetDateTime,
+    creating: bool,
+) -> Result<(), ApiError> {
+    let account = lock.account();
+    edit(b, v)?;
+    b.modified_at = at;
+    let brands = tx.brands(account).await.map_err(store_error)?;
+    let name = b.name.to_lowercase();
+    if creating && brands.len() >= 100
+        || brands
+            .iter()
+            .any(|other| other.id != b.id && other.name.to_lowercase() == name)
+    {
+        return Err(Invalid);
+    }
+    tx.save_brand(lock, b).await.map_err(store_error)?;
+    let d = tx.brand_defaults(account).await.map_err(store_error)?;
+    for (key, kind, current) in [
+        ("isSigningDefault", BrandKind::Signing, d.signing),
+        ("isSendingDefault", BrandKind::Sending, d.sending),
+    ] {
+        if let Some(x) = v.get(key) {
+            let on = flag(x)?;
+            if on || current == Some(b.id) {
+                tx.set_brand_default(lock, kind, on.then_some(b.id))
+                    .await
+                    .map_err(store_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) async fn save_logo(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    b: &mut Brand,
+    slot: usize,
+    new_logo: Option<signxline_store::BlobMeta>,
+    at: time::OffsetDateTime,
+) -> Result<(), ApiError> {
+    b.logos[slot] = match new_logo {
+        Some(meta) => {
+            tx.insert_blob_meta(&meta).await.map_err(store_error)?;
+            Some(Logo {
+                blob: meta.id,
+                content_type: meta.content_type,
+            })
+        }
+        None => None,
+    };
+    b.modified_at = at;
+    tx.save_brand(lock, b).await.map_err(store_error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod selection {
     use super::*;
