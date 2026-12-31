@@ -19,6 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { checkConfigs, checkFolder, mergeConfigs } from "./check-config.mjs";
+import { LOG, waitFor } from "./lib/app.mjs";
 import { makeSigner } from "./lib/test-signer.mjs";
 import { releaseFiles } from "./manifest.mjs";
 import {
@@ -41,6 +42,7 @@ import {
   OLD,
   plainVersion,
   plistVersion,
+  runCase,
   startServer,
   stopAfter,
   testConfig,
@@ -704,6 +706,128 @@ test("signal_stops_the_test_before_the_limit", async () => {
   await sleep(100);
   assert.equal(stop.reason, "SIGINT");
   assert.deepEqual(calls, []);
+});
+
+test("stopped_case_keeps_its_problems_and_the_log", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "update-test-"));
+  try {
+    const stop = new AbortController();
+    const data = join(dir, "data");
+    const platform = {
+      kind: "exe",
+      executable: join(dir, "app"),
+      env: process.env,
+      folders: [join(dir, "app")],
+      listProcesses: () => "",
+      install() {
+        mkdirSync(join(data, "logs"), { recursive: true });
+        writeFileSync(join(data, "logs", LOG), "a line\n");
+        stop.abort("the limit of 30 min");
+        throw new Error("the installer takes too long");
+      },
+    };
+    const home = join(dir, "home");
+    const server = { serve: () => ["GET /latest.json"] };
+    const folders = { home, temp: join(home, "temp"), data };
+    const result = await runCase(
+      { ...folders, platform, offers: {}, server, stop: stop.signal },
+      { offer: "good" },
+    );
+    assert.deepEqual(result, {
+      problems: ["stopped", "the installer takes too long"],
+      log: "a line\n",
+      requests: ["GET /latest.json"],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Runs a case with a shell script as the app. It writes a line to the log and then runs
+// `then`. The case is stopped when `isReady` says so, which gets the process of the app.
+async function stopStartedCase(t, expected, then, isReady) {
+  const dir = folder(t);
+  const data = join(dir, "data");
+  const logs = join(data, "logs");
+  const started = join(dir, "started");
+  const executable = join(dir, "app");
+  const stop = new AbortController();
+  let reads = 0;
+  const platform = {
+    kind: "deb",
+    executable,
+    env: { ...process.env, LOGS: logs, LOG: join(logs, LOG), STARTED: started },
+    install() {
+      const lines = [
+        "#!/bin/sh",
+        `# ${MARKER}`,
+        'mkdir -p "$LOGS"',
+        'echo "a line" > "$LOG"',
+        'echo "$$" > "$STARTED"',
+        then,
+      ];
+      writeFileSync(executable, `${lines.join("\n")}\n`, { mode: 0o755 });
+    },
+    readVersion() {
+      reads += 1;
+      return OLD;
+    },
+  };
+  const home = join(dir, "home");
+  const offers = { good: { path: "/file", data: "", signature: "", manifest: "" } };
+  const server = { serve: () => [] };
+  const folders = { home, temp: join(home, "temp"), data };
+  const running = runCase({ ...folders, platform, offers, server, stop: stop.signal }, expected);
+  let isOver = false;
+  const noteEnd = () => {
+    isOver = true;
+  };
+  running.then(noteEnd, noteEnd);
+  const readPid = () => {
+    const text = existsSync(started) ? readFileSync(started, "utf8") : "";
+    return text.endsWith("\n") ? Number(text) : null;
+  };
+  // Only a broken test waits that long.
+  const isInTime = await waitFor(
+    () => isOver || (readPid() !== null && isReady(readPid())),
+    60_000,
+  );
+  const isStopped = isInTime && !isOver;
+  stop.abort("the limit of 30 min");
+  const result = await running;
+  assert.ok(isStopped, `the app wasn't ready before the case ended: ${JSON.stringify(result)}`);
+  return { ...result, reads };
+}
+
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Any other error says nothing about its end.
+    return error.code !== "ESRCH";
+  }
+}
+
+const notOnWindows = { skip: process.platform === "win32" };
+
+test("stop_after_the_start_is_no_fault_of_the_app", notOnWindows, async (t) => {
+  for (const expected of [CASES.good, { ...CASES.changed, offer: "good" }]) {
+    const result = await stopStartedCase(t, expected, "exec sleep 600", isRunning);
+    // The version was read before the start, and not again.
+    assert.deepEqual(result, { problems: ["stopped"], log: "a line\n", requests: [], reads: 1 });
+  }
+});
+
+test("app_that_ended_before_the_stop_is_reported", notOnWindows, async (t) => {
+  const isGone = (pid) => !isRunning(pid);
+  const others = { log: "a line\n", requests: [], reads: 1 };
+  const good = await stopStartedCase(t, CASES.good, "exit 3", isGone);
+  assert.deepEqual(good, { problems: ["stopped", "the old app ended with exit code 3"], ...others });
+  const refused = { ...CASES.changed, offer: "good" };
+  const bad = await stopStartedCase(t, refused, "exit 0", isGone);
+  const problems = ["stopped", "the app ended by itself, with exit code 0"];
+  assert.deepEqual(bad, { problems, ...others });
 });
 
 test("machine_is_described", () => {

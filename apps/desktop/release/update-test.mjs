@@ -21,7 +21,7 @@
 // Everything else is removed at the end, also after a failure. With UPDATE_TEST_KEEP=1 the
 // temporary folder stays, with what the last case left in it.
 //
-// On GitHub, it stops by itself after 35 minutes and says what was running. A job that
+// On GitHub, it stops by itself after 30 minutes and says what was running. A job that
 // reaches its own limit can end without a log.
 
 import { spawnSync } from "node:child_process";
@@ -93,9 +93,9 @@ const TIMES = {
   // while a process of the web view still has a file open.
   uninstall: 60_000,
   remove: 30_000,
-  // On GitHub only, for everything but the cleaning up. The job ends after 60 minutes,
-  // and this takes less than 20 there.
-  all: 35 * 60_000,
+  // On GitHub only, for everything but the cleaning up. This takes less than 20 there. The
+  // job ends after 60 minutes. A program that hangs can use up most of what is left then.
+  all: 30 * 60_000,
   // Until a list of the processes is there.
   list: 60_000,
 };
@@ -914,8 +914,13 @@ async function watchUpdate({ app, readLog, expected, stop }) {
   );
   await waitFor(() => stop.aborted, TIMES.after);
   const problems = isOver ? [] : [`the update isn't over after ${TIMES.update / 1000} s`];
-  if (expected.installs && app.ended !== "exit code 0") {
-    problems.push(`the old app ${app.ended === null ? "still runs" : `ended with ${app.ended}`}`);
+  // After a stop, nobody has waited for its end. A stop is noticed up to 0.1 s late, so an
+  // app that ended in that time is reported too.
+  if (expected.installs && app.ended === null && !stop.aborted) {
+    problems.push("the old app still runs");
+  }
+  if (expected.installs && app.ended !== null && app.ended !== "exit code 0") {
+    problems.push(`the old app ended with ${app.ended}`);
   }
   if (!expected.installs && app.ended !== null) {
     problems.push(`the app ended by itself, with ${app.ended}`);
@@ -924,7 +929,7 @@ async function watchUpdate({ app, readLog, expected, stop }) {
 }
 
 // Returns the problems, the app's log and the requests that came to the server.
-async function runCase({ platform, offers, home, temp, data, server, stop }, expected) {
+export async function runCase({ platform, offers, home, temp, data, server, stop }, expected) {
   const offer = offers[expected.offer];
   const { executable, env } = platform;
   const logs = join(data, "logs");
@@ -965,7 +970,10 @@ async function runCase({ platform, offers, home, temp, data, server, stop }, exp
       const second = await startTest({ executable, logs, env, stop });
       problems.push(...second.map((problem) => `second start: ${problem}`));
     }
-    problems.push(...judgeInstalled(before, readInstalled(platform), expected));
+    // A stop can come before the new version is there, or while it is written.
+    if (!stop.aborted) {
+      problems.push(...judgeInstalled(before, readInstalled(platform), expected));
+    }
   } catch (error) {
     problems.push(error.message);
   }
@@ -977,12 +985,13 @@ async function runCase({ platform, offers, home, temp, data, server, stop }, exp
 
   const requests = server.serve({});
   const log = attempt(problems, LOG, readLog) ?? "";
-  if (wasStarted) {
+  // After a stop, what is missing there says nothing about the app.
+  if (wasStarted && !stop.aborted) {
     const paths = ["/latest.json", ...(expected.downloads ? [offer.path] : [])];
     problems.push(...judgeLog(log, expected), ...judgeRequests(requests, paths));
   }
-  // What is missing then says nothing about the app.
-  return { problems: stop.aborted ? ["stopped"] : problems, log, requests };
+  // The others can say what hung, or come from the stop itself.
+  return { problems: stop.aborted ? ["stopped", ...problems] : problems, log, requests };
 }
 
 // Runs all cases, also after one that failed. Returns the names of those that did.
