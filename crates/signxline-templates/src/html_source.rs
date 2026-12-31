@@ -13,8 +13,9 @@ use html5ever::{Attribute, QualName, ns, parse_document};
 use serde::{Deserialize, Serialize};
 use signxline_core::tabs::TabInput;
 use std::borrow::Cow;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// The limits of spec §4.2, the template format's numbers.
 /// The largest source read, in bytes (spec §4.2).
@@ -676,20 +677,73 @@ fn non_empty(blocks: Vec<FilledBlock>) -> Vec<FilledBlock> {
 
 // ------------------------------------------------------------ the flow
 
+/// The inline elements and text bytes built so far, in every flow of a
+/// reading, so that the reader stops at the first one past a limit
+/// instead of building the whole document first (#125).
+#[derive(Default)]
+struct Budget {
+    inlines: Cell<usize>,
+    bytes: Cell<usize>,
+    /// A limit was passed by elements that can't be removed any more: the
+    /// reader stops.
+    over_inlines: Cell<bool>,
+    over_bytes: Cell<bool>,
+    /// The most inline elements held at once, for the tests.
+    #[cfg(test)]
+    peak: Cell<usize>,
+}
+
+impl Budget {
+    fn over(&self) -> bool {
+        self.over_inlines.get() || self.over_bytes.get()
+    }
+
+    fn add(&self, inlines: usize, bytes: usize) {
+        self.inlines.set(self.inlines.get() + inlines);
+        self.bytes.set(self.bytes.get() + bytes);
+        #[cfg(test)]
+        self.peak.set(self.peak.get().max(self.inlines.get()));
+    }
+
+    fn remove(&self, inlines: usize, bytes: usize) {
+        self.inlines.set(self.inlines.get() - inlines);
+        self.bytes.set(self.bytes.get() - bytes);
+    }
+}
+
 /// Blocks being built, with the inline run not yet made a paragraph.
 struct Flow {
     blocks: Vec<FilledBlock>,
     inline: Vec<FilledInline>,
     /// The last thing written was white space, or nothing yet.
     space: bool,
+    budget: Rc<Budget>,
+    /// A heading's line: its breaks at the start and end are dropped.
+    heading: bool,
+    /// The run's leading and trailing hard breaks.
+    lead: usize,
+    tail: usize,
+    /// `tail` before the run's last element, when that is a text.
+    tail_before: usize,
+    /// The spaces at the end of the run's last text, and whether that text
+    /// is nothing else: `trim_end` drops them.
+    tail_spaces: usize,
+    blank: bool,
 }
 
 impl Flow {
-    fn new() -> Self {
+    fn new(budget: &Rc<Budget>, heading: bool) -> Self {
         Self {
             blocks: Vec::new(),
             inline: Vec::new(),
             space: true,
+            budget: budget.clone(),
+            heading,
+            lead: 0,
+            tail: 0,
+            tail_before: 0,
+            tail_spaces: 0,
+            blank: false,
         }
     }
 
@@ -698,8 +752,11 @@ impl Flow {
     fn text(&mut self, text: &str, marks: &Marks, pre: bool) {
         if pre {
             for (i, line) in text.split('\n').enumerate() {
+                if self.budget.over() {
+                    break;
+                }
                 if i > 0 {
-                    self.inline.push(FilledInline::HardBreak);
+                    self.push_break();
                 }
                 self.push_text(line.trim_end_matches('\r'), marks);
             }
@@ -722,9 +779,11 @@ impl Flow {
     }
 
     fn push_text(&mut self, text: &str, marks: &Marks) {
-        if text.is_empty() {
+        if text.is_empty() || self.budget.over() {
             return;
         }
+        let trailing = text.len() - text.trim_end_matches(' ').len();
+        self.budget.add(0, text.len());
         if let Some(FilledInline::Text {
             text: last,
             marks: m,
@@ -732,22 +791,86 @@ impl Flow {
             && m == marks
         {
             last.push_str(text);
-            return;
+            if trailing == text.len() {
+                self.tail_spaces += trailing;
+            } else {
+                self.tail_spaces = trailing;
+                self.blank = false;
+            }
+            return self.check();
         }
         self.inline.push(FilledInline::Text {
             text: text.to_owned(),
             marks: marks.clone(),
         });
+        self.budget.add(1, 0);
+        self.tail_before = self.tail;
+        self.tail = 0;
+        self.tail_spaces = trailing;
+        self.blank = trailing == text.len();
+        self.check()
     }
 
     fn spot(&mut self, spot: Spot) {
+        if self.budget.over() {
+            return;
+        }
         self.inline.push(FilledInline::Spot { attrs: spot });
+        self.budget.add(1, 0);
         self.space = false;
+        self.not_text();
+        self.tail = 0;
+        self.check()
+    }
+
+    fn push_break(&mut self) {
+        if self.budget.over() {
+            return;
+        }
+        if self.lead == self.inline.len() {
+            self.lead += 1;
+        }
+        self.inline.push(FilledInline::HardBreak);
+        self.budget.add(1, 0);
+        self.not_text();
+        self.tail += 1;
+        self.check()
+    }
+
+    fn not_text(&mut self) {
+        self.tail_spaces = 0;
+        self.blank = false;
+    }
+
+    /// The elements and bytes built so far that may still be removed: the
+    /// spaces `trim_end` drops, and a heading's outer breaks.
+    fn removable(&self) -> (usize, usize) {
+        let blank = usize::from(self.blank);
+        let breaks = if !self.heading {
+            0
+        } else if blank == 1 {
+            self.lead.min(self.inline.len() - 1) + self.tail_before
+        } else {
+            self.lead + self.tail
+        };
+        ((blank + breaks).min(self.inline.len()), self.tail_spaces)
+    }
+
+    /// Stop at the first element or byte past a limit that can't be
+    /// removed again, so that no document accepted before is refused.
+    fn check(&self) {
+        let (inlines, bytes) = self.removable();
+        if self.budget.inlines.get() - inlines > MAX_INLINES {
+            self.budget.over_inlines.set(true)
+        }
+        if self.budget.bytes.get() - bytes > MAX_TEXT {
+            self.budget.over_bytes.set(true)
+        }
     }
 
     fn hard_break(&mut self) {
         self.trim_end();
-        self.inline.push(FilledInline::HardBreak);
+        self.push_break();
         self.space = true;
     }
 
@@ -761,10 +884,15 @@ impl Flow {
     fn trim_end(&mut self) {
         if let Some(FilledInline::Text { text, .. }) = self.inline.last_mut() {
             let len = text.trim_end_matches(' ').len();
+            self.budget.remove(0, text.len() - len);
             text.truncate(len);
             if text.is_empty() {
                 self.inline.pop();
+                self.budget.remove(1, 0);
+                self.tail = self.tail_before;
             }
+            // What is now last stays: one trim follows each push.
+            self.not_text();
         }
     }
 
@@ -772,6 +900,8 @@ impl Flow {
     fn take_inline(&mut self) -> Vec<FilledInline> {
         self.trim_end();
         self.space = true;
+        self.lead = 0;
+        self.tail = 0;
         std::mem::take(&mut self.inline)
     }
 
@@ -933,7 +1063,8 @@ fn declarations(style: &str) -> Option<Vec<String>> {
 }
 
 /// Drop hard breaks at the ends of a heading's lines.
-fn trim_breaks(mut content: Vec<FilledInline>) -> Vec<FilledInline> {
+fn trim_breaks(mut content: Vec<FilledInline>, budget: &Budget) -> Vec<FilledInline> {
+    let before = content.len();
     while matches!(content.last(), Some(FilledInline::HardBreak)) {
         content.pop();
     }
@@ -942,7 +1073,39 @@ fn trim_breaks(mut content: Vec<FilledInline>) -> Vec<FilledInline> {
         .take_while(|i| matches!(i, FilledInline::HardBreak))
         .count();
     content.drain(..lead);
+    budget.remove(before - content.len(), 0);
     content
+}
+
+/// The inline elements and text bytes in `body`.
+fn counted(body: &[FilledBlock]) -> (usize, usize) {
+    let (mut inlines, mut bytes) = (0usize, 0usize);
+    let mut stack = vec![body];
+    while let Some(blocks) = stack.pop() {
+        for b in blocks {
+            use Block::*;
+            match b {
+                Heading { content, .. } | Paragraph { content, .. } => {
+                    for i in content {
+                        inlines += 1;
+                        if let FilledInline::Text { text, .. } = i {
+                            bytes += text.len()
+                        }
+                    }
+                }
+                BulletList { content }
+                | OrderedList { content, .. }
+                | ListItem { content }
+                | Table { content }
+                | TableRow { content }
+                | TableHeader { content, .. }
+                | TableCell { content, .. }
+                | KeepTogether { content } => stack.push(content),
+                PageBreak | HorizontalRule => (),
+            }
+        }
+    }
+    (inlines, bytes)
 }
 
 // ------------------------------------------------------------ the reader
@@ -966,6 +1129,7 @@ struct Reader<'a> {
     roles: Vec<Role>,
     generated: BTreeMap<&'static str, usize>,
     spots: usize,
+    budget: Rc<Budget>,
 }
 
 /// Read an HTML source into the resolved document and its tabs. Every
@@ -975,6 +1139,17 @@ pub fn read_html(
     settings: &HtmlSettings,
     recipients: &[HtmlRecipient],
     tabs: &[MarkerTab],
+) -> Result<HtmlDocument, Problems> {
+    read(source, settings, recipients, tabs, &Rc::default())
+}
+
+/// `read_html`, counting what it builds in `budget`.
+fn read(
+    source: &str,
+    settings: &HtmlSettings,
+    recipients: &[HtmlRecipient],
+    tabs: &[MarkerTab],
+    budget: &Rc<Budget>,
 ) -> Result<HtmlDocument, Problems> {
     let mut problems = Problems::default();
     if source.len() > MAX_SOURCE {
@@ -1019,12 +1194,16 @@ pub fn read_html(
         roles: Vec::new(),
         generated: BTreeMap::new(),
         spots: 0,
+        budget: budget.clone(),
     };
     let language = r.language();
-    let mut flow = Flow::new();
+    let mut flow = Flow::new(budget, false);
     r.children(0, "", &mut flow, &Marks::new(), Place::default());
     let body = flow.finish();
-    r.unplaced();
+    // Past a limit the reader stopped: markers further on weren't seen.
+    if !budget.over() {
+        r.unplaced();
+    }
     if body.is_empty() && r.problems.first.is_empty() {
         r.problems
             .add("source", Code::Invalid, "The source has no text to show.")
@@ -1063,6 +1242,9 @@ impl Reader<'_> {
     fn children(&mut self, node: usize, path: &str, flow: &mut Flow, marks: &Marks, place: Place) {
         let mut counts = BTreeMap::<String, usize>::new();
         for c in self.nodes[node].children.clone() {
+            if self.budget.over() {
+                return;
+            }
             match &self.nodes[c].data {
                 Data::Text(t) => {
                     let t = t.clone();
@@ -1084,6 +1266,9 @@ impl Reader<'_> {
     fn text(&mut self, text: &str, path: &str, flow: &mut Flow, marks: &Marks, place: Place) {
         let mut rest = text;
         while let Some(start) = rest.find("{{") {
+            if self.budget.over() {
+                return;
+            }
             if !rest[start + 2..].trim_start().starts_with("\"tabLabel\"") {
                 flow.text(&rest[..start + 2], marks, place.pre);
                 rest = &rest[start + 2..];
@@ -1251,6 +1436,9 @@ impl Reader<'_> {
         let Data::Element { name, attrs } = &self.nodes[node].data else {
             return;
         };
+        if self.budget.over() {
+            return;
+        }
         let tag = name.local.to_string();
         let html = name.ns == ns!(html);
         let attrs = attrs.clone();
@@ -1345,7 +1533,7 @@ impl Reader<'_> {
                         .add(path, Code::Invalid, &format!("<{tag}> {why}."));
                 }
                 flow.flush();
-                let mut inner = Flow::new();
+                let mut inner = Flow::new(&self.budget, true);
                 let place = Place {
                     heading: true,
                     ..place
@@ -1361,7 +1549,7 @@ impl Reader<'_> {
                     );
                 }
                 let content = inner.take_inline();
-                let content = trim_breaks(content);
+                let content = trim_breaks(content, &self.budget);
                 if !content.is_empty() {
                     flow.blocks.push(Block::Heading {
                         attrs: crate::Heading {
@@ -1631,43 +1819,32 @@ impl Reader<'_> {
         }
     }
 
+    /// The limits on text and inline elements, counted while building. A
+    /// document read in full holds exactly what was counted.
     fn limits(&mut self, body: &[FilledBlock]) {
-        let (mut bytes, mut inlines) = (0usize, 0usize);
-        let mut stack = vec![body];
-        while let Some(blocks) = stack.pop() {
-            for b in blocks {
-                use Block::*;
-                match b {
-                    Heading { content, .. } | Paragraph { content, .. } => {
-                        for i in content {
-                            inlines += 1;
-                            if let FilledInline::Text { text, .. } = i {
-                                bytes += text.len()
-                            }
-                        }
-                    }
-                    BulletList { content }
-                    | OrderedList { content, .. }
-                    | ListItem { content }
-                    | Table { content }
-                    | TableRow { content }
-                    | TableHeader { content, .. }
-                    | TableCell { content, .. }
-                    | KeepTogether { content } => stack.push(content),
-                    PageBreak | HorizontalRule => (),
-                }
-            }
-        }
-        if bytes > MAX_TEXT {
+        // Every flow is finished, so nothing counted can be removed now:
+        // the totals are exact, whatever the reader thought removable.
+        let b = &self.budget;
+        b.over_bytes
+            .set(b.over_bytes.get() || b.bytes.get() > MAX_TEXT);
+        b.over_inlines
+            .set(b.over_inlines.get() || b.inlines.get() > MAX_INLINES);
+        if self.budget.over_bytes.get() {
             self.problems
                 .add("source", Code::Limit, "The text exceeds 2 MiB.")
         }
-        if inlines > MAX_INLINES {
+        if self.budget.over_inlines.get() {
             self.problems.add(
                 "source",
                 Code::Limit,
                 "The document exceeds 100,000 inline elements.",
             )
+        }
+        if self.problems.first.is_empty() {
+            debug_assert_eq!(
+                counted(body),
+                (self.budget.inlines.get(), self.budget.bytes.get())
+            );
         }
     }
 
@@ -1900,7 +2077,7 @@ impl Reader<'_> {
             match class(&tag) {
                 Class::Item => (),
                 Class::Ignored | Class::Empty => {
-                    self.element(c, &p, &mut Flow::new(), marks, inner);
+                    self.element(c, &p, &mut Flow::new(&self.budget, false), marks, inner);
                     continue;
                 }
                 _ => {
@@ -1929,7 +2106,7 @@ impl Reader<'_> {
             {
                 continue;
             }
-            let mut f = Flow::new();
+            let mut f = Flow::new(&self.budget, false);
             self.children(c, &p, &mut f, marks, item);
             items.push(Block::ListItem {
                 content: non_empty(f.finish()),
@@ -2052,9 +2229,13 @@ impl Reader<'_> {
                     for (r, rp, rtag) in self.elements(c, &p, "a table") {
                         match class(&rtag) {
                             Class::Row => rows.push((r, rp, inner)),
-                            Class::Ignored | Class::Empty => {
-                                self.element(r, &rp, &mut Flow::new(), marks, inner)
-                            }
+                            Class::Ignored | Class::Empty => self.element(
+                                r,
+                                &rp,
+                                &mut Flow::new(&self.budget, false),
+                                marks,
+                                inner,
+                            ),
                             _ => self.problems.add(
                                 &rp,
                                 Code::Invalid,
@@ -2081,7 +2262,7 @@ impl Reader<'_> {
                     flow.flush();
                 }
                 Class::Ignored | Class::Empty => {
-                    self.element(c, &p, &mut Flow::new(), marks, place)
+                    self.element(c, &p, &mut Flow::new(&self.budget, false), marks, place)
                 }
                 _ => self.problems.add(
                     &p,
@@ -2103,7 +2284,7 @@ impl Reader<'_> {
                 let th = match class(&tag) {
                     Class::Cell(th) => th,
                     Class::Ignored | Class::Empty => {
-                        self.element(c, &cp, &mut Flow::new(), marks, place);
+                        self.element(c, &cp, &mut Flow::new(&self.budget, false), marks, place);
                         continue;
                     }
                     _ => {
@@ -2123,7 +2304,7 @@ impl Reader<'_> {
                     header_row: header,
                     ..inner
                 };
-                let mut cell = Flow::new();
+                let mut cell = Flow::new(&self.budget, false);
                 self.children(c, &cp, &mut cell, marks, inner);
                 let content = non_empty(cell.finish());
                 let attrs = Default::default();
@@ -2156,6 +2337,137 @@ impl Reader<'_> {
             .collect();
         if !rows.is_empty() {
             flow.blocks.push(Block::Table { content: rows })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The limits counted while building (#125). Every document read in
+    //! full also checks, in debug builds, that the count is what it holds.
+    use super::*;
+
+    fn settings() -> HtmlSettings {
+        HtmlSettings {
+            title: "Doc".into(),
+            language: "en".into(),
+            page: Page {
+                size: PageSize::Letter,
+                margin: 72.,
+                font: Font::Serif,
+                font_size: 11.,
+            },
+            remove_empty_tags: Vec::new(),
+        }
+    }
+
+    fn read_counted(source: &str) -> (Result<HtmlDocument, Problems>, Rc<Budget>) {
+        let budget = Rc::default();
+        (read(source, &settings(), &[], &[], &budget), budget)
+    }
+
+    fn texts(r: Result<HtmlDocument, Problems>) -> Vec<String> {
+        match r {
+            Ok(_) => panic!("read"),
+            Err(p) => p.first.iter().map(|p| p.text.clone()).collect(),
+        }
+    }
+
+    const OVER: &str = "The document exceeds 100,000 inline elements.";
+
+    /// `n` breaks in a `pre`, after an `x`: `n + 1` inline elements.
+    fn breaks(n: usize) -> String {
+        format!("<pre>x{}</pre>", "\n".repeat(n))
+    }
+
+    #[test]
+    fn reader_stops_at_the_first_element_past_the_limit() {
+        let (r, budget) = read_counted(&breaks(2 * MAX_INLINES));
+        // Only the limit: the reader didn't go on to the rest.
+        assert_eq!(texts(r), [OVER]);
+        assert_eq!(budget.peak.get(), MAX_INLINES + 1);
+        // What follows the stop isn't read, so isn't reported either.
+        let (r, _) = read_counted(&format!("{}<p hidden>y</p>", breaks(MAX_INLINES)));
+        assert_eq!(texts(r), [OVER]);
+        // Nor is a marker further on missed.
+        let tab = MarkerTab {
+            kind: SpotKind::Text,
+            recipient_id: "1".into(),
+            tab_label: "t".into(),
+            anchor: false,
+            label: None,
+            required: None,
+            width: None,
+        };
+        let signer = HtmlRecipient {
+            id: "1".into(),
+            role_name: None,
+            signer: true,
+            names: None,
+            roles: None,
+        };
+        let source = format!("{}<p>{{{{\"tabLabel\": \"t\"}}}}</p>", breaks(MAX_INLINES));
+        let r = read(&source, &settings(), &[signer], &[tab], &Rc::default());
+        assert_eq!(texts(r), [OVER]);
+    }
+
+    /// Elements removed again after they were pushed don't count: a source
+    /// that ends up just at the limit is read, one more is refused.
+    #[test]
+    fn removed_elements_dont_count() {
+        let tails = [
+            // A heading's breaks at its start and end, written as `br`.
+            "<h1><br><br>a<br><br></h1>",
+            // The same from a `pre`, the first newline being the parser's.
+            "<h1><pre>\n\n\na\n\n</pre></h1>",
+            // Breaks and then spaces at the end of a heading.
+            "<h1><pre>a\n\n   </pre></h1>",
+            // Spaces between breaks at the end of a heading.
+            "<h1><pre>a\n\n   </pre><br></h1>",
+            // A heading of breaks only, which holds nothing.
+            "<h1><br><br><br></h1>",
+            "<h1><pre>\n\n\n\n</pre></h1>",
+            // Spaces at the end of a paragraph.
+            "<pre>a<b>   </b></pre>",
+            "<pre>a\n   </pre>",
+        ];
+        for tail in tails {
+            let source = |n: usize| format!("{}{tail}", breaks(n));
+            let (r, _) = read_counted(&source(0));
+            let base = counted(&r.unwrap().filled.body).0;
+            let n = MAX_INLINES - base;
+            let (r, budget) = read_counted(&source(n));
+            let doc = r.unwrap_or_else(|e| panic!("{tail}: {e:?}"));
+            assert_eq!(counted(&doc.filled.body).0, MAX_INLINES, "{tail}");
+            // The removed elements were built past the limit.
+            assert!(budget.peak.get() > MAX_INLINES, "{tail}");
+            let (r, _) = read_counted(&source(n + 1));
+            assert_eq!(texts(r), [OVER], "{tail}");
+        }
+    }
+
+    /// The same for text: spaces at the end of a line are dropped.
+    #[test]
+    fn removed_spaces_dont_count() {
+        // `&nGt;` is 5 bytes of source and 6 of text, so text can pass
+        // 2 MiB in a source that doesn't.
+        let source = |a: usize, spaces: &str| {
+            format!(
+                "<pre>{}{}{spaces}</pre>",
+                "&nGt;".repeat(1000),
+                "a".repeat(a)
+            )
+        };
+        let (r, _) = read_counted(&source(0, ""));
+        let base = counted(&r.unwrap().filled.body).1;
+        let a = MAX_TEXT - base;
+        for spaces in ["", "   ", "<b>   </b>"] {
+            let (r, budget) = read_counted(&source(a, spaces));
+            let doc = r.unwrap_or_else(|e| panic!("{spaces}: {e:?}"));
+            assert_eq!(counted(&doc.filled.body).1, MAX_TEXT);
+            assert_eq!(budget.bytes.get(), MAX_TEXT);
+            let (r, _) = read_counted(&source(a + 1, spaces));
+            assert_eq!(texts(r), ["The text exceeds 2 MiB."], "{spaces}");
         }
     }
 }
