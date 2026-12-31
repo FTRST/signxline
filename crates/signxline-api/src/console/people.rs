@@ -57,6 +57,8 @@ pub(super) struct Person {
     delivery: &'static str,
     number: Option<String>,
     check: Option<String>,
+    address: Option<Address>,
+    verification: Option<Verification>,
     /// A rule or a host names them, so they can't be changed here.
     pub locked: bool,
 }
@@ -99,6 +101,25 @@ pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
             .as_ref()
             .or(row.also.as_ref())
             .map(|p| p.e164.clone()),
+        address: row.phone.as_ref().or(row.also.as_ref()).map(|p| Address {
+            country_code: p.given["countryCode"].as_str().unwrap_or_default().into(),
+            number: p.given["number"].as_str().unwrap_or_default().into(),
+        }),
+        verification: row.check.as_ref().map(|c| {
+            let sms = c.key().0 == "sms";
+            let key = if sms {
+                "smsAuthentication"
+            } else {
+                "phoneAuthentication"
+            };
+            let numbers = serde_json::from_value(c.given[key]["senderProvidedNumbers"].clone())
+                .unwrap_or_else(|_| c.numbers.clone());
+            if sms {
+                Verification::Text { numbers }
+            } else {
+                Verification::Call { numbers }
+            }
+        }),
         check: row.check.as_ref().map(|c| {
             let method = if c.key().0 == "sms" {
                 "SMS code"
@@ -164,6 +185,31 @@ pub(super) struct PersonInput {
     pub order: u32,
     /// Absent: the stored one stays. Empty: none.
     pub access_code: Option<String>,
+    delivery: Option<Delivery>,
+    check: Option<Verification>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Address {
+    country_code: String,
+    number: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "method", rename_all = "camelCase")]
+enum Delivery {
+    Email {},
+    Text { address: Address },
+    Both { address: Address },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, tag = "method", rename_all = "camelCase")]
+enum Verification {
+    None {},
+    Text { numbers: Vec<String> },
+    Call { numbers: Vec<String> },
 }
 
 impl PersonInput {
@@ -175,7 +221,39 @@ impl PersonInput {
 
     pub fn edit(self, hash: Option<Secret>) -> Result<PersonEdit, ApiError> {
         let id = self.id.as_deref().map(crate::recipients::checked_id);
-        let input = RecipientInput::person(self.name, self.email, self.order, self.access_code);
+        use serde_json::json;
+        let mut input = RecipientInput::person(self.name, self.email, self.order, self.access_code);
+        if let Some(delivery) = self.delivery {
+            input.delivery_method = Some("email".into());
+            input.additional_notifications = Some(vec![]);
+            match delivery {
+                Delivery::Email {} => {}
+                Delivery::Text { address } => {
+                    input.delivery_method = Some("SMS".into());
+                    input.phone_number = Some(json!(address));
+                }
+                Delivery::Both { address } => {
+                    input.additional_notifications = Some(vec![json!({
+                        "secondaryDeliveryMethod":"SMS", "phoneNumber":address
+                    })]);
+                }
+            }
+        }
+        if let Some(check) = self.check {
+            let sms = matches!(check, Verification::Text { .. });
+            input.require_id_lookup = Some(false);
+            if let Verification::Text { numbers } | Verification::Call { numbers } = check {
+                input.require_id_lookup = Some(true);
+                let value = json!({"senderProvidedNumbers":numbers});
+                if sms {
+                    input.id_check_configuration_name = Some("SMS Auth $".into());
+                    input.sms_authentication = Some(value);
+                } else {
+                    input.id_check_configuration_name = Some("Phone Auth $".into());
+                    input.phone_authentication = Some(value);
+                }
+            }
+        }
         Ok(PersonEdit::Put(
             id.transpose()?,
             self.kind.into(),

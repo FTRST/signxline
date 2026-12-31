@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { codeError } from "./strings";
+import { checks, details, invitations, codeError } from "./strings";
 import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, turns, type Edit, type Person, type PersonEdit } from "./api";
-import { enqueue, flush, ready, type Work } from "./queue";
+import { contact, sameContact, enqueue, flush, ready, type Work } from "./queue";
 import { reveal, visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
@@ -19,8 +19,13 @@ const words = {
   edit: (name: string) => `Change ${name}`, remove: (name: string) => `Remove ${name}`,
   kind: "Part", name: "Name", email: "Email address", order: "Turn (1 is first)",
   code: "New access code", keep: "Leave this empty to keep the current code.", clear: "Remove the current access code",
+  delivery: "Send the invitation by", address: "Number for texts", country: "Country code", number: "Phone number",
+  check: "Phone check", numbers: "Numbers for the check", addNumber: "Add a number",
+  hint: "Start with + and the country code. Without + we use country code 1.",
+  entry: (i: number) => `Number ${i + 1}`, drop: (i: number) => `Remove number ${i + 1}`,
+  bad: "Check the country code and phone number.",
   apply: "Apply", cancel: "Cancel",
-  invalid: "Enter a name, an email address and a turn of 1 or more.",
+  invalid: "Enter a name and a turn of 1 or more. Give an email address unless sending by text alone.",
   removing: (name: string) => `Remove ${name} from this draft?`,
   kept: "This person can't be removed here, because these fields were made from a text or a form:",
   fields: (n: number) => n === 1 ? "1 field belongs to this person:" : `${count.format(n)} fields belong to this person:`,
@@ -31,6 +36,19 @@ const people = computed(() => props.work.base?.people ?? []);
 const groups = computed(() => turns(people.value));
 const locked = computed(() => !ready(props.work));
 const form = computed(() => props.work.form);
+const current = computed(() => people.value.find(p => p.id === form.value?.id));
+const sms = computed(() => props.work.base?.allowSmsDelivery);
+const auth = computed(() => props.work.base?.allowPhoneAuthentication);
+
+async function numberAt(index?: number) {
+  const numbers = form.value!.numbers;
+  if (index === undefined) numbers.push("");
+  else numbers.splice(index, 1);
+  const work = props.work;
+  work.badNumber = undefined;
+  await nextTick();
+  document.getElementById(`check-${Math.min(index ?? numbers.length, numbers.length - 1)}`)?.focus();
+}
 const leaving = ref<{ person: Person; ids: string[]; kept: boolean; fate: string }>();
 const tried = ref(false);
 const heading = ref<HTMLElement>();
@@ -39,7 +57,7 @@ const heirs = computed(() => people.value.filter(p => p.eligible && p.id !== lea
 const called = (person: Person) => visible(person.name || person.role || person.id);
 // The server decides. This only catches what is plainly unfinished.
 const complete = computed(() => !!form.value?.name.trim() && (/^[^\s@]+@[^\s@]+$/.test(form.value.email.trim())
-  || (!form.value.email.trim() && people.value.some(p => p.id === form.value?.id && p.delivery === "text" && !p.email)))
+  || (!form.value.email.trim() && form.value.delivery === "text"))
   && /^[1-9]\d{0,8}$/.test(form.value.order.trim()));
 
 async function save(edit: Edit) {
@@ -60,7 +78,8 @@ function open(person?: Person) {
   leaving.value = undefined;
   tried.value = false;
   work.badCode = false;
-  work.form = { before: JSON.stringify(person), id: person?.id, kind: person?.kind ?? "signer", name: person?.name ?? "", email: person?.email ?? "",
+  work.badNumber = undefined;
+  work.form = { ...contact(person), before: JSON.stringify(person), id: person?.id, kind: person?.kind ?? "signer", name: person?.name ?? "", email: person?.email ?? "",
     order: String(person?.order ?? Math.max(0, ...people.value.map(p => p.order)) + 1), code: "", clear: false };
   return show();
 }
@@ -80,19 +99,31 @@ async function apply() {
     }
     if (typed.before !== JSON.stringify(now)) {
       typed.before = JSON.stringify(now);
-      typed.warning = `Now ${called(now)} · ${visible(now.email)} · ${words.turn(now.order)}. Apply again to replace these details.`;
+      typed.warning = `Now ${called(now)} · ${visible(now.email)} · ${words.turn(now.order)} · ${details(now)}. Apply again to replace these details.`;
       return;
     }
   }
   if (!complete.value) return;
   const edit: PersonEdit = { op: "person", kind: typed.kind, name: typed.name.trim(),
     email: typed.email.trim(), order: Number(typed.order) };
+  const now = current.value;
+  if (now?.locked || props.work.base?.workflow?.ruled) {
+    typed.warning = words.locked;
+    return;
+  }
+  const delivery = typed.delivery === "email" ? { method: typed.delivery } : { method: typed.delivery, address: typed.address };
+  if ((sms.value || delivery.method === "email") && !sameContact(now, { delivery })) edit.delivery = delivery;
+  const check = typed.check === "none" ? { method: typed.check } : { method: typed.check, numbers: typed.numbers };
+  if (typed.kind !== "carbonCopy" && (auth.value || check.method === "none") && !sameContact(now, { check })) edit.check = check;
   if (typed.id) edit.id = typed.id;
   if (typed.clear) edit.accessCode = "";
   else if (typed.code) edit.accessCode = typed.code;
   void close();
   await save(edit);
-  if (props.work.badCode) await show();
+  if (props.work.badCode || props.work.badNumber !== undefined) {
+    await show();
+    panel.value?.closest("form")?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }
 }
 function ask(person: Person) {
   const work = props.work;
@@ -123,7 +154,7 @@ async function remove() {
           <p>
             <bdi>{{ called(person) }}</bdi> <bdi>{{ visible(person.email) }}</bdi> · {{ words.kinds[person.kind] }}
             <span v-if="person.role"> · <bdi>{{ words.role(visible(person.role)) }}</bdi></span>
-            <span v-if="person.delivery && !person.embedded"> · {{ person.delivery === "both" ? "Email and text" : person.delivery === "text" ? "Text" : "Email" }} <bdi>{{ person.number }}</bdi></span>
+            <span v-if="person.delivery && (!person.embedded || person.number)"> · {{ invitations[person.delivery] }} <bdi>{{ person.number }}</bdi></span>
             <span v-if="person.check"> · <bdi>{{ person.check }}</bdi></span>
             <span v-if="person.hasCode"> · {{ words.coded }}</span>
             <span v-if="person.embedded"> · {{ words.embedded }}</span>
@@ -147,6 +178,40 @@ async function remove() {
         </label>
         <label>{{ words.name }} <input v-model="form.name" name="name" autocomplete="off" /></label>
         <label>{{ words.email }} <input v-model="form.email" name="email" type="text" inputmode="email" autocomplete="off" /></label>
+        <label v-if="sms || current?.address">{{ words.delivery }}
+          <select v-model="form.delivery" name="delivery">
+            <option v-for="(text, method) in invitations" :key="method" :value="method"
+              :disabled="!sms && method !== 'email' && method !== current?.delivery">{{ text }}</option>
+          </select>
+        </label>
+        <fieldset v-if="form.delivery !== 'email'" :disabled="!sms">
+          <legend>{{ words.address }}</legend>
+          <label>{{ words.country }} <input v-model="form.address.countryCode" name="country" inputmode="tel" autocomplete="off"
+            :aria-invalid="work.badNumber === -1" :aria-describedby="work.badNumber === -1 ? 'bad-address' : undefined" /></label>
+          <label>{{ words.number }} <input v-model="form.address.number" name="number" inputmode="tel" autocomplete="off"
+            :aria-invalid="work.badNumber === -1" :aria-describedby="work.badNumber === -1 ? 'bad-address' : undefined" /></label>
+          <p v-if="work.badNumber === -1" id="bad-address" role="alert">{{ words.bad }}</p>
+        </fieldset>
+        <template v-if="form.kind !== 'carbonCopy' && (auth || current?.verification)">
+          <label>{{ words.check }}
+            <select v-model="form.check" name="check">
+              <option v-for="(text, method) in checks" :key="method" :value="method"
+                :disabled="!auth && method !== 'none' && method !== current?.verification?.method">{{ text }}</option>
+            </select>
+          </label>
+          <fieldset v-if="form.check !== 'none'" :disabled="!auth">
+            <legend>{{ words.numbers }}</legend>
+            <p id="number-hint">{{ words.hint }}</p>
+            <div v-for="(_, i) in form.numbers" :key="i">
+              <label>{{ words.entry(i) }} <input :id="`check-${i}`" v-model="form.numbers[i]" :name="`check-${i}`"
+                inputmode="tel" autocomplete="off" :aria-invalid="work.badNumber === i"
+                :aria-describedby="work.badNumber === i ? 'number-hint bad-check' : 'number-hint'" /></label>
+              <p v-if="work.badNumber === i" id="bad-check" role="alert">{{ words.bad }}</p>
+              <button v-if="form.numbers.length > 1" type="button" @click="numberAt(i)">{{ words.drop(i) }}</button>
+            </div>
+            <button v-if="form.numbers.length < 5" type="button" @click="numberAt()">{{ words.addNumber }}</button>
+          </fieldset>
+        </template>
         <label>{{ words.order }} <input v-model="form.order" name="order" type="text" inputmode="numeric" autocomplete="off" /></label>
         <label>{{ words.code }} <input v-model="form.code" name="code" autocomplete="off" :disabled="form.clear" /></label>
         <p v-if="work.badCode" role="alert">{{ codeError }}</p>

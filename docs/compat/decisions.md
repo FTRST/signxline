@@ -4250,7 +4250,8 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   but report both off and refuse to enable them until it returns.
   Check again at send time. Disabling either leaves sent envelopes alone.
 - Show delivery, numbers and checks in the console and mark texts in the
-  review. Edits preserve those fields. Set them through the API.
+  review. Senders can set or remove them in a draft. Edits that leave them
+  out keep the stored values.
 
 ## D-0360: Sign-up
 

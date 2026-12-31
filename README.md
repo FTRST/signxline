@@ -441,7 +441,8 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   cuts off has sent nothing.
 - **Texts and calls.** Leave out `sms` to disable both. With a provider,
   accounts allow text delivery and phone checks by default. Admins can
-  turn them off separately. Providers may charge for each text or call,
+  turn them off separately. In the console, set delivery and phone checks
+  under People in a draft. Providers may charge for each text or call,
   including reminders, resends and repeated requests for a code. Set spending
   limits with the provider. An uncertain send is not retried.
   For Twilio, use for example

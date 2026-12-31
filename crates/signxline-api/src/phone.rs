@@ -150,7 +150,14 @@ impl Contact {
                 .ok_or_else(|| bad(key))?;
             let numbers = list
                 .iter()
-                .map(|n| legacy(n, key))
+                .enumerate()
+                .map(|(i, n)| {
+                    if r.console_person {
+                        legacy(n, &format!("check.numbers[{i}]"))
+                    } else {
+                        legacy(n, key)
+                    }
+                })
                 .collect::<Result<_, _>>()?;
             c.check = Some(PhoneCheck {
                 numbers,
