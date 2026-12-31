@@ -2818,13 +2818,14 @@ pub(crate) async fn create_staged(
 
 pub(crate) fn draft_text(
     fresh: &Fresh,
+    brand_id: Option<String>,
     email_subject: Option<String>,
     email_blurb: Option<String>,
     now: OffsetDateTime,
 ) -> Result<Change<()>, ApiError> {
     fresh.check_open()?;
     Update {
-        brand_id: None,
+        brand_id,
         brand_lock: None,
         workflow: None,
         notice: None,

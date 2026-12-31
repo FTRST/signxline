@@ -23,7 +23,7 @@ use signxline_core::{AccountId, logo};
 use signxline_store::{Brand, BrandDefaults, BrandId, BrandKind, LandingPage, Link, Logo};
 use std::sync::Arc;
 
-const TYPES: [&str; 3] = ["primary", "secondary", "email"];
+pub(crate) const TYPES: [&str; 3] = ["primary", "secondary", "email"];
 fn flag(v: &Value) -> Result<bool, ApiError> {
     match v {
         Value::Bool(b) => Ok(*b),
@@ -261,6 +261,7 @@ pub(crate) async fn handle(
     let at = now_millis(&*state.oauth.clock);
     let get_id = || id(path_param(&params, "brandId")?);
     let mut status = StatusCode::OK;
+    let mut removed = vec![];
     let rows = match op {
         BrandLogoGetBrandLogo | BrandLogoPutBrandLogo | BrandLogoDeleteBrandLogo => {
             let ty = path_param(&params, "logoType")?;
@@ -292,19 +293,9 @@ pub(crate) async fn handle(
                 )
                     .into_response());
             }
-            b.logos[slot] = match new_logo {
-                Some(meta) => {
-                    tx.insert_blob_meta(&meta).await.map_err(store_error)?;
-                    Some(Logo {
-                        blob: meta.id,
-                        content_type: meta.content_type,
-                    })
-                }
-                None => None,
-            };
-            b.modified_at = at;
-            tx.save_brand(&lock, &b).await.map_err(store_error)?;
+            let removed = save_logo(&mut *tx, &lock, &mut b, slot, new_logo, at).await?;
             tx.commit().await.map_err(store_error)?;
+            crate::intake::discard(&state.blobs, &removed).await;
             return Ok(status.into_response());
         }
         BrandDeleteBrand | BrandsDeleteBrands => {
@@ -319,16 +310,17 @@ pub(crate) async fn handle(
             };
             let mut rows = vec![];
             for id in ids {
-                rows.push(
-                    tx.brand(account, id)
-                        .await
-                        .map_err(store_error)?
-                        .ok_or(Missing)?,
-                );
-                tx.delete_brand(&lock, id).await.map_err(store_error)?;
+                let b = tx
+                    .brand(account, id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or(Missing)?;
+                removed.extend(delete(&mut *tx, &lock, &b).await?);
+                rows.push(b);
             }
             if op == BrandDeleteBrand {
                 tx.commit().await.map_err(store_error)?;
+                crate::intake::discard(&state.blobs, &removed).await;
                 return Ok(status.into_response());
             }
             rows
@@ -344,32 +336,7 @@ pub(crate) async fn handle(
                     .map_err(store_error)?
                     .ok_or(Missing)?
             };
-            edit(&mut b, &v)?;
-            b.modified_at = at;
-            let brands = tx.brands(account).await.map_err(store_error)?;
-            let name = b.name.to_lowercase();
-            if op == BrandsPostBrands && brands.len() >= 100
-                || brands
-                    .iter()
-                    .any(|other| other.id != b.id && other.name.to_lowercase() == name)
-            {
-                return Err(Invalid);
-            }
-            tx.save_brand(&lock, &b).await.map_err(store_error)?;
-            let d = tx.brand_defaults(account).await.map_err(store_error)?;
-            for (key, kind, current) in [
-                ("isSigningDefault", BrandKind::Signing, d.signing),
-                ("isSendingDefault", BrandKind::Sending, d.sending),
-            ] {
-                if let Some(x) = v.get(key) {
-                    let on = flag(x)?;
-                    if on || current == Some(b.id) {
-                        tx.set_brand_default(&lock, kind, on.then_some(b.id))
-                            .await
-                            .map_err(store_error)?;
-                    }
-                }
-            }
+            save(&mut *tx, &lock, &mut b, &v, at, op == BrandsPostBrands).await?;
             vec![b]
         }
         BrandGetBrand => vec![
@@ -383,6 +350,7 @@ pub(crate) async fn handle(
     };
     let d = tx.brand_defaults(account).await.map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
+    crate::intake::discard(&state.blobs, &removed).await;
     let mut values = rows.iter().map(|b| show(b, &d, &q, account));
     let result = if matches!(op, BrandGetBrand | BrandPutBrand) {
         values.next().ok_or(Missing)?
@@ -456,6 +424,109 @@ pub(crate) async fn validate(
         .ok_or_else(invalid_brand)?;
     Ok(())
 }
+
+pub(crate) async fn save(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    b: &mut Brand,
+    v: &Value,
+    at: time::OffsetDateTime,
+    creating: bool,
+) -> Result<(), ApiError> {
+    let account = lock.account();
+    edit(b, v)?;
+    b.modified_at = at;
+    let brands = tx.brands(account).await.map_err(store_error)?;
+    let name = b.name.to_lowercase();
+    if creating && brands.len() >= 100
+        || brands
+            .iter()
+            .any(|other| other.id != b.id && other.name.to_lowercase() == name)
+    {
+        return Err(Invalid);
+    }
+    tx.save_brand(lock, b).await.map_err(store_error)?;
+    let d = tx.brand_defaults(account).await.map_err(store_error)?;
+    for (key, kind, current) in [
+        ("isSigningDefault", BrandKind::Signing, d.signing),
+        ("isSendingDefault", BrandKind::Sending, d.sending),
+    ] {
+        if let Some(x) = v.get(key) {
+            let on = flag(x)?;
+            if on || current == Some(b.id) {
+                tx.set_brand_default(lock, kind, on.then_some(b.id))
+                    .await
+                    .map_err(store_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn logo_files(
+    tx: &mut dyn signxline_store::Tx,
+    b: &Brand,
+    account: AccountId,
+) -> Result<Vec<signxline_store::BlobMeta>, ApiError> {
+    let mut found = vec![];
+    for logo in b.logos.iter().flatten() {
+        found.extend(
+            tx.get_blob_meta(account, logo.blob)
+                .await
+                .map_err(store_error)?,
+        );
+    }
+    Ok(found)
+}
+/// Those of `files` that nothing uses any more. Delete them after the commit.
+async fn unused(
+    tx: &mut dyn signxline_store::Tx,
+    files: Vec<signxline_store::BlobMeta>,
+) -> Result<Vec<signxline_store::BlobMeta>, ApiError> {
+    let mut gone = vec![];
+    for meta in files {
+        let left = tx.get_blob_meta(meta.account_id, meta.id).await;
+        if left.map_err(store_error)?.is_none() {
+            gone.push(meta);
+        }
+    }
+    Ok(gone)
+}
+/// Returns the files to delete after the commit.
+pub(crate) async fn delete(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    b: &Brand,
+) -> Result<Vec<signxline_store::BlobMeta>, ApiError> {
+    let files = logo_files(tx, b, lock.account()).await?;
+    tx.delete_brand(lock, b.id).await.map_err(store_error)?;
+    unused(tx, files).await
+}
+/// Returns the files to delete after the commit.
+pub(crate) async fn save_logo(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    b: &mut Brand,
+    slot: usize,
+    new_logo: Option<signxline_store::BlobMeta>,
+    at: time::OffsetDateTime,
+) -> Result<Vec<signxline_store::BlobMeta>, ApiError> {
+    let files = logo_files(tx, b, lock.account()).await?;
+    b.logos[slot] = match new_logo {
+        Some(meta) => {
+            tx.insert_blob_meta(&meta).await.map_err(store_error)?;
+            Some(Logo {
+                blob: meta.id,
+                content_type: meta.content_type,
+            })
+        }
+        None => None,
+    };
+    b.modified_at = at;
+    tx.save_brand(lock, b).await.map_err(store_error)?;
+    unused(tx, files).await
+}
+
 #[cfg(test)]
 mod selection {
     use super::*;

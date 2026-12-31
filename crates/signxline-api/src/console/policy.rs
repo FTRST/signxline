@@ -38,6 +38,7 @@ impl Entry {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Brands(super::brands::Action),
     Upload(Option<EnvelopeId>),
     Create,
     Save(super::read::Id),
@@ -64,6 +65,7 @@ impl Operation {
         use crate::access::Need;
         use signxline_core::rights::Right;
         match self {
+            Self::Brands(_) => Need::Right(Right::Admin),
             Self::Upload(_) => Need::Right(Right::Upload),
             Self::Create
             | Self::Save(_)
@@ -95,6 +97,7 @@ impl Operation {
     }
     pub fn writes(self) -> bool {
         match self {
+            Self::Brands(action) => action.writes(),
             Self::Upload(_)
             | Self::Create
             | Self::Save(_)
@@ -124,6 +127,7 @@ impl Operation {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Brands(_) => "brands",
             Self::Upload(_) => "upload",
             Self::Create => "create",
             Self::Save(_) => "save",
@@ -186,7 +190,7 @@ pub(super) async fn authenticate(
     headers: &HeaderMap,
     door: Door,
     now: OffsetDateTime,
-    switch: Option<signxline_core::AccountId>,
+    requested: Option<console::AccountLock>,
 ) -> Result<Entered, ApiError> {
     use ApiError::UserAuthenticationFailed as Denied;
     if let Door::Visit(id) = door {
@@ -215,7 +219,7 @@ pub(super) async fn authenticate(
         });
     }
     let secret = console::credential(headers).ok_or(Denied)?;
-    let (grant, destination) = console::checked_grant(tx, &secret, now, switch)
+    let (grant, destination) = console::checked_grant(tx, &secret, now, requested)
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;

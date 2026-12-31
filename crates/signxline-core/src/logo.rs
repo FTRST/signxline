@@ -62,14 +62,22 @@ pub struct LogoFacts {
     pub height: u32,
 }
 #[derive(Debug)]
-pub struct LogoError;
+pub enum LogoError {
+    Size,
+    Format,
+    Dimensions,
+}
 pub fn inspect(b: &[u8]) -> Result<LogoFacts, LogoError> {
     if b.len() > 307200 {
-        return Err(LogoError);
+        return Err(LogoError::Size);
     }
     let (kind, width, height) = if b.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") && b.len() >= 29
     {
-        let read = |s: &[u8]| s.try_into().map(u32::from_be_bytes).map_err(|_| LogoError);
+        let read = |s: &[u8]| {
+            s.try_into()
+                .map(u32::from_be_bytes)
+                .map_err(|_| LogoError::Format)
+        };
         (Kind::Png, read(&b[16..20])?, read(&b[20..24])?)
     } else if (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) && b.len() >= 13 {
         (
@@ -78,11 +86,11 @@ pub fn inspect(b: &[u8]) -> Result<LogoFacts, LogoError> {
             u16::from_le_bytes([b[8], b[9]]) as u32,
         )
     } else {
-        let (w, h) = jpeg(b).ok_or(LogoError)?;
+        let (w, h) = jpeg(b).ok_or(LogoError::Format)?;
         (Kind::Jpeg, w.into(), h.into())
     };
     if !(1..=4000).contains(&width) || !(1..=4000).contains(&height) {
-        return Err(LogoError);
+        return Err(LogoError::Dimensions);
     }
     Ok(LogoFacts {
         kind,

@@ -9,6 +9,10 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Added
+
+- In the console, admins can manage brands and senders can choose a draft’s brand.
+
 ## [0.2.0-rc.1]
 
 The third preview. **Senders have a web page of their own now**, and the API has

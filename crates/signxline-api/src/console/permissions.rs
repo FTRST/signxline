@@ -93,6 +93,13 @@ impl Entry {
             self.target(id)?
         }
         self.require(match op {
+            Brands(_) => {
+                return if self == Self::Normal {
+                    Ok(())
+                } else {
+                    Err(ApiError::UserLacksPermissions)
+                };
+            }
             Create => "create",
             Upload(_) | Prepare(_) => "files",
             Image(_) | Pages(_) => "pages",
@@ -141,7 +148,8 @@ impl Entry {
         {
             return Err(denied);
         }
-        if change.email_subject.is_some() || change.email_blurb.is_some() {
+        if change.brand.is_some() || change.email_subject.is_some() || change.email_blurb.is_some()
+        {
             self.require("messages")?
         }
         if change.notice.is_some() {

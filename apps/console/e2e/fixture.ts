@@ -78,7 +78,7 @@ export function endVisit(server: Server, id: string, how: "revoked" | "sessionEn
 const admin = "5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02";
 const other = "fb9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01";
 
-function enrol(server: Server) {
+export function enrol(server: Server) {
   writeFileSync(join(server.cwd, "second.yaml"), JSON.stringify({
     accounts: [{ id: other, name: "Second account" }],
     memberships: [{ account: other, user: admin, default: false, role: "admin" }],

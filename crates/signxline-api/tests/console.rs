@@ -18,6 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
+    console_brands, console_brand_edit,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
@@ -2565,6 +2566,9 @@ async fn write(
         request = request.header("if-match", format!("\"{r}\""));
     }
     let (mime, body) = match input["file"].as_str() {
+        Some(file) if path.contains("/logos/") => {
+            ("application/octet-stream", file.as_bytes().to_vec())
+        }
         Some(file) => {
             let id = input["envelope"].as_str().map(|id| {
                 format!(
@@ -7137,4 +7141,228 @@ async fn text_review() {
         times.push(row["when"].as_str().unwrap());
     }
     assert_eq!(times, ["now", "later", "end", "end"]);
+}
+
+async fn console_brands() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let name = json!({"brandName":"Ocean","isSigningDefault":true});
+    let call = async |method: &str, path: &str, rev: Option<&str>, v: &Value| {
+        write(&app, &c, &s, method, path, rev, v).await
+    };
+    let read = async |r: Response| -> Value {
+        assert_eq!(r.status(), 200);
+        serde_json::from_str(&body(r).await).unwrap()
+    };
+    let session = async || read(send(&app, "/console/api/session", &c, None, None).await).await;
+    for role in [Builtin::Sender, Builtin::Viewer] {
+        e.add_member(e.sender_a.id, e.a.id, role).await;
+        assert!(
+            !session().await["rights"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("brands"))
+        );
+        for (method, path) in [
+            ("GET", "brands"),
+            ("POST", "brands"),
+            ("PUT", "brands/00000000-0000-0000-0000-000000000000"),
+        ] {
+            assert_eq!(call(method, path, None, &name).await.status(), 403);
+        }
+    }
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    assert!(
+        session().await["rights"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("brands"))
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.b.id).await.unwrap();
+    let mut foreign = signxline_store::Brand::new(e.clock.now());
+    foreign.name = "Other".into();
+    tx.save_brand(&lock, &foreign).await.unwrap();
+    tx.commit().await.unwrap();
+    let path = format!("brands/{}", foreign.id.0);
+    let logo = format!("{path}/logos/email");
+    for (method, target) in [
+        ("PUT", &path),
+        ("DELETE", &path),
+        ("GET", &logo),
+        ("PUT", &logo),
+        ("DELETE", &logo),
+    ] {
+        assert_eq!(call(method, target, None, &name).await.status(), 404);
+    }
+    let mut bad = s.clone();
+    bad["csrf"] = json!("wrong");
+    assert_eq!(
+        write(&app, &c, &bad, "POST", "brands", None, &name)
+            .await
+            .status(),
+        403
+    );
+    let b = read(call("POST", "brands", None, &name).await).await;
+    assert_eq!(b["signing"], true);
+    assert_eq!(read(call("GET", "brands", None, &name).await).await[0], b);
+    let path = format!("brands/{}", b["id"].as_str().unwrap());
+    let rev = b["revision"].as_str();
+    let update = json!({"brandName":"Water","colors":[{"name":"headerText","value":"#abc"}],"isSigningDefault":false,"isSendingDefault":true});
+    let mut current = read(call("PUT", &path, rev, &update).await).await;
+    assert_eq!(current["colors"]["headerText"], "#abc");
+    assert_eq!(current["sending"], true);
+    assert_eq!(current["signing"], false);
+    assert_eq!(call("PUT", &path, rev, &name).await.status(), 412);
+    assert_eq!(call("DELETE", &path, rev, &name).await.status(), 412);
+    for slot in ["primary", "secondary", "email"] {
+        let url = format!("{path}/logos/{slot}");
+        let file = "GIF87a\x02\0\x03\0\0\0\0";
+        assert_eq!(
+            call("PUT", &url, current["revision"].as_str(), &name)
+                .await
+                .status(),
+            400
+        );
+        current = read(
+            call(
+                "PUT",
+                &url,
+                current["revision"].as_str(),
+                &json!({"file":file}),
+            )
+            .await,
+        )
+        .await;
+        let r = call("GET", &url, None, &name).await;
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["content-type"], "image/gif");
+        assert_eq!(body(r).await, file);
+        current = read(call("DELETE", &url, current["revision"].as_str(), &name).await).await;
+        assert_eq!(call("GET", &url, None, &name).await.status(), 404);
+        assert_eq!(files_in(&e.blob_dir), 0);
+    }
+    // A replaced logo goes, and so does one that lost a race or a brand's own.
+    let url = format!("{path}/logos/primary");
+    let file = json!({"file":"GIF87a\x02\0\x03\0\0\0\0"});
+    current = read(call("PUT", &url, current["revision"].as_str(), &file).await).await;
+    let rev = current["revision"].as_str();
+    let (one, two) = tokio::join!(call("PUT", &url, rev, &file), call("PUT", &url, rev, &file));
+    let (won, lost) = if one.status() == 200 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!(lost.status(), 412);
+    current = read(won).await;
+    assert_eq!(files_in(&e.blob_dir), 1);
+    assert_eq!(
+        call("DELETE", &path, current["revision"].as_str(), &name)
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(files_in(&e.blob_dir), 0);
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.set_suspension(
+        &lock,
+        Some(&signxline_store::Suspension {
+            level: signxline_store::SuspensionLevel::All,
+            reason: "test".into(),
+            since: e.clock.now(),
+        }),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(call("POST", "brands", None, &name).await.status(), 403);
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.set_suspension(&lock, None).await.unwrap();
+    tx.commit().await.unwrap();
+    let token = e.token_a(&e.admin_a).await;
+    assert_eq!(
+        e.call(
+            "Settings_PutSettings",
+            axum::http::Method::PUT,
+            &common::account_path(e.a.id, "/settings"),
+            Some(&token),
+            Some(&json!({"canSelfBrandSign":"false","canSelfBrandSend":"false"}))
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(call("GET", "brands", None, &name).await.status(), 403);
+    assert_eq!(call("POST", "brands", None, &name).await.status(), 403);
+    assert!(
+        !session().await["rights"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("brands"))
+    );
+}
+
+async fn console_brand_edit() {
+    let e = common::env_pdf().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let create = async |account, name: &str| {
+        let mut tx = e.store.begin().await.unwrap();
+        let lock = tx.change_rights(account).await.unwrap();
+        let mut b = signxline_store::Brand::new(e.clock.now());
+        b.name = name.into();
+        tx.save_brand(&lock, &b).await.unwrap();
+        tx.commit().await.unwrap();
+        b.id
+    };
+    let a = create(e.a.id, "A").await;
+    let b = create(e.a.id, "B").await;
+    let other = create(e.b.id, "Other").await;
+    let token = e.token_a(&e.sender_a).await;
+    let draft = async |locked: bool| {
+        e.create_envelope(&token,&json!({"status":"created","brandId":a,"brandLock":locked.to_string(),"documents":[common::inline_doc(1,&common::pdf::letter_hello())]})).await
+    };
+    let id = draft(false).await;
+    let locked = draft(true).await;
+    let edit = async |id: signxline_core::EnvelopeId, brand, revision: &str| {
+        write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &format!("envelopes/{id}"),
+            Some(revision),
+            &json!({"edits":[{"op":"setBrand","value":brand}]}),
+        )
+        .await
+        .status()
+    };
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snap["brands"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["brand"]["name"], "A");
+    assert_eq!(
+        console_snapshot(&app, &c, &s, locked).await["brandLock"],
+        true
+    );
+    assert_eq!(edit(locked, b, "1").await, 400);
+    assert_eq!(edit(id, other, "1").await, 412);
+    assert_eq!(edit(id, b, "1").await, 200);
+    assert_eq!(edit(id, a, "1").await, 412);
+    let saved = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(saved["brand"]["name"], "B");
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.delete_brand(&lock, a).await.unwrap();
+    tx.commit().await.unwrap();
+    let cleared = console_snapshot(&app, &c, &s, locked).await;
+    assert!(cleared["brand"].is_null());
+    assert_eq!(cleared["brandLock"], false);
+    assert_ne!(cleared["revision"], "1");
+    assert_eq!(edit(id, a, saved["revision"].as_str().unwrap()).await, 412);
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Viewer).await;
+    assert_eq!(edit(id, b, "2").await, 403);
 }

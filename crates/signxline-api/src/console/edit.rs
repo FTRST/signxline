@@ -15,6 +15,9 @@ struct Batch {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Edit {
+    SetBrand {
+        value: String,
+    },
     SetSubject {
         value: String,
     },
@@ -146,10 +149,16 @@ pub(super) async fn apply_batch(
     let mut hashes = hashes.iter().cloned();
     let (mut persons, mut leaving) = (vec![], vec![]);
     let (mut subject, mut message, mut notice) = (None, None, None);
+    let mut brand = None;
     let mut placed = vec![];
     let (mut files, mut destroyed) = (vec![], vec![]);
     for edit in batch.edits {
         match edit {
+            Edit::SetBrand { value } => {
+                if brand.replace(value).is_some() {
+                    return Err(invalid());
+                }
+            }
             Edit::SetSubject { value } => {
                 crate::envelopes::check_text(Some(&value), None)?;
                 subject = Some(value)
@@ -234,7 +243,16 @@ pub(super) async fn apply_batch(
     if crate::workflow::unknown(fresh) {
         return Err(ApiError::EnvelopeInvalidStatus);
     }
-    let mut change = crate::envelopes::draft_text(fresh, subject, message, target.now)?;
+    let mut change = crate::envelopes::draft_text(fresh, brand, subject, message, target.now)?;
+    if let Some((id, _)) = change.brand {
+        // The page offered a brand that is gone: its copy of the draft is old.
+        crate::brands::validate(ctx.tx, fresh.envelope.account_id, id)
+            .await
+            .map_err(|e| match e {
+                ApiError::InvalidParameterAt { .. } => ApiError::RevisionChanged,
+                e => e,
+            })?;
+    }
     crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
     dependencies::validate_dependencies(ctx, &gathered, &destroyed, &mut change).await?;
     if let Some(notice) = notice {
@@ -277,7 +295,7 @@ pub(super) async fn apply_batch(
 impl Edit {
     pub(super) fn right(&self) -> &'static str {
         match self {
-            Self::SetSubject { .. } | Self::SetMessage { .. } => "messages",
+            Self::SetBrand { .. } | Self::SetSubject { .. } | Self::SetMessage { .. } => "messages",
             Self::Notices { .. } => "notices",
             Self::AddFile { .. } | Self::ReplaceFile { .. } => "files",
             Self::RemoveFile { .. } | Self::OrderFiles { .. } => "organize",

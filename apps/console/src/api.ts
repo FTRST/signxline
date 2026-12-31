@@ -81,7 +81,7 @@ function cancelReads() {
 
 export class LostSession extends Error {}
 export class Refused extends Error {
-  constructor(readonly status: number, readonly code?: string, readonly wait?: number, readonly badCode = false, readonly badNumber?: number) { super(String(status)); }
+  constructor(readonly status: number, readonly code?: string, readonly wait?: number, readonly badCode = false, readonly badNumber?: number, readonly logo?: string) { super(String(status)); }
   /** The server decided and changed nothing. After any other answer the outcome is unknown. */
   get final() { return this.status >= 400 && this.status < 500 && ![408, 425, 429].includes(this.status); }
 }
@@ -100,10 +100,12 @@ async function check(response: Response) {
   let code: string | undefined;
   let badCode = false;
   let badNumber: number | undefined;
+  let logo: string | undefined;
   try {
     const body = await response.json();
     code = body.errorCode;
     if (code === "INVALID_REQUEST_PARAMETER") {
+      logo = /: logo\.(size|format|dimensions)$/.exec(body.message)?.[1];
       const field = /: (?:(?:additionalNotifications\.)?phoneNumber|check\.numbers\[(\d+)\])$/.exec(body.message);
       if (field) badNumber = field[1] === undefined ? -1 : Number(field[1]);
     }
@@ -111,7 +113,7 @@ async function check(response: Response) {
   } catch { /* An error without a body, such as a 500. */ }
   if (response.status === 403 && code === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
   const wait = Number(response.headers?.get("retry-after") ?? NaN);
-  throw new Refused(response.status, code, wait >= 0 ? wait : undefined, badCode, badNumber);
+  throw new Refused(response.status, code, wait >= 0 ? wait : undefined, badCode, badNumber, logo);
 }
 
 export function accept(identity: Session) { current = identity; }
@@ -198,6 +200,9 @@ export interface Snapshot extends Id {
   fields: FieldInfo[]; fieldTypes: FieldType[];
   notice: Notice; defaults: Notice; workflow: WorkflowInfo;
   version: string; revision: string; locks: Lock[];
+  brand?: { id: string; name: string } | null;
+  brands?: { id: string; name: string }[];
+  brandLock?: boolean;
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
 }
@@ -276,7 +281,7 @@ export async function image({ id, ...query }: ImageQuery, signal: AbortSignal): 
 
 export function account() { return current?.account; }
 
-export type TextOp = "setSubject" | "setMessage";
+export type TextOp = "setBrand" | "setSubject" | "setMessage";
 export type Edit = { op: TextOp; value: string }
   | { op: "notices"; value: Notice }
   | { op: "addFile"; handle: string }
@@ -462,4 +467,23 @@ export interface DocumentInfo {
 
 export function canReview(documents: DocumentInfo[]): boolean {
   return documents.length > 0 && documents.every(d => d.state === "ready" && d.pages > 0);
+}
+
+export interface Brand {
+  id: string; name: string; colors: Record<string, string>; logos: string[];
+  signing: boolean; sending: boolean; revision: string;
+}
+
+export async function brandRequest(path = "", method = "GET", revision?: string, body?: File | string) {
+  if (!current?.rights.includes("brands") || current.visit) throw new LostSession();
+  const headers = new Headers(envelopeHeaders());
+  if (revision) headers.set("If-Match", JSON.stringify(revision));
+  if (method !== "GET") {
+    headers.set("X-Console-CSRF", current.csrf);
+    headers.set("X-Request-ID", crypto.randomUUID());
+    if (typeof body === "string") headers.set("Content-Type", "application/json");
+  }
+  const response = await fetch(base() + "brands" + path, { ...options, referrerPolicy: "same-origin", headers, method, body, signal: requests.signal });
+  await check(response);
+  return response;
 }

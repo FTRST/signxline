@@ -199,6 +199,12 @@ macro_rules! brand_tx {
                 self.locks.check_change(lock)?;
                 let account = lock.account();
                 let old = self.brand(account, id).await?.ok_or(StoreError::NotFound)?;
+                // Clearing a draft's brand also invalidates open editors.
+                sqlx::query("UPDATE envelope SET edit_revision=edit_revision+1 WHERE account_id=$1 AND brand_id=$2")
+                    .bind(account.to_string())
+                    .bind(id.0.to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
                 sqlx::query("DELETE FROM brand WHERE account_id=$1 AND id=$2")
                     .bind(account.to_string())
                     .bind(id.0.to_string())

@@ -84,6 +84,12 @@ onMounted(() => reveal(heading.value));
           </p>
           <p>{{ words.yours }} · {{ describe(edit) }}</p>
         </template>
+        <template v-else-if="edit.op === 'setBrand'">
+          <p v-if="work.fresh">{{ words.current }} · {{ visible(work.fresh.brand?.name ?? "None (signxline)") }}</p>
+          <p>{{ words.yours }} · {{ visible(work.base?.brands?.find(b => b.id === edit.value)?.name ?? edit.value) }}</p>
+          <p v-if="work.fresh?.brandLock">The brand is locked.</p>
+          <p v-else-if="work.fresh && !work.fresh.brands?.some(b => b.id === edit.value)">This brand is unavailable.</p>
+        </template>
         <p v-else-if="!isText(edit)">{{ describe(edit) }}</p>
         <div v-else class="versions">
           <div v-if="work.fresh"><strong>{{ words.current }}</strong>
@@ -95,7 +101,7 @@ onMounted(() => reveal(heading.value));
           <textarea v-model="edit.value" :aria-invalid="!valid(edit)" />
           <span v-if="!valid(edit)" role="alert">{{ words.long }}</span>
         </label>
-        <label v-if="open"><input v-model="chosen" type="checkbox" :value="key(edit)" /> {{ words.use(labels[edit.op]) }}</label>
+        <label v-if="open && (edit.op !== 'setBrand' || (!work.fresh?.brandLock && work.fresh?.brands?.some(b => b.id === edit.value)))"><input v-model="chosen" type="checkbox" :value="key(edit)" /> {{ words.use(labels[edit.op]) }}</label>
       </section>
       <button v-if="open" :disabled="!selected.length || !selected.every(valid)">{{ words.apply }}</button>
       <button type="button" @click="drop">{{ words.discard }}</button>

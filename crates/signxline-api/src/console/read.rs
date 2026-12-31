@@ -34,6 +34,9 @@ pub(super) struct Snapshot {
     folder: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     purge_at: Option<String>,
+    brand: Option<serde_json::Value>,
+    brand_lock: bool,
+    brands: Vec<serde_json::Value>,
     subject: String,
     message: String,
     pub(super) rights: Vec<&'static str>,
@@ -259,7 +262,21 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     rights.retain(|r| ctx.entry.allows(r) && permissions::offered(ctx.rights, r));
     let (allow_sms_delivery, allow_phone_authentication) =
         crate::account_settings::phones(ctx.tx, ctx.state, row.account_id).await?;
+    let mut brands = Vec::new();
+    let mut brand = None;
+    if rights.contains(&"messages") {
+        for b in ctx.tx.brands(row.account_id).await.map_err(store_error)? {
+            let choice = serde_json::json!({"id":b.id,"name":b.name});
+            if Some(b.id) == row.brand {
+                brand = Some(choice.clone());
+            }
+            brands.push(choice);
+        }
+    }
     Ok(Snapshot {
+        brand_lock: brand.is_some() && row.brand_locked,
+        brand,
+        brands,
         allow_sms_delivery,
         allow_phone_authentication,
         version: row.version,

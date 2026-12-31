@@ -98,9 +98,10 @@ yet, and how to upgrade.
   See [the guide](docs/sign-in.md).
 - Plan 3.2 adds users, groups, permission profiles and shared access to
   the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
-- Plan 3.3 (brands and signing groups) is built, for the API. A brand puts your name,
-  logo and colours on mails and the signing page. An envelope can go to a group, of
-  which any one member signs.
+- Plan 3.3 (brands and signing groups) is built. In the sending console, admins
+  manage brands and senders choose one for a draft. A brand puts your name,
+  logo and colours on mails and the signing page. Use the API for landing pages,
+  links, languages and signing groups. Any one member of a signing group signs.
 - Plan 3.4 (SMS and phone) is built: invitations by text, and phone checks before
   signing, with a provider that you choose.
 - Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
