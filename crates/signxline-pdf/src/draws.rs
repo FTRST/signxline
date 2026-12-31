@@ -17,7 +17,7 @@ use hayro_syntax::page::Page;
 use crate::PdfError;
 
 /// What it costs to start with a form, a glyph with content of its own, a mask or a tile
-/// of a pattern. A path, an image or a run of glyphs costs 1.
+/// of a pattern. An image or an ordinary glyph costs 1, and a path a little more if it is long.
 const START: u64 = 40;
 /// How many forms rendering a page, and reading the text of a document, may draw. A build
 /// for fuzzing is so much slower that it would take this many for a hang.
@@ -25,8 +25,10 @@ pub(crate) const MAX_FORMS: u64 = if cfg!(fuzzing) { 5000 } else { 250_000 };
 /// What rendering a page may cost: `MAX_FORMS`, or 10 million paths.
 const MAX_PAGE: u64 = MAX_FORMS * START;
 /// How many forms and clips each page adds to what the text of a document may take.
-/// hayro doesn't tell the two apart, and a spreadsheet clips every cell.
 const PER_PAGE: u64 = 2000;
+/// The content of a page adds one more for this many bytes. hayro doesn't tell a clip from
+/// a form, and a spreadsheet clips every cell. Each of those takes more bytes than this.
+const BYTES_PER_CLIP: u64 = 8;
 
 /// What may still be drawn. At the end, `spend` unwinds to `document::guarded`, which
 /// makes it `TooComplex`: a device can't end the drawing in another way.
@@ -40,8 +42,12 @@ impl Draws {
     }
 
     /// For the text of a whole document: `forms`, and some more for each page.
-    pub(crate) fn of_text(forms: u64, pages: usize) -> Self {
-        let forms = forms.saturating_add(PER_PAGE.saturating_mul(pages as u64));
+    pub(crate) fn of_text(forms: u64, pages: &[Page<'_>]) -> Self {
+        let own = |page: &Page<'_>| {
+            let content = page.page_stream().map_or(0, |content| content.len() as u64);
+            PER_PAGE + content / BYTES_PER_CLIP
+        };
+        let forms = forms.saturating_add(pages.iter().map(own).sum());
         Self {
             left: forms.saturating_mul(START),
         }
@@ -82,6 +88,7 @@ fn check_page_with<'a>(page: &'a Page<'a>, settings: &InterpreterSettings, draws
     let mut counter = Counter {
         draws,
         masks: HashSet::new(),
+        in_tile: false,
         can_have_patterns: page.resources().patterns.keys().next().is_some(),
     };
     interpret_page(page, &mut context, &mut counter);
@@ -92,16 +99,18 @@ struct Counter {
     draws: Draws,
     /// The masks that the image has already. A tile has its own.
     masks: HashSet<u128>,
+    in_tile: bool,
     /// Whether an image can be painted with a pattern. To see its paint takes decoding
     /// it, which would double the work for a scanned page.
     can_have_patterns: bool,
 }
 
 impl Counter {
-    /// Counts what is drawn into an image of its own, `times` times.
+    /// Counts what is drawn into an image of its own, `times` times. A mask and a tile begin
+    /// with a clip, which costs `START`.
     fn draw_apart(&mut self, times: u64, draw: impl FnOnce(&mut Self)) {
         let before = self.draws.left;
-        self.draws.start();
+        self.draws.spend(1);
         let masks = std::mem::take(&mut self.masks);
         draw(self);
         self.masks = masks;
@@ -121,9 +130,12 @@ impl Counter {
         if let Paint::Pattern(pattern) = paint
             && let Pattern::Tiling(tile) = &**pattern
         {
-            self.draw_apart(copies(tile), |own| {
+            let copies = copies(tile, self.in_tile);
+            let in_tile = std::mem::replace(&mut self.in_tile, true);
+            self.draw_apart(copies, |own| {
                 tile.interpret(own, Affine::IDENTITY, is_stroke);
             });
+            self.in_tile = in_tile;
         }
     }
 
@@ -140,27 +152,31 @@ impl Counter {
     }
 }
 
-/// How often the content of a pattern is drawn at most for one use. The renderer draws one
-/// step of it and repeats that, but a tile can reach over several steps, and what is
-/// painted can touch one tile more in each direction.
-fn copies(tile: &TilingPattern<'_>) -> u64 {
+/// How often the content of a pattern is drawn for one use. The renderer draws one step of
+/// it and repeats that, but a tile can reach over several steps. Something smaller than a
+/// step can touch one tile more in each direction. That is left out on the page itself, where
+/// it is at most four times as much, but in tiles inside tiles it multiplies.
+fn copies(tile: &TilingPattern<'_>, in_tile: bool) -> u64 {
     let along = |length: f64, step: f32| {
         // Converting an `f64` to an integer saturates.
-        ((length / f64::from(step.abs())).ceil() as u64).saturating_add(1)
+        ((length / f64::from(step.abs())).ceil() as u64)
+            .max(1)
+            .saturating_add(in_tile.into())
     };
     let across = along(tile.bbox.width().abs(), tile.x_step);
     across.saturating_mul(along(tile.bbox.height().abs(), tile.y_step))
 }
 
 impl<'a> Device<'a> for Counter {
-    fn draw_path(&mut self, _: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
-        self.draws.spend(1);
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        self.draws.spend(1 + path.elements().len() as u64 / 16);
         self.mask(props.soft_mask.as_ref());
         self.paint_for(&props.paint, mode);
     }
 
-    fn push_clip_path(&mut self, _: &ClipPath) {
+    fn push_clip_path(&mut self, clip: &ClipPath) {
         self.draws.start();
+        self.draws.spend(clip.path.elements().len() as u64 / 16);
         self.can_have_patterns = true;
     }
 
@@ -175,7 +191,7 @@ impl<'a> Device<'a> for Counter {
         props: DrawProps<'a>,
         mode: &DrawMode,
     ) {
-        self.draws.spend(1);
+        self.draws.spend(run.glyphs().len() as u64);
         if matches!(mode, DrawMode::Invisible) {
             return;
         }
@@ -332,11 +348,50 @@ mod tests {
         assert_eq!(image, Err(PdfError::TooComplex));
     }
 
+    /// Clips count as forms do, so a page can have as many as it has room for.
     #[test]
-    fn the_text_of_a_document_may_take_more_with_more_pages() {
-        let left = |forms, pages| Draws::of_text(forms, pages).left;
-        assert_eq!(left(7, 3), (7 + 3 * PER_PAGE) * START);
-        assert_eq!(left(u64::MAX, 3), u64::MAX);
+    fn a_spreadsheet_with_a_clip_for_every_cell_has_text() {
+        let cell = "q 0 0 9 9 re W n BT /F1 9 Tf (1) Tj ET Q ";
+        let cells = PER_PAGE as usize + 500;
+        let read = |doc: Document, forms| {
+            let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+            let limits = crate::text::Limits {
+                forms,
+                ..Default::default()
+            };
+            guarded(|| crate::text::extract(&pdf, limits)).map(|pages| pages[0].len())
+        };
+        assert_eq!(read(one_page(&cell.repeat(cells)), 0), Ok(cells));
+        assert_eq!(read(chain("form", 40), 0), Err(PdfError::TooComplex));
+    }
+
+    #[test]
+    fn long_text_and_long_paths_cost_more() {
+        let text = |letters: usize| {
+            let letters = "a".repeat(letters);
+            cost(one_page(&format!("BT /F1 9 Tf ({letters}) Tj ET"))).expect("a cost")
+        };
+        assert_eq!(text(500), text(1) + 499);
+        let path = |lines: usize| {
+            let lines = "9 9 l ".repeat(lines);
+            cost(one_page(&format!("0 0 m {lines} S"))).expect("a cost")
+        };
+        assert!(path(1600) >= path(1) + 99);
+    }
+
+    /// A map can have very many hatched areas.
+    #[test]
+    fn a_hatched_area_costs_one_tile() {
+        let areas = |areas: usize| {
+            let mut doc = chain("pattern", 1);
+            let content = "/Pattern cs /N scn ".to_string() + &"0 0 9 9 re f ".repeat(areas);
+            let id = common::page_mut(&mut doc, 1).get(b"Contents");
+            let id = id.and_then(Object::as_reference).expect("the content");
+            doc.set_object(id, Stream::new(Dictionary::new(), content.into()));
+            cost(doc).expect("a cost")
+        };
+        // The area, the image of the tile, its clip and the path in it.
+        assert_eq!(areas(11) - areas(1), 10 * (1 + 1 + START + 1));
     }
 
     /// The renderer keeps a mask, so using it again costs nothing more.

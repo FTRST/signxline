@@ -169,7 +169,7 @@ pub(crate) fn extract_with(
         last_fill: None,
         left: limits,
         limit_reached: false,
-        draws: Draws::of_text(limits.forms, pdf.pages().len()),
+        draws: Draws::of_text(limits.forms, pdf.pages()),
     };
     let mut pages = Vec::new();
     for page in pdf.pages().iter() {
