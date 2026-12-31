@@ -118,7 +118,7 @@ pub(crate) async fn submit(
     input.csrf = csrf::token(&state.keyring, &binding).expose().into();
     accept(&state, &headers, input)
         .await
-        .map_err(|_| PageError::ServerError)
+        .map_err(|e| pages::server_error("activate", &e))
 }
 
 fn note(text: &str) -> Response {

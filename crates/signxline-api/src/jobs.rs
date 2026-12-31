@@ -249,7 +249,7 @@ pub async fn prepare_job_within(
         .map_err(|_| JobFailure::Permanent("the prepare job's payload is not valid".to_owned()))?;
     let envelope_id = job.envelope_id;
     let version = job.version;
-    let mut tx = state.store.begin().await.map_err(store_failure)?;
+    let mut tx = state.store.begin_read().await.map_err(store_failure)?;
     let account = tx
         .get_account(job.account_id)
         .await

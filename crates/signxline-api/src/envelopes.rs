@@ -2318,8 +2318,9 @@ impl Gathered {
         Err(ApiError::Busy)
     }
 
+    /// Only reads, so it takes no write lock (#118).
     async fn read_once(target: &Target<'_>) -> Result<Option<Self>, ApiError> {
-        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let mut tx = target.state.store.begin_read().await.map_err(store_error)?;
         let rows = Self::read_in(&mut *tx, target).await?;
         tx.rollback().await.map_err(store_error)?;
         Ok(rows)
