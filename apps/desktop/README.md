@@ -264,7 +264,9 @@ It starts a session bus of its own with it, so signxline can stay open.
 update keys that are made for this run. It installs 0.1.0 and offers it
 0.1.1 from the same computer. Then it offers four bad updates, and the app
 must refuse each of them for the right reason. The builds take long. They are
-in a folder of their own, `src-tauri/target/update-test`.
+in a folder of their own, `src-tauri/target/update-test`. On GitHub, the test stops
+after 35 minutes and lists what was running, because a job that reaches its own
+limit can end without a log.
 
 - **On Windows, it installs signxline for the current user, and removes it at
   the end.** There is no other way to test the real installer. It refuses to

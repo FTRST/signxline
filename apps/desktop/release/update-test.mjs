@@ -20,6 +20,9 @@
 //
 // Everything else is removed at the end, also after a failure. With UPDATE_TEST_KEEP=1 the
 // temporary folder stays, with what the last case left in it.
+//
+// On GitHub, it stops by itself after 35 minutes and says what was running. A job that
+// reaches its own limit can end without a log.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -33,10 +36,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statfsSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { freemem, tmpdir, totalmem } from "node:os";
 import { basename, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -89,6 +93,11 @@ const TIMES = {
   // while a process of the web view still has a file open.
   uninstall: 60_000,
   remove: 30_000,
+  // On GitHub only, for everything but the cleaning up. The job ends after 60 minutes,
+  // and this takes less than 20 there.
+  all: 35 * 60_000,
+  // Until a list of the processes is there.
+  list: 60_000,
 };
 
 // What the cases expect
@@ -378,13 +387,20 @@ export function plainVersion(text) {
 
 // Programs and processes
 
+// Says on stderr what begins now, so that the log of a test that hangs shows where.
+function announce(text) {
+  console.error(`update test: ${text}`);
+}
+
 // Runs a longer program to its end. What it prints goes to stderr.
 async function run(what, program, args, { stop, most = TIMES.program, ...options } = {}) {
+  announce(what);
   const started = await launch(program, args, options);
   await waitFor(() => started.ended !== null || stop?.aborted, most);
   if (started.ended === null) {
-    await end(started, TIMES.end);
-    throw new Error(stop?.aborted ? `${what} was stopped` : `${what} takes too long`);
+    const reason = stop?.aborted ? `${what} was stopped` : `${what} takes too long`;
+    const isGone = await end(started, TIMES.end);
+    throw new Error(isGone ? reason : `${reason}, and it can't be ended`);
   }
   if (started.ended !== "exit code 0") {
     throw new Error(`${what} ended with ${started.ended}`);
@@ -410,7 +426,7 @@ function read(program, args, options = {}) {
 
 // The script must not have double quotes, which Windows would take for its own. Values go
 // through the environment.
-function powershell(script, values = {}) {
+function powershell(script, values = {}, options = {}) {
   // From a newer PowerShell, the old one would inherit modules that it can't load.
   const env = Object.entries(process.env).filter(
     ([name]) => name.toUpperCase() !== "PSMODULEPATH",
@@ -423,8 +439,67 @@ function powershell(script, values = {}) {
   return read(
     "powershell",
     ["-NoProfile", "-NonInteractive", "-Command", [...setup, script].join("; ")],
-    { env: { ...Object.fromEntries(env), ...values } },
+    { env: { ...Object.fromEntries(env), ...values }, ...options },
   );
+}
+
+// What can explain a hang, as lines: the memory, the disks and the processes, without their
+// arguments, which can hold anything.
+export function describeMachine() {
+  const gib = (bytes) => `${(bytes / 2 ** 30).toFixed(1)} GiB`;
+  const lines = [`${gib(freemem())} of ${gib(totalmem())} of the memory are free`];
+  const add = (what, get) => {
+    try {
+      lines.push(...get());
+    } catch (error) {
+      lines.push(`${what}: ${error.message}`);
+    }
+  };
+  // On GitHub's Windows, these can be two disks.
+  for (const [what, dir] of [
+    ["the disk with the builds", DESKTOP],
+    ["the disk with the temporary folder", tmpdir()],
+  ]) {
+    add(what, () => {
+      const { bavail, bsize } = statfsSync(dir);
+      return [`${gib(bavail * bsize)} of ${what} are free`];
+    });
+  }
+  add("processes", () => {
+    const options = { timeout: TIMES.list };
+    // Not from WMI as in `listProcesses`, because that could be what hangs.
+    const text =
+      process.platform === "win32"
+        ? powershell(
+            "'ID, CPU seconds, MiB, name'; Get-Process | Sort-Object CPU -Descending |" +
+              " ForEach-Object { '{0} {1:n0} {2:n0} {3}' -f" +
+              " $_.Id, $_.CPU, ($_.WorkingSet64 / 1MB), $_.ProcessName }",
+            {},
+            options,
+          )
+        : read("ps", ["-A", "-o", "pid,ppid,time,rss,comm"], options);
+    return text.split(/\r?\n/).filter((line) => line.trim() !== "");
+  });
+  return lines;
+}
+
+// `stop`, or a limit of time if that comes first. `onLimit` is called right before, when
+// what `launch` started still runs. A program that `spawnSync` waits for holds the limit up,
+// so each of those has a limit of its own.
+export function stopAfter(stop, most, onLimit) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => {
+    if (!stop.aborted) {
+      try {
+        onLimit();
+      } finally {
+        limit.abort(`the limit of ${most / 60_000} min`);
+      }
+    }
+  }, most);
+  // It mustn't keep the test from ending.
+  timer.unref();
+  return AbortSignal.any([stop, limit.signal]);
 }
 
 // The numbers of the processes whose program is in one of the folders. `list` has one line
@@ -538,7 +613,7 @@ function linux({ root, home }) {
   };
 }
 
-function macos({ root, home, temp }) {
+function macos({ root, home, temp, stop }) {
   const bundle = join(root, "app", "signxline.app");
   const copy = (from, to) => read("/usr/bin/ditto", [from, to]);
   return {
@@ -557,7 +632,7 @@ function macos({ root, home, temp }) {
       copy(join(BUNDLES, "macos", "signxline.app"), app);
       const file = join(dir, releaseFiles(version).app);
       const script = join(DESKTOP, "release", "pack-macos.sh");
-      await run("pack-macos.sh", "/bin/bash", [script, app, file]);
+      await run("pack-macos.sh", "/bin/bash", [script, app, file], { stop });
       return file;
     },
     async install() {
@@ -643,6 +718,9 @@ function windows({ root, temp }) {
       powershell(
         "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } |" +
           " ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ExecutablePath }",
+        {},
+        // Asked several times while the test ends, which mustn't take until the job's limit.
+        { timeout: TIMES.list },
       ),
   };
   const readRegistry = () => {
@@ -693,6 +771,7 @@ function windows({ root, temp }) {
       readRegistry();
       isOurs = true;
       hasInstalled = true;
+      // Without `stop`: a half installation has no uninstaller.
       await run("the installer", join(root, OLD, releaseFiles(OLD).exe), ["/S"], { env });
     },
     readVersion: () =>
@@ -730,7 +809,8 @@ function checkNeeds() {
   });
   // It reads the files of all crates. Its output isn't needed.
   const args = ["metadata", "--format-version", "1", "--locked", "--offline"];
-  const { error, status } = spawnSync("cargo", args, { cwd: SOURCE, stdio: "ignore" });
+  const options = { cwd: SOURCE, stdio: "ignore", timeout: TIMES.program };
+  const { error, status } = spawnSync("cargo", args, options);
   if (error !== undefined) {
     problems.push(`cargo can't be started: ${error.message}`);
   } else if (status !== 0) {
@@ -780,6 +860,7 @@ async function build(version, { platform, root, publicKey, base, data, stop }) {
 
 // Builds both versions and signs them. Returns the offers, which have been checked.
 async function prepare({ platform, root, data, server, stop }) {
+  announce("making the keys for the updates");
   const signer = makeSigner();
   const publicKey = signer.newKey("test");
   const otherKey = signer.newKey("other");
@@ -791,6 +872,7 @@ async function prepare({ platform, root, data, server, stop }) {
     files[version] = await build(version, options);
   }
 
+  announce("signing the updates");
   const sign = (key, version, signedFor) => {
     signer.sign(key, files[version], signedFor);
     const path = `${files[version]}.sig`;
@@ -854,6 +936,7 @@ async function runCase({ platform, offers, home, temp, data, server, stop }, exp
   let wasStarted = false;
   let app = null;
   try {
+    announce(`the case with the offer: ${expected.offer}`);
     await remove(home);
     mkdirSync(temp, { recursive: true });
     await platform.install();
@@ -869,6 +952,7 @@ async function runCase({ platform, offers, home, temp, data, server, stop }, exp
 
     const early = server.serve(filesOf(offer));
     problems.push(...early.map((request) => `request before the start: ${request}`));
+    announce("the app, and its update");
     app = await launch(executable, [], { env });
     wasStarted = true;
     problems.push(...(await watchUpdate({ app, readLog, expected, stop })));
@@ -877,6 +961,7 @@ async function runCase({ platform, offers, home, temp, data, server, stop }, exp
 
     // A good update has already started the app again.
     if (!expected.installs && !stop.aborted) {
+      announce("the second start");
       const second = await startTest({ executable, logs, env, stop });
       problems.push(...second.map((problem) => `second start: ${problem}`));
     }
@@ -935,7 +1020,21 @@ async function main(args) {
   if (makePlatform === undefined) {
     return report([`the app isn't made for ${process.platform}`]);
   }
-  const stop = stopOnSignals();
+  let stop = stopOnSignals();
+  let isCleaning = false;
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const describe = (title) => {
+      announce(title);
+      describeMachine().forEach((line) => console.error(`  ${oneLine(line)}`));
+    };
+    // To compare with, and to see that this works before it is needed.
+    describe("the computer at the start");
+    stop = stopAfter(stop, TIMES.all, () => {
+      if (!isCleaning) {
+        describe("this takes too long. The computer now");
+      }
+    });
+  }
   const problems = [];
   const root = attempt(problems, "temporary folder", () =>
     // Its real path: macOS doesn't restart an app through a link, and Windows can have a
@@ -949,10 +1048,11 @@ async function main(args) {
   // Emptied before each case. `data` is in the built apps, so it is always the same.
   const home = join(root, "home");
   const folders = { root, home, temp: join(home, "temp"), data: join(home, "data") };
-  const platform = makePlatform(folders);
+  const platform = makePlatform({ ...folders, stop });
   let server = null;
   try {
     attempt(problems, "this computer", () => platform.check());
+    announce("looking for what the builds need");
     problems.push(...checkNeeds());
     if (problems.length === 0) {
       // Until the end, because its port is in the built apps.
@@ -971,6 +1071,8 @@ async function main(args) {
   }
 
   // Each of them also if another one fails.
+  isCleaning = true;
+  announce("cleaning up");
   const isKept = process.env.UPDATE_TEST_KEEP === "1";
   for (const step of [
     () => platform.finish(),

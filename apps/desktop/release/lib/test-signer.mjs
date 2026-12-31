@@ -11,6 +11,9 @@ const COMMAND = fileURLToPath(
   new URL("../../node_modules/@tauri-apps/cli/tauri.js", import.meta.url),
 );
 
+// The most for one call, in milliseconds. It takes a moment, so this only ends one that hangs.
+const TIMEOUT = 5 * 60_000;
+
 // The output is never shown, because it can have a key in it.
 function run(dir, args) {
   if (!existsSync(COMMAND)) {
@@ -22,11 +25,15 @@ function run(dir, args) {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("TAURI_")),
   );
-  const { status } = spawnSync(process.execPath, [COMMAND, "signer", ...args], {
+  const { error, status } = spawnSync(process.execPath, [COMMAND, "signer", ...args], {
     cwd: dir,
     env,
     stdio: "ignore",
+    timeout: TIMEOUT,
   });
+  if (error !== undefined) {
+    throw new Error(`\`tauri signer ${args[0]}\` couldn't run to its end: ${error.message}`);
+  }
   if (status !== 0) {
     throw new Error(
       `\`tauri signer ${args[0]}\` failed. Run \`make desktop-test\`, which installs the right version.`,
