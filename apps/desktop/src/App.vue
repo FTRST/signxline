@@ -386,7 +386,8 @@ async function show(isNew = false): Promise<boolean> {
 // What the app says about unsaved work. Undefined if it doesn't answer.
 async function readUnsaved(): Promise<boolean | undefined> {
   try {
-    return (await readDocument())?.unsaved ?? false;
+    const found = await readDocument();
+    return !!found && (found.unsaved || found.unsavedEntries);
   } catch (reason) {
     knownError<DocumentError>(reason, "document");
     return undefined;
@@ -431,7 +432,8 @@ async function sayNotClosed(outcome: "unsaved" | "saving" | undefined) {
 async function sayUnsaved() {
   // Else the user would be told to save something that isn't there.
   if (!view.value) await show();
-  await say(view.value ? strings.unsaved : strings.documentFailed);
+  const entries = server.value?.hasWork() ? serverText.unsaved + " " : "";
+  await say(view.value ? entries + strings.unsaved : strings.documentFailed);
 }
 
 function sayWhyNot(kind: DocumentError["kind"] | undefined) {

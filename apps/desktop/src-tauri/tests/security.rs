@@ -114,22 +114,29 @@ fn there_is_one_capability_file() {
 /// second window, or one without them, could go anywhere.
 #[test]
 fn window_is_built_in_one_place() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut source = String::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        // Left by tools. Without `#[path]`, which is refused below, no module
-        // can be in there.
-        if path.file_name().unwrap().to_string_lossy().starts_with('.') {
-            continue;
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            // Left by tools. Without `#[path]`, which is refused below, no module
+            // can be in there.
+            if path.file_name().unwrap().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            // Not `is_dir`: a link isn't followed, and fails below.
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(path);
+                continue;
+            }
+            assert!(
+                path.extension().is_some_and(|extension| extension == "rs"),
+                "{}",
+                path.display()
+            );
+            source += &fs::read_to_string(path).unwrap();
         }
-        // A folder would have to be searched too.
-        assert!(
-            path.extension().is_some_and(|extension| extension == "rs"),
-            "{}",
-            path.display()
-        );
-        source += &fs::read_to_string(path).unwrap();
     }
 
     // Also finds `WebviewWindowBuilder`.

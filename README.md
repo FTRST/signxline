@@ -113,8 +113,9 @@ yet, and how to upgrade.
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md), for Linux, macOS and Windows. It opens a
 PDF, lets you fill it in and sign it, and saves a flattened copy, with a digital
-seal if you like. All of that works without a network. It can't send documents
-for signature yet, and there is no release of it.
+seal if you like. All of that works without a network. Connected to a server, it can
+also send the PDF for signature, follow it and download the result; see [how to
+connect it](apps/desktop/README.md#the-server). There is no release of it.
 
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).

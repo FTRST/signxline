@@ -2,10 +2,10 @@
 import { computed, onMounted, ref, shallowRef, useTemplateRef } from "vue";
 import * as api from "../api";
 import { server as s } from "../strings";
-import { problem, outcome } from "./messages";
+import { problem, outcome, when } from "./messages";
 import type { EnvelopeView } from "./types";
 const props = defineProps<{ id: string }>();
-const emit = defineEmits<{ back: [string]; lock: [boolean]; settled: [] }>();
+const emit = defineEmits<{ back: []; lock: [boolean]; settled: [] }>();
 const view = shallowRef<EnvelopeView>();
 const title = useTemplateRef<HTMLElement>("title");
 const note = ref("");
@@ -27,13 +27,22 @@ async function run(action: () => Promise<void>) {
     title.value?.focus();
   }
 }
+// The app has said that it was sent. If it couldn't write that down, a reading can still
+// call it unknown.
+let isSent = false;
 async function read() {
-  view.value = await api.envelope(props.id);
+  const now = await api.envelope(props.id);
+  view.value = isSent ? { ...now, state: "sent" } : now;
   emit("settled");
+}
+async function refresh() {
+  await read();
+  note.value = "";
 }
 async function check(send: boolean) {
   const result = await (send ? api.sendDraft : api.checkSend)(props.id);
   note.value = outcome(result);
+  isSent ||= result.state === "sent";
   emit("settled");
   // Keep the last reading if the refresh fails, but never offer to send
   // a draft again after the app confirmed it was sent.
@@ -64,16 +73,18 @@ onMounted(() => run(read));
   <h3 ref="title" tabindex="-1">{{ view?.subject || id }}</h3>
   <div role="status">
     {{ note }} {{ error }}
-    <p v-if="view && !busy">{{ s.read }} {{ view.read }}</p>
+    <template v-if="view && !busy">
+      <p>{{ status }}</p>
+      <p>{{ s.read }} {{ when(view.read) }}</p>
+    </template>
   </div>
   <fieldset :disabled="busy">
-    <button @click="emit('back', note)">{{ s.sent }}</button>
-    <button @click="run(read)">{{ s.refresh }}</button>
+    <button @click="emit('back')">{{ s.sent }}</button>
+    <button @click="run(refresh)">{{ s.refresh }}</button>
     <button @click="run(api.openConsole)">{{ s.console }}</button>
     <template v-if="view">
-      <p>{{ status }}</p>
-      <p v-if="view.state === 'sent' && view.sent">{{ s.time }} {{ view.sent }}</p>
-      <p v-if="view.changed">{{ s.changed }} {{ view.changed }}</p>
+      <p v-if="view.state === 'sent' && view.sent">{{ s.time }} {{ when(view.sent) }}</p>
+      <p v-if="view.changed">{{ s.changed }} {{ when(view.changed) }}</p>
       <h4>{{ s.signers }}</h4>
       <ul>
         <li v-for="(person, i) in view.signers" :key="i">

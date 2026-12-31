@@ -50,6 +50,8 @@ struct Inner {
     lock: Option<File>,
     record: Option<Record>,
     kept: bool,
+    /// The password store may have an entry for the record, also one that it doesn't give.
+    stored: bool,
     tokens: Option<Tokens>,
     rest: Option<Address>,
     pending: Option<Login>,
@@ -137,11 +139,22 @@ impl Connection {
             writes: Mutex::default(),
         }
     }
-    pub fn system(dir: PathBuf, open: login::Browser) -> Result<Self, Error> {
+    pub fn system(
+        dir: PathBuf,
+        open: login::Browser,
+        test_port: Option<u16>,
+    ) -> Result<Self, Error> {
+        let mut settings = Settings::new(open);
+        let store: Store = if let Some(port) = test_port {
+            settings.ports = vec![port];
+            std::sync::Arc::new(vault::Temporary::default())
+        } else {
+            std::sync::Arc::new(vault::System)
+        };
         Ok(Self::new(
             dir,
-            std::sync::Arc::new(vault::System),
-            Settings::new(open),
+            store,
+            settings,
             Http::new(Duration::from_secs(10), Duration::from_secs(60))?,
         ))
     }
@@ -152,17 +165,16 @@ impl Connection {
         let mut i = self.inner.lock().await;
         if i.lock.is_none() {
             let lock = lock::take(&self.dir)?;
-            i.record = match files::read(&self.path()) {
-                Ok(record) => record,
-                // Nobody could log in again if it stayed. It only costs a login.
-                Err(_) if std::fs::read(self.path()).is_ok() => {
-                    let kept = self.dir.join("connection.json.bad");
-                    std::fs::rename(self.path(), kept).map_err(|_| Error::File)?;
-                    None
+            if let Some(bytes) = files::bytes(&self.path())? {
+                i.record = serde_json::from_slice(&bytes).ok();
+                if i.record.is_none() {
+                    // Nobody could log in again if it stayed. It only costs a login.
+                    let bad = self.dir.join("connection.json.bad");
+                    std::fs::rename(self.path(), bad).map_err(|_| Error::File)?;
                 }
-                Err(error) => return Err(error),
-            };
+            }
             i.kept = i.record.as_ref().is_some_and(|r| !r.needs_login_on_restart);
+            i.stored = i.kept;
             i.lock = Some(lock);
         }
         Ok(i)
@@ -285,7 +297,7 @@ impl Connection {
             return Err(e);
         }
         let old = i.record.replace(record);
-        let remove = i.kept;
+        let remove = std::mem::replace(&mut i.stored, kept);
         i.tokens = Some(login.tokens);
         i.kept = kept;
         i.rest = Some(rest);
@@ -310,7 +322,8 @@ impl Connection {
         let old = i.record.take();
         i.tokens = None;
         i.rest = None;
-        let remove = std::mem::take(&mut i.kept);
+        i.kept = false;
+        let remove = std::mem::take(&mut i.stored);
         drop(i);
         if remove && let Some(old) = old {
             self.remove(old.id).await
@@ -357,31 +370,34 @@ impl Connection {
         if matches!(answer, Err(Error::LoggedOut)) {
             i.tokens = None;
             i.rest = None;
-            let remove = std::mem::take(&mut i.kept);
+            i.kept = false;
+            // An entry that can't be read now may still be good after a restart.
+            let remove = known && std::mem::take(&mut i.stored);
             let record = i.record.as_mut().ok_or(Error::Cancelled)?;
-            record.needs_login_on_restart = true;
             let saved = if known {
+                record.needs_login_on_restart = true;
                 files::write(&self.path(), record)
             } else {
                 Ok(())
             };
             drop(i);
-            if remove && known {
+            if remove {
                 self.remove(r.id).await
             }
             saved?;
             return Err(Error::LoggedOut);
         }
         let tokens = answer?;
-        let kept = i.kept;
+        let (kept, stored) = (i.kept, i.stored);
         drop(i);
         // The old token has been spent. Save its replacement before using access.
         let saved = vault::put(&self.store, r.id, &r.server, r.key, &tokens.refresh).await;
-        if kept && !saved {
+        if stored && !saved {
             self.remove(r.id).await
         }
         let mut i = self.inner.lock().await;
         i.kept = saved;
+        i.stored = saved;
         i.tokens = Some(tokens);
         i.generation += 1;
         if kept != saved {
@@ -592,6 +608,39 @@ mod tests {
         assert!(dir.path().join("connection.json.bad").exists());
         let id = AccountId::new();
         assert!(c.install(login(id), id, 0).await.unwrap().logged_in);
+    }
+
+    /// A folder in its place can't be read, and says nothing about what a file would have.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_now_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = app(&dir, Arc::new(Memory::default()));
+        std::fs::create_dir(c.path()).unwrap();
+        assert_eq!(c.state().await.unwrap_err(), Error::File);
+        assert!(c.path().exists() && !dir.path().join("connection.json.bad").exists());
+    }
+
+    #[tokio::test]
+    async fn a_locked_store_does_not_leave_its_entry_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Memory::default());
+        let account = AccountId::new();
+        let c = app(&dir, store.clone());
+        c.state().await.unwrap();
+        c.install(login(account), account, 0).await.unwrap();
+        drop(c);
+        store.no_read.store(true, Ordering::SeqCst);
+        let c = app(&dir, store.clone());
+        assert!(matches!(c.target().await, Err(Error::LoggedOut)));
+        assert!(!c.state().await.unwrap().logged_in);
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        drop(c);
+        // It is still good once the store can be read again.
+        assert!(app(&dir, store.clone()).state().await.unwrap().kept);
+        let c = app(&dir, store.clone());
+        assert!(matches!(c.target().await, Err(Error::LoggedOut)));
+        c.disconnect().await.unwrap();
+        assert!(store.entries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ import { onMounted, ref, shallowRef, nextTick, useTemplateRef } from "vue";
 import * as api from "../api";
 import { server as s } from "../strings";
 import Envelope from "./Envelope.vue";
-import { problem, outcome } from "./messages";
+import { problem, outcome, when } from "./messages";
 import type { SentPage } from "./types";
 const emit = defineEmits<{ lock: [boolean]; settled: [] }>();
 const page = shallowRef<SentPage>();
@@ -17,7 +17,7 @@ async function read(start = page.value?.start ?? 0, check?: string) {
   if (busy.value) return;
   busy.value = true;
   error.value = "";
-  if (check || start !== page.value?.start) note.value = "";
+  note.value = "";
   try {
     if (check) {
       const result = await api.checkSend(check);
@@ -38,9 +38,8 @@ async function read(start = page.value?.start ?? 0, check?: string) {
     title.value?.focus();
   }
 }
-function back(result: string) {
+function back() {
   selected.value = "";
-  note.value = result;
   void read();
 }
 async function consolePage() {
@@ -64,7 +63,7 @@ onMounted(() => read());
     <h3 tabindex="-1" ref="title">{{ s.sent }}</h3>
     <div role="status">
       <p>{{ note }} {{ error }}</p>
-      <p v-if="page && !busy">{{ s.read }} {{ page.read }}</p>
+      <p v-if="page && !busy">{{ s.read }} {{ when(page.read) }}</p>
     </div>
     <fieldset :disabled="busy">
       <template v-if="reset">
@@ -89,8 +88,8 @@ onMounted(() => read());
               <button @click="read(page.start, item.id)">{{ s.check }}</button>
               <button @click="selected = item.id">{{ s.draft }}</button>
             </template>
-            <p>{{ s.dateLabel[item.state] }} {{ item.at }}</p>
-            <p v-if="item.envelope?.changed">{{ s.changed }} {{ item.envelope.changed }}</p>
+            <p>{{ s.recorded }} {{ when(item.at) }}</p>
+            <p v-if="item.envelope?.changed">{{ s.changed }} {{ when(item.envelope.changed) }}</p>
           </article>
           <button v-if="page.start" @click="read(Math.max(0, page.start - 25))">
             {{ s.previous }}

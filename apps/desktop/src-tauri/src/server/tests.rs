@@ -129,9 +129,13 @@ pub(super) struct Memory {
     pub(super) entries: Mutex<HashMap<String, Secret>>,
     pub(super) no_write: AtomicBool,
     pub(super) no_delete: AtomicBool,
+    pub(super) no_read: AtomicBool,
 }
 impl vault::Vault for Memory {
     fn read(&self, id: &str) -> Option<Secret> {
+        if self.no_read.load(Ordering::SeqCst) {
+            return None;
+        }
         self.entries.lock().unwrap().get(id).cloned()
     }
     fn write(&self, id: &str, value: Secret) -> bool {

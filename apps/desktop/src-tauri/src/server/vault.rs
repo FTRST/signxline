@@ -90,3 +90,19 @@ pub async fn remove(store: &Store, id: IntegrationKeyId) -> bool {
         .await
         .unwrap_or(false)
 }
+
+#[derive(Default)]
+pub(super) struct Temporary(std::sync::Mutex<std::collections::HashMap<String, Secret>>);
+impl Vault for Temporary {
+    fn read(&self, id: &str) -> Option<Secret> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+    fn write(&self, id: &str, value: Secret) -> bool {
+        self.0.lock().unwrap().insert(id.into(), value);
+        true
+    }
+    fn delete(&self, id: &str) -> bool {
+        self.0.lock().unwrap().remove(id);
+        true
+    }
+}

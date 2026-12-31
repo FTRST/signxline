@@ -445,7 +445,7 @@ export const server = {
   prepareFailed: "The app couldn’t take your last changes. Check your entries and try again.",
   dot: "·",
   space: " ",
-  dateLabel: { sent: "Sent on", unknown: "Recorded on", draft: "Recorded on" },
+  recorded: "On this list since",
   title: "Server connection",
   connect: "Connect",
   login: "Log in again",

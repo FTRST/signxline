@@ -96,16 +96,35 @@ impl Entries {
         }
         Ok(json!({"signers":signers}))
     }
+    /// The file goes straight into the text of the request: as a value of `serde_json` it
+    /// would be in memory several times, and it can have 256 MiB.
     pub fn body(&self, recipients: Value, name: &str, pdf: Vec<u8>) -> bytes::Bytes {
-        json!({
-            "status": "created", "emailSubject": self.subject, "emailBlurb": self.message,
-            "recipients": recipients, "documents": [{
-                "documentId": "1", "name": name, "fileExtension": "pdf",
-                "documentBase64": BASE64_STANDARD.encode(pdf)
-            }]
+        const MARK: &str = "@";
+        const CONTENT: &str = "\"documentBase64\":\"";
+        let document = json!({
+            "documentId": "1", "name": name, "fileExtension": "pdf", "documentBase64": MARK
         })
-        .to_string()
-        .into()
+        .to_string();
+        let start = json!({
+            "status": "created", "emailSubject": self.subject, "emailBlurb": self.message,
+            "recipients": recipients
+        })
+        .to_string();
+        // A quote in a name is escaped, so the first of these is the property itself.
+        let (before, after) = document
+            .split_once(&format!("{CONTENT}{MARK}"))
+            .unwrap_or_default();
+        let start = start.strip_suffix('}').unwrap_or_default();
+        let size = start.len() + document.len() + 4 * pdf.len().div_ceil(3) + 32;
+        let mut text = String::with_capacity(size);
+        text.push_str(start);
+        text.push_str(",\"documents\":[");
+        text.push_str(before);
+        text.push_str(CONTENT);
+        BASE64_STANDARD.encode_string(pdf, &mut text);
+        text.push_str(after);
+        text.push_str("]}");
+        text.into()
     }
 }
 
@@ -128,13 +147,14 @@ mod tests {
     fn draft_contains_the_copy_and_no_path() {
         let e = entries();
         let recipients = e.recipients(&[page()]).unwrap();
-        let bytes = e.body(recipients.clone(), "form.pdf", b"%PDF-".to_vec());
+        let name = r#"a","documentBase64":"@.pdf"#;
+        let bytes = e.body(recipients.clone(), name, b"%PDF-".to_vec());
         let request: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             request,
             json!({
                 "status":"created","emailSubject":"S","emailBlurb":"","recipients":recipients,
-                "documents":[{"documentId":"1","name":"form.pdf","fileExtension":"pdf","documentBase64":"JVBERi0="}]
+                "documents":[{"documentId":"1","name":name,"fileExtension":"pdf","documentBase64":"JVBERi0="}]
             })
         );
     }

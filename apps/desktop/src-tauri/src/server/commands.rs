@@ -29,6 +29,8 @@ struct Server {
     upload: Mutex<Arc<Stop>>,
     download: Mutex<Arc<Stop>>,
 }
+pub(crate) struct TestServer(pub u16);
+
 pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) {
     let handle = app.clone();
     let open = Arc::new(move |url: url::Url| {
@@ -36,11 +38,9 @@ pub(crate) fn setup<R: Runtime>(app: &AppHandle<R>) {
             .then_some(())
             .ok_or(Error::Browser)
     });
-    let connection = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .and_then(|dir| Connection::system(dir, open).ok());
+    let connection = app.path().app_data_dir().ok().and_then(|dir| {
+        Connection::system(dir, open, app.try_state::<TestServer>().map(|test| test.0)).ok()
+    });
     app.manage(Server {
         connection,
         ..Default::default()

@@ -121,7 +121,10 @@ export interface DocumentView {
   pages: PageSize[];
   fields: DocumentField[];
   values: Values;
+  // Whether a copy would have more than the last one.
   unsaved: boolean;
+  // Whether there are entries for sending that weren't sent.
+  unsavedEntries: boolean;
   hasSignature: boolean;
   hasInitials: boolean;
 }

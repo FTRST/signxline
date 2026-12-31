@@ -8,10 +8,16 @@ use std::{
 };
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+    bytes(path)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::File))
+        .transpose()
+}
+
+/// None if there is no file. A caller that treats a damaged file in another way than one
+/// that can't be read now reads it with this.
+pub(super) fn bytes(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| Error::File),
+        Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Error::File),
     }

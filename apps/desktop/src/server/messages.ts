@@ -12,6 +12,13 @@ export function problem(reason: unknown) {
   return text;
 }
 
+// In the way of the person's system. What isn't a time stays as it is.
+export function when(text: string) {
+  const time = new Date(text);
+  if (Number.isNaN(time.getTime())) return text;
+  return time.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
 export function outcome(result: SendOutcome) {
   return [
     s.state[result.state],

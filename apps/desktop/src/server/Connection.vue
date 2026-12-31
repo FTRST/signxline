@@ -65,6 +65,10 @@ async function run(action: () => Promise<ConnectionState>, login = false) {
     if (message.value === s.errors.secondInstance) {
       second.value = true;
       screen.value = undefined;
+    } else if (state.value) {
+      // A part may have been done, for example the login removed and the list not.
+      const now = await api.connection().catch(() => undefined);
+      if (now && mine === request) state.value = now;
     }
   } finally {
     if (mine === request) {

@@ -258,6 +258,10 @@ test("checks the existing record and sends only the draft shown by the server", 
   expect(calls("send_draft")).toEqual([{ id: "u" }]);
   expect(calls("send_document")).toHaveLength(0);
   expect(root.textContent).toContain(s.notRecorded);
+  // The app said that it was sent, whatever a reading says afterwards.
+  expect(root.textContent).not.toContain(s.state.unknown);
+  expect(root.textContent).toContain(s.state.sent);
+  expect(Array.from(root.querySelectorAll("button"), (b) => b.textContent)).not.toContain(s.draft);
 });
 test("a failed envelope refresh keeps the reading and a missing certificate stops download", async () => {
   answer.sent = () => ({
@@ -309,4 +313,49 @@ test("discard waits for the answer to the question", async () => {
   await press(s.discard);
   expect(calls("discard_send_entries")).toEqual([{ document: 1 }]);
   expect(root.querySelector("dialog")).toBeNull();
+});
+
+test("a new reading replaces what was said before, and is announced", async () => {
+  answer.sent = () => ({
+    unsettled: [{ id: "u", state: "unknown", at: "then", envelope: { subject: "Letter" } }],
+    items: [],
+    total: 0,
+    start: 0,
+    read: "now",
+  });
+  let status = "created";
+  answer.check_send = () => ({ state: "unknown", error: { kind: "offline" } });
+  answer.envelope = () => ({
+    state: status === "created" ? "unknown" : "sent",
+    subject: "Letter",
+    status,
+    signers: [],
+    read: "now",
+  });
+  await mount();
+  await press(s.sent);
+  expect(root.textContent).toContain(s.recorded);
+  await press("Letter");
+  await press(s.check);
+  expect(root.textContent).toContain(s.errors.offline);
+  status = "completed";
+  await press(s.refresh);
+  expect(root.textContent).not.toContain(s.state.unknown);
+  expect(root.textContent).not.toContain(s.errors.offline);
+  const said = Array.from(root.querySelectorAll("[role=status]"), (part) => part.textContent);
+  expect(said.join()).toContain(s.status.completed);
+});
+test("a disconnect that couldn't clear the list still shows the login", async () => {
+  let state = connected;
+  answer.connection = () => state;
+  answer.disconnect = () => {
+    state = disconnected as unknown as typeof connected;
+    return Promise.reject({ kind: "sentListUnreadable" });
+  };
+  await mount();
+  await press(s.title);
+  await press(s.disconnect);
+  expect(root.textContent).toContain(s.errors.sentListUnreadable);
+  expect(root.textContent).toContain(s.address);
+  expect(root.textContent).not.toContain(s.disconnect);
 });

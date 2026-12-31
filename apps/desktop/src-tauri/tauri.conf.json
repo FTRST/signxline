@@ -25,7 +25,7 @@
     "homepage": "https://github.com/occupysaas/signxline",
     "category": "Productivity",
     "shortDescription": "Desktop app of the open-source project signxline",
-    "longDescription": "Opens a PDF, lets you fill it in and sign it, and saves a flattened copy, with a digital seal if you like. It does all of that on your computer, without a network. This is an early version.",
+    "longDescription": "Opens a PDF, lets you fill it in and sign it, and saves a flattened copy, with a digital seal if you like. It does all of that on your computer, without a network. If you connect it to a signxline server, it can also send the PDF to others for signature. This is an early version.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

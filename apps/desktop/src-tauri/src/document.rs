@@ -1131,7 +1131,8 @@ impl Documents {
             pages: open.pages.clone(),
             fields: fields.map(|field| ViewField::new(field, open)).collect(),
             values: open.values.clone(),
-            unsaved: open.unsaved || open.send.unsaved,
+            unsaved: open.unsaved,
+            unsaved_entries: open.send.unsaved,
             has_signature: state.signature.is_some(),
             has_initials: state.initials.is_some(),
         })
@@ -1196,7 +1197,10 @@ pub(crate) struct View {
     pages: Vec<PageSize>,
     fields: Vec<ViewField>,
     values: Values,
+    /// A copy would have more than the last one.
     unsaved: bool,
+    /// So have the entries for sending, which no copy has.
+    unsaved_entries: bool,
     has_signature: bool,
     has_initials: bool,
 }
@@ -2685,6 +2689,7 @@ pub(crate) mod tests {
                 }],
             },
             "unsaved": true,
+            "unsavedEntries": false,
             "hasSignature": true,
             "hasInitials": false,
         });
@@ -2820,6 +2825,8 @@ mod send_tests {
         assert_eq!(d.close(true).0, CloseOutcome::Saving);
         drop(sending);
         assert!(is_unsaved(&d) && !d.hold() && !d.may_open().unwrap() && !d.ask_to_close());
+        let view = d.view().unwrap();
+        assert!(!view.unsaved && view.unsaved_entries);
         assert_eq!(d.close(false).0, CloseOutcome::Unsaved);
         d.sent((n + 1, 1));
         d.sent((n, 2));

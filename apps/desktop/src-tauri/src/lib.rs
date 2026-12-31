@@ -52,6 +52,13 @@ pub struct Hooks<R: Runtime> {
     pub dialogs: Arc<dyn Dialogs<R>>,
 }
 
+impl<R: Runtime> Hooks<R> {
+    /// Isolate the test from the system password store and the app's fixed ports.
+    pub fn with_test_server(builder: Builder<R>, callback_port: u16) -> Builder<R> {
+        builder.manage(server::commands::TestServer(callback_port))
+    }
+}
+
 /// Opens the window and returns when the app is closed.
 pub fn run() -> tauri::Result<()> {
     let mut builder = Builder::default();

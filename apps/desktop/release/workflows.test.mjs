@@ -456,6 +456,7 @@ rule("rights_and_environments_are_those_of_the_spec", ({ DESKTOP, RELEASE, PUBLI
       checks: [null, null],
       deny: [null, null],
       unit: [null, null],
+      server: [null, null],
       package: [null, null],
       update: [null, null],
     },
@@ -481,6 +482,7 @@ rule("jobs_run_only_on_these_computers", ({ DESKTOP, RELEASE, PUBLISH }) => {
     checks: "ubuntu-22.04",
     deny: "ubuntu-22.04",
     unit: "${{ matrix.os }}",
+    server: "ubuntu-22.04",
     package: "${{ matrix.os }}",
     update: "${{ matrix.os }}",
   });
@@ -502,7 +504,9 @@ rule("jobs_run_only_on_these_computers", ({ DESKTOP, RELEASE, PUBLISH }) => {
 rule("jobs_have_a_time_limit", (workflows) => {
   // Without one, GitHub stops a job that hangs only after six hours.
   for (const { where, file, name, job } of listJobs(workflows)) {
-    const minutes = file === "RELEASE" && name === "build-macos" ? "120" : "60";
+    const minutes =
+      file === "DESKTOP" && name === "server" ? "30" :
+      file === "RELEASE" && name === "build-macos" ? "120" : "60";
     assert.equal(job["timeout-minutes"], minutes, where);
   }
 });
@@ -611,6 +615,8 @@ rule("expressions_are_only_the_known_ones", ({ DESKTOP, RELEASE, PUBLISH }) => {
   ];
   assert.deepEqual(others(DESKTOP).sort(), [
     "${{ matrix.os }}",
+    "desktop-server-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.lock') }}",
+    "github.ref == 'refs/heads/main'",
     "runner.os != 'macOS'",
     "runner.os == 'Linux'",
     "runner.os == 'Windows'",
@@ -679,7 +685,7 @@ rule("variables_are_only_the_known_ones", (workflows) => {
   const ofJobs = (workflow) => mapJobs(workflow, ({ env = null }) => env);
   const target = "apps/desktop/src-tauri/target";
   const BUNDLE = `${target}/release/bundle`;
-  assert.deepEqual(ofJobs(DESKTOP), { checks: null, deny: null, unit: null, package: null, update: null });
+  assert.deepEqual(ofJobs(DESKTOP), { checks: null, deny: null, unit: null, server: null, package: null, update: null });
   assert.deepEqual(ofJobs(RELEASE), {
     check: null,
     "build-linux": { VERSION, BUNDLE },
@@ -699,7 +705,7 @@ rule("variables_are_only_the_known_ones", (workflows) => {
     ...Object.entries(SECRETS[job]),
   ];
   const [check, sign] = withSecrets("sign-updates");
-  assert.deepEqual(ofSteps(DESKTOP), { checks: [], deny: [], unit: [], package: [], update: [] });
+  assert.deepEqual(ofSteps(DESKTOP), { checks: [], deny: [], unit: [], server: [], package: [], update: [] });
   assert.deepEqual(ofSteps(RELEASE), {
     check: [],
     "build-linux": [],
@@ -740,7 +746,7 @@ const CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262";
 const DOWNLOAD = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093";
 const UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
 
-rule("only_three_actions_are_used", ({ texts, DESKTOP, RELEASE, PUBLISH }) => {
+rule("only_known_actions_are_used", ({ texts, DESKTOP, RELEASE, PUBLISH }) => {
   const used = (workflow) => [
     ...new Set(
       Object.values(workflow.jobs).flatMap(({ steps }) => steps.flatMap(({ uses = [] }) => uses)),
@@ -749,7 +755,12 @@ rule("only_three_actions_are_used", ({ texts, DESKTOP, RELEASE, PUBLISH }) => {
   assert.deepEqual(used(RELEASE).sort(), [CHECKOUT, DOWNLOAD, UPLOAD]);
   // These two have nothing to hand over. The first one has no secrets and may only read.
   assert.deepEqual(used(PUBLISH), [CHECKOUT]);
-  assert.deepEqual(used(DESKTOP), ["actions/checkout@v4"]);
+  assert.deepEqual(used(DESKTOP), [
+    "actions/checkout@v4",
+    "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+    "actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25",
+    "actions/cache/save@caa296126883cff596d87d8935842f9db880ef25",
+  ]);
 
   // With the comment that says which version it is.
   const allowed = [CHECKOUT, DOWNLOAD, UPLOAD].map((action) => `- uses: ${action} # v4`);
@@ -769,6 +780,7 @@ rule("checkout_leaves_no_token_behind", ({ DESKTOP, RELEASE, PUBLISH }) => {
     checks: plain,
     deny: plain,
     unit: plain,
+    server: plain,
     package: plain,
     update: plain,
   });
@@ -1733,7 +1745,7 @@ const CHANGES = {
       `      - uses: ${UPLOAD} # v4\n        with:\n          name: signatures\n`,
       "      - uses: actions/upload-artifact@v4\n        with:\n          name: signatures\n",
     ),
-    "only_three_actions_are_used",
+    "only_known_actions_are_used",
   ],
   "the update key without its environment": [
     replace(
@@ -1768,7 +1780,7 @@ test("changes_of_going_live_are_noticed", () => {
     [
       "a comment with another version",
       replace(`${CHECKOUT} # v4`, `${CHECKOUT} # v5`),
-      "only_three_actions_are_used",
+      "only_known_actions_are_used",
     ],
     [
       "another computer",
