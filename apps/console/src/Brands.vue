@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { brandRequest, LostSession, Refused, type Brand } from "./api";
+import { editingBrand } from "./queue";
+import { en } from "./strings";
 import { visible } from "./switch";
 
 const emit = defineEmits<{ lost: []; close: [] }>();
 const rows = ref<Brand[]>([]);
 const draft = ref<Brand>();
+// Logos save by themselves.
+const form = (b?: Brand) => b && JSON.stringify([b.name, b.signing, b.sending,
+  colors.map(c => b.colors[c.key] || "")]);
+const opened = ref<string>();
 const busy = ref(false);
 const error = ref("");
 const field = ref("");
@@ -44,7 +50,8 @@ function release() {
   images.value = {};
 }
 let active = true;
-onUnmounted(() => { active = false; release(); });
+watch(() => !!draft.value && form(draft.value) !== opened.value, now => { editingBrand.value = now; }, { flush: "sync" });
+onUnmounted(() => { active = editingBrand.value = false; release(); });
 async function run(task: () => Promise<void>, target: string, problem: string) {
   if (busy.value) return;
   busy.value = true;
@@ -76,6 +83,7 @@ async function list() {
   draft.value = undefined;
 }
 function reload() { return run(list, "brands", "Could not load brands."); }
+function back() { if (!editingBrand.value || confirm(en.abandon)) return reload(); }
 onMounted(reload);
 function path(b: Brand, slot: string) { return "/" + b.id + "/logos/" + slot; }
 async function image(b: Brand, slot: string) {
@@ -87,6 +95,7 @@ function edit(b?: Brand) {
     release();
     draft.value = b ? { ...b, colors: { ...b.colors } } :
       { id: "", name: "", signing: false, sending: false, colors: {}, logos: [], revision: "" };
+    opened.value = form(draft.value);
     if (b) for (const slot of b.logos) await image(b, slot);
   }, "brand-name", "Could not load the logos.");
 }
@@ -135,7 +144,7 @@ function logo(b: Brand, slot: string, event?: Event) {
   <h2 id="brands" tabindex="-1">Brands</h2>
   <p role="status">{{ busy ? "Working…" : status }}</p>
   <p v-if="error" id="brand-error" tabindex="-1" role="alert">{{ error }}</p>
-  <button v-if="error" :disabled="busy" @click="reload">Reload brand list</button>
+  <button v-if="error" :disabled="busy" @click="back">Reload brand list</button>
   <fieldset :disabled="busy">
     <legend>{{ draft ? (draft.id ? "Edit brand" : "New brand") : "Account brands" }}</legend>
     <template v-if="!draft">
@@ -184,7 +193,7 @@ function logo(b: Brand, slot: string, event?: Event) {
           <button v-if="draft.logos.includes(slot)" @click="logo(draft, slot)">Remove {{ slot }} logo</button>
         </div>
       </template>
-      <button @click="reload">Back to brands</button>
+      <button @click="back">Back to brands</button>
     </template>
   </fieldset>
 </template>

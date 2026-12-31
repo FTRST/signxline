@@ -231,8 +231,8 @@ async fn dispatch(
     let mut previous = None;
     let mut refreshed = false;
     let mut retry_list = op == Operation::List;
-    let mut staged = None;
-    let mut staged_logo = None;
+    let mut staged: Option<(_, signxline_store::BlobMeta)> = None;
+    let mut staged_logo: Option<signxline_store::BlobMeta> = None;
     let mut hashes = None;
     let mut image: Option<Response> = None;
     let mut losses = 0;
@@ -253,7 +253,7 @@ async fn dispatch(
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                if let Some((_, meta)) = staged {
+                if let Some(meta) = staged.map(|s| s.1).or(staged_logo) {
                     crate::intake::discard(&state.blobs, &[meta]).await;
                 }
                 return Err(store_error(error));
@@ -463,10 +463,13 @@ async fn dispatch(
                     Json(visit::finish(&mut ctx, finish).await?).into_response()
                 }
                 Operation::Brands(action) => {
-                    match brands::handle(&mut ctx, action, destination, &bytes, staged_logo.take())
+                    match brands::handle(&mut ctx, action, destination, &bytes, staged_logo.clone())
                         .await?
                     {
-                        brands::Reply::Done(r) => r,
+                        brands::Reply::Done(r, gone) => {
+                            removed = gone;
+                            r
+                        }
                         task => {
                             logo = Some(task);
                             return Ok(None);
@@ -555,7 +558,7 @@ async fn dispatch(
                                 ([("content-type", meta.content_type)], data).into_response()
                             );
                         }
-                        brands::Reply::Done(_) => return Err(ApiError::Internal),
+                        brands::Reply::Done(..) => return Err(ApiError::Internal),
                     }
                 }
                 if let Some(place) = store_file {
@@ -644,7 +647,7 @@ async fn dispatch(
                 if let Err(error) = committed {
                     // A lost commit reply can also mean success. Wait for the
                     // login lock and check the blob before removing the object.
-                    if let Some((_, meta)) = staged
+                    if let Some(meta) = staged.map(|s| s.1).or(staged_logo)
                         && let Ok(mut check) = state.store.begin().await
                         && policy::authenticate(
                             &mut *check,
@@ -668,7 +671,7 @@ async fn dispatch(
             }
             _ => {
                 let rollback = tx.rollback().await;
-                if let Some((_, meta)) = staged {
+                if let Some(meta) = staged.map(|s| s.1).or(staged_logo) {
                     crate::intake::discard(&state.blobs, &[meta]).await;
                 }
                 rollback.map_err(store_error)?;

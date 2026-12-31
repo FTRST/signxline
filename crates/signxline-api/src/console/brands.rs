@@ -1,5 +1,5 @@
 use super::*;
-use crate::brands::{TYPES, save, save_logo};
+use crate::brands::{TYPES, delete, save, save_logo};
 use ApiError::{
     InvalidRequestParameter as Invalid, ResourceNotFound as Missing, UserLacksPermissions as Denied,
 };
@@ -71,7 +71,8 @@ fn view(b: &Brand, d: &BrandDefaults) -> Value {
 }
 
 pub(super) enum Reply {
-    Done(Response),
+    /// With the files to delete after the commit.
+    Done(Response, Vec<signxline_store::BlobMeta>),
     Store(signxline_store::Account, &'static str),
     Read(signxline_store::Account, Box<signxline_store::BlobMeta>),
 }
@@ -104,6 +105,7 @@ pub(super) async fn handle(
             let rows = ctx.tx.brands(a).await.map_err(store_error)?;
             return Ok(Reply::Done(
                 Json(rows.iter().map(|b| view(b, &d)).collect::<Vec<_>>()).into_response(),
+                vec![],
             ));
         }
         Create => Brand::new(at),
@@ -130,6 +132,7 @@ pub(super) async fn handle(
     };
     let lock = lock.ok_or(Denied)?;
     ctx.access.affected_ids.push(b.id.0.to_string());
+    let mut removed = vec![];
     match action {
         Create | Update(_) => {
             let v: Value = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
@@ -145,9 +148,9 @@ pub(super) async fn handle(
             }
             save(ctx.tx, &lock, &mut b, &v, at, action == Create).await?;
         }
-        Delete(id) => {
-            ctx.tx.delete_brand(&lock, id).await.map_err(store_error)?;
-            return Ok(Reply::Done(StatusCode::NO_CONTENT.into_response()));
+        Delete(_) => {
+            let removed = delete(ctx.tx, &lock, &b).await?;
+            return Ok(Reply::Done(StatusCode::NO_CONTENT.into_response(), removed));
         }
         Put(_, slot) | Remove(_, slot) => {
             if slot >= TYPES.len() {
@@ -172,10 +175,10 @@ pub(super) async fn handle(
                     return Err(Denied);
                 }
             }
-            save_logo(ctx.tx, &lock, &mut b, slot, staged, at).await?;
+            removed = save_logo(ctx.tx, &lock, &mut b, slot, staged, at).await?;
         }
         _ => return Err(Invalid),
     }
     let d = ctx.tx.brand_defaults(a).await.map_err(store_error)?;
-    Ok(Reply::Done(Json(view(&b, &d)).into_response()))
+    Ok(Reply::Done(Json(view(&b, &d)).into_response(), removed))
 }

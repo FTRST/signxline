@@ -245,7 +245,13 @@ pub(super) async fn apply_batch(
     }
     let mut change = crate::envelopes::draft_text(fresh, brand, subject, message, target.now)?;
     if let Some((id, _)) = change.brand {
-        crate::brands::validate(ctx.tx, fresh.envelope.account_id, id).await?;
+        // The page offered a brand that is gone: its copy of the draft is old.
+        crate::brands::validate(ctx.tx, fresh.envelope.account_id, id)
+            .await
+            .map_err(|e| match e {
+                ApiError::InvalidParameterAt { .. } => ApiError::RevisionChanged,
+                e => e,
+            })?;
     }
     crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
     dependencies::validate_dependencies(ctx, &gathered, &destroyed, &mut change).await?;

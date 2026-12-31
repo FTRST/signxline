@@ -7242,13 +7242,29 @@ async fn console_brands() {
         assert_eq!(body(r).await, file);
         current = read(call("DELETE", &url, current["revision"].as_str(), &name).await).await;
         assert_eq!(call("GET", &url, None, &name).await.status(), 404);
+        assert_eq!(files_in(&e.blob_dir), 0);
     }
+    // A replaced logo goes, and so does one that lost a race or a brand's own.
+    let url = format!("{path}/logos/primary");
+    let file = json!({"file":"GIF87a\x02\0\x03\0\0\0\0"});
+    current = read(call("PUT", &url, current["revision"].as_str(), &file).await).await;
+    let rev = current["revision"].as_str();
+    let (one, two) = tokio::join!(call("PUT", &url, rev, &file), call("PUT", &url, rev, &file));
+    let (won, lost) = if one.status() == 200 {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert_eq!(lost.status(), 412);
+    current = read(won).await;
+    assert_eq!(files_in(&e.blob_dir), 1);
     assert_eq!(
         call("DELETE", &path, current["revision"].as_str(), &name)
             .await
             .status(),
         204
     );
+    assert_eq!(files_in(&e.blob_dir), 0);
     let mut tx = e.store.begin().await.unwrap();
     let lock = tx.change_rights(e.a.id).await.unwrap();
     tx.set_suspension(
@@ -7333,7 +7349,7 @@ async fn console_brand_edit() {
         true
     );
     assert_eq!(edit(locked, b, "1").await, 400);
-    assert_eq!(edit(id, other, "1").await, 400);
+    assert_eq!(edit(id, other, "1").await, 412);
     assert_eq!(edit(id, b, "1").await, 200);
     assert_eq!(edit(id, a, "1").await, 412);
     let saved = console_snapshot(&app, &c, &s, id).await;
@@ -7346,7 +7362,7 @@ async fn console_brand_edit() {
     assert!(cleared["brand"].is_null());
     assert_eq!(cleared["brandLock"], false);
     assert_ne!(cleared["revision"], "1");
-    assert_eq!(edit(id, a, saved["revision"].as_str().unwrap()).await, 400);
+    assert_eq!(edit(id, a, saved["revision"].as_str().unwrap()).await, 412);
     e.add_member(e.sender_a.id, e.a.id, Builtin::Viewer).await;
     assert_eq!(edit(id, b, "2").await, 403);
 }

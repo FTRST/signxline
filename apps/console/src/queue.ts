@@ -115,7 +115,9 @@ const ofField = (e: Edit): e is FieldEdit => ["place", "properties", "duplicate"
 function edited(work: Work) {
   return !!work.attempt || !!work.halted || work.pending.length > 0;
 }
-export function dirty() { return !!creation.value || [...works.values()].some(changed); }
+/** The brand form has changes of its own. */
+export const editingBrand = ref(false);
+export function dirty() { return editingBrand.value || !!creation.value || [...works.values()].some(changed); }
 
 type Variant<O extends Edit["op"]> = Edit & { op: O };
 interface Rule<E extends Edit> {
