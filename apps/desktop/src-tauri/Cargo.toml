@@ -23,6 +23,14 @@ update-test = []
 png = "0.18"
 # The ID of a copy, and the serial number of a certificate.
 rand = "0.10"
+# The connection to a server: its requests, with the features that the updater takes too;
+# the proof of the login (PKCE); and the password store of the system.
+base64 = "0.23"
+bytes = "1"
+http-body = "1"
+keyring = "4.2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "system-proxy"] }
+sha2 = { version = "0.11", default-features = false }
 # Whether two paths are one file, so that a copy never replaces its original.
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
@@ -45,7 +53,7 @@ tauri-plugin-updater = { version = "~2.14", default-features = false, features =
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
-tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url = "2"
@@ -78,7 +86,6 @@ winapi-util = "0.1"
 cms = { version = "=0.3.0-rc.2", default-features = false }
 lopdf = { version = "0.47", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-sha2 = { version = "0.11", default-features = false }
 tauri = { version = "2.13", features = ["test"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 

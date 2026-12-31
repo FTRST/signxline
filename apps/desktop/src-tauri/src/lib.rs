@@ -12,6 +12,8 @@ mod log;
 mod notice;
 mod save;
 mod seal_key;
+#[allow(dead_code, reason = "The server commands follow in Task 9.")]
+mod server;
 mod settings;
 #[cfg(test)]
 mod test_pdfs;
