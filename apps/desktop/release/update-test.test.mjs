@@ -19,7 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { checkConfigs, checkFolder, mergeConfigs } from "./check-config.mjs";
-import { LOG } from "./lib/app.mjs";
+import { LOG, waitFor } from "./lib/app.mjs";
 import { makeSigner } from "./lib/test-signer.mjs";
 import { releaseFiles } from "./manifest.mjs";
 import {
@@ -741,6 +741,81 @@ test("stopped_case_keeps_its_problems_and_the_log", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Runs a case with a shell script as the app. It writes a line to the log and then runs
+// `then`. The case is stopped when `isReady` says so, which gets the process of the app.
+async function stopStartedCase(t, expected, then, isReady) {
+  const dir = folder(t);
+  const data = join(dir, "data");
+  const logs = join(data, "logs");
+  const started = join(dir, "started");
+  const executable = join(dir, "app");
+  const stop = new AbortController();
+  let reads = 0;
+  const platform = {
+    kind: "deb",
+    executable,
+    env: { ...process.env, LOGS: logs, LOG: join(logs, LOG), STARTED: started },
+    install() {
+      const lines = [
+        "#!/bin/sh",
+        `# ${MARKER}`,
+        'mkdir -p "$LOGS"',
+        'echo "a line" > "$LOG"',
+        'echo "$$" > "$STARTED"',
+        then,
+      ];
+      writeFileSync(executable, `${lines.join("\n")}\n`, { mode: 0o755 });
+    },
+    readVersion() {
+      reads += 1;
+      return OLD;
+    },
+  };
+  const home = join(dir, "home");
+  const offers = { good: { path: "/file", data: "", signature: "", manifest: "" } };
+  const server = { serve: () => [] };
+  const folders = { home, temp: join(home, "temp"), data };
+  const running = runCase({ ...folders, platform, offers, server, stop: stop.signal }, expected);
+  const readPid = () => {
+    const text = existsSync(started) ? readFileSync(started, "utf8") : "";
+    return text.endsWith("\n") ? Number(text) : null;
+  };
+  // Only a broken test waits that long.
+  const isStarted = await waitFor(() => readPid() !== null && isReady(readPid()), 60_000);
+  stop.abort("the limit of 30 min");
+  const result = await running;
+  assert.ok(isStarted);
+  return { ...result, reads };
+}
+
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const notOnWindows = { skip: process.platform === "win32" };
+
+test("stop_after_the_start_is_no_fault_of_the_app", notOnWindows, async (t) => {
+  for (const expected of [CASES.good, { ...CASES.changed, offer: "good" }]) {
+    const result = await stopStartedCase(t, expected, "exec sleep 600", isRunning);
+    // The version was read before the start, and not again.
+    assert.deepEqual(result, { problems: ["stopped"], log: "a line\n", requests: [], reads: 1 });
+  }
+});
+
+test("app_that_ended_before_the_stop_is_reported", notOnWindows, async (t) => {
+  const isGone = (pid) => !isRunning(pid);
+  const good = await stopStartedCase(t, CASES.good, "exit 3", isGone);
+  assert.deepEqual(good.problems, ["stopped", "the old app ended with exit code 3"]);
+  const refused = { ...CASES.changed, offer: "good" };
+  const bad = await stopStartedCase(t, refused, "exit 0", isGone);
+  assert.deepEqual(bad.problems, ["stopped", "the app ended by itself, with exit code 0"]);
 });
 
 test("machine_is_described", () => {

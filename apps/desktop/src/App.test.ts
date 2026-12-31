@@ -1997,6 +1997,7 @@ describe("the document", () => {
       await page.pressInDialog(strings.saveDialog.save);
       expect(page.dialog()?.textContent).toContain(strings.saveDialog.key(info.subject));
       expect(page.dialog()?.textContent).not.toContain(strings.saveDialog.keyUnusable);
+      expect(page.dialog()?.textContent).toContain(strings.sealErrors.otherCertificate);
       const sealed = { seal: true, passphrase: "a long passphrase" };
       expect(calls("save_copy")).toMatchObject([sealed, sealed]);
       answers.save_copy = () => "saved";

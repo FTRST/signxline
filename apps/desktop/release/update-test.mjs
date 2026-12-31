@@ -914,8 +914,12 @@ async function watchUpdate({ app, readLog, expected, stop }) {
   );
   await waitFor(() => stop.aborted, TIMES.after);
   const problems = isOver ? [] : [`the update isn't over after ${TIMES.update / 1000} s`];
-  if (expected.installs && app.ended !== "exit code 0") {
-    problems.push(`the old app ${app.ended === null ? "still runs" : `ended with ${app.ended}`}`);
+  // After a stop, nobody has waited for its end.
+  if (expected.installs && app.ended === null && !stop.aborted) {
+    problems.push("the old app still runs");
+  }
+  if (expected.installs && app.ended !== null && app.ended !== "exit code 0") {
+    problems.push(`the old app ended with ${app.ended}`);
   }
   if (!expected.installs && app.ended !== null) {
     problems.push(`the app ended by itself, with ${app.ended}`);
@@ -965,7 +969,10 @@ export async function runCase({ platform, offers, home, temp, data, server, stop
       const second = await startTest({ executable, logs, env, stop });
       problems.push(...second.map((problem) => `second start: ${problem}`));
     }
-    problems.push(...judgeInstalled(before, readInstalled(platform), expected));
+    // A stop can come before the new version is there, or while it is written.
+    if (!stop.aborted) {
+      problems.push(...judgeInstalled(before, readInstalled(platform), expected));
+    }
   } catch (error) {
     problems.push(error.message);
   }
