@@ -137,6 +137,9 @@ log:
 hosts:
   oauth: [localhost]
   rest: [localhost]
+# The most that is allowed: a busy computer mustn't make a send fail (#83).
+api:
+  send_budget_secs: 120
 signing:
   url: ${origin}
   session_idle_minutes: ${idle}
