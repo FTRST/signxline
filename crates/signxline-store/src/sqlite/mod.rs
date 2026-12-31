@@ -260,6 +260,11 @@ impl SqliteStore {
     /// Opens `url` (for example `sqlite://data/signxline.db?mode=rwc`) with
     /// `journal_mode=WAL`, `foreign_keys=ON` and a `busy_timeout` of `BUSY_WAIT`.
     pub async fn open(url: &str) -> Result<SqliteStore, StoreError> {
+        SqliteStore::open_with(url, BUSY_WAIT).await
+    }
+
+    /// As [`SqliteStore::open`], with `wait` for the `busy_timeout`.
+    async fn open_with(url: &str, wait: Duration) -> Result<SqliteStore, StoreError> {
         let options = SqliteConnectOptions::from_str(url)
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
             .collation("directory_lower", |a, b| {
@@ -275,7 +280,7 @@ impl SqliteStore {
             })
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
-            .busy_timeout(BUSY_WAIT);
+            .busy_timeout(wait);
         // Switching a new file to WAL needs an exclusive lock that
         // busy_timeout doesn't wait for, so a second process opening the
         // same new file at once gets SQLITE_BUSY: retry for up to 5 s.
@@ -5509,7 +5514,10 @@ mod tests {
     async fn reads_pass_a_held_write_lock() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}/r.db?mode=rwc", dir.path().display());
-        let store = SqliteStore::open(&url).await.unwrap();
+        // A short wait, so that the write below ends soon.
+        let store = SqliteStore::open_with(&url, Duration::from_millis(500))
+            .await
+            .unwrap();
         store.migrate().await.unwrap();
         let options = SqliteConnectOptions::from_str(&url).unwrap();
         let mut other = SqliteConnection::connect_with(&options).await.unwrap();
