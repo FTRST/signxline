@@ -211,7 +211,8 @@ jobs:
           bao() {
             docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN bao bao "$@"
           }
-          curl --retry 30 --retry-connrefused --retry-delay 1 -fsS \
+          # While it starts, a connection can be reset as well as refused.
+          curl --retry 30 --retry-all-errors --retry-delay 1 -fsS \
             http://127.0.0.1:8200/v1/sys/health >/dev/null
           bao secrets enable transit
           bao write -f transit/keys/signxline
