@@ -376,13 +376,16 @@ fn load_error(error: LoadPdfError) -> PdfError {
 }
 
 /// Runs `f` and turns a panic into [`PdfError::Internal`]. Every public method
-/// that does fallible work goes through it.
+/// that does fallible work goes through it. `Draws` unwinds with the error itself.
 ///
 /// `AssertUnwindSafe` is sound here: what `f` can leave half-done is hayro's
 /// caches, and using those again can at worst give another error or panic,
 /// which is caught the same way.
 pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T, PdfError>) -> Result<T, PdfError> {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(PdfError::Internal))
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let error = panic.downcast::<PdfError>();
+        Err(error.map_or(PdfError::Internal, |error| *error))
+    })
 }
 
 #[cfg(test)]
