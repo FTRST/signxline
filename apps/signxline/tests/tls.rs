@@ -792,6 +792,48 @@ async fn bad_handshake_keeps_serving() {
     server.stop().await;
 }
 
+/// Another process migrates the database while a server runs: it goes on while it is new
+/// enough, and ends by itself, with an error, once it is too old.
+#[tokio::test]
+async fn a_server_that_is_too_old_ends() {
+    for role in [ServeRole::Api, ServeRole::Worker] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = common::config(dir.path());
+        let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
+        common::set_render_for_tests(&mut app);
+        let store = app.store.clone();
+        let mut list = store.migrations().to_vec();
+        let latest = list.last().unwrap().version;
+        let mut migrate = async |name, oldest: String| {
+            let sql = format!("-- oldest-server: {oldest}\nCREATE TABLE {name} (x INTEGER);");
+            list.push(signxline_store::Migration {
+                version: list.last().unwrap().version + 1,
+                name,
+                sql: Box::leak(sql.into_boxed_str()),
+            });
+            store.migrate_with(&list).await.unwrap();
+        };
+        migrate("a", format!("{latest:0>4}")).await;
+        let mut task = tokio::spawn(signxline::server::serve_with_listeners(
+            Arc::new(app),
+            role,
+            HashMap::new(),
+            CancellationToken::new(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        ));
+        // Longer than it takes to ask once.
+        let early = tokio::time::timeout(Duration::from_secs(7), &mut task).await;
+        assert!(early.is_err(), "{role:?} ended early: {early:?}");
+        migrate("b", "this".to_owned()).await;
+        let err = task.await.unwrap().expect_err("too old");
+        assert!(
+            format!("{err:#}").contains("newer than this binary's"),
+            "{err:#}"
+        );
+    }
+}
+
 /// Without `server.tls`, a listener the caller bound off loopback is
 /// refused like `server.listen` off loopback, before anything is made.
 #[tokio::test]

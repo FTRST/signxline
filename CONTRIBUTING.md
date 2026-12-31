@@ -236,10 +236,11 @@ strictest of these numbers from the database. One that is too old doesn't
 start. `-- oldest-server: this` says that no older server works. The `migrations`
 check asks for the line.
 
-That is no lock. A server that runs already goes on: `/readyz` answers `503`, so
-that a load balancer leaves it out, but its workers still take jobs, and a server
-with the role `worker` has no `/readyz`. So everything must be stopped before a
-migration that some running server doesn't cope with.
+That is no lock. A server that runs already gets no more jobs from the database,
+asks every five seconds, and ends when it is too old. Until then it answers
+requests and finishes the jobs that it has, and versions up to `0.1.0-rc.2` don't
+ask. So everything must be stopped before a migration that some running server
+doesn't cope with.
 
 **What old servers usually cope with:** new tables, new indexes that aren't unique,
 and new columns that may be `NULL` or have a default. Look at the queries of the

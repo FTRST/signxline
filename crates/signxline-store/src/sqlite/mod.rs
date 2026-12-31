@@ -509,6 +509,7 @@ impl Store for SqliteStore {
                        ROW_NUMBER() OVER (PARTITION BY lane ORDER BY run_at, id) AS n
                 FROM job
                 WHERE kind IN (SELECT value FROM json_each(?3))
+                  AND NOT EXISTS (SELECT 1 FROM schema_support WHERE oldest_server > ?7)
                   AND ((status = 'queued' AND run_at <= ?4)
                     OR (status = 'running' AND locked_until < ?4))),
              placed AS (
@@ -530,6 +531,7 @@ impl Store for SqliteStore {
         .bind(now)
         .bind(i64::from(max))
         .bind(i64::from(per_lane))
+        .bind(migrate::latest(MIGRATIONS))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

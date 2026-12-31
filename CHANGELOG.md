@@ -195,6 +195,9 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- A running server or worker that is too old for a migrated database now ends
+  with an error within seconds, and gets no more jobs. Stop all of them before such
+  a migration as before: until then they answer requests.
 - The worker converts and prepares Office and other documents of a draft soon after
   they arrive, also for drafts made over the API. Before, only the send did. The
   worker therefore needs to reach the converter. While it can't, it tries again. A

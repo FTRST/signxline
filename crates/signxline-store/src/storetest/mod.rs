@@ -78,6 +78,7 @@ const CASES: &[(&str, Case)] = cases![
     migrate_is_idempotent,
     refuses_newer_schema,
     works_with_a_newer_schema_that_allows_it,
+    an_outdated_worker_gets_no_jobs,
     edited_migration_refused,
     missing_migration_refused,
     skipped_migration_refused,
@@ -564,6 +565,34 @@ async fn works_with_a_newer_schema_that_allows_it(store: Arc<dyn Store>) {
     // The strictest of the newer ones counts.
     store.migrate_with(&newer).await.unwrap();
     refused(store.check_schema(&known(1)).await, 4);
+}
+
+/// Another process migrates while a worker of this version runs.
+async fn an_outdated_worker_gets_no_jobs(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let mut newer = store.migrations().to_vec();
+    let latest = newer.last().unwrap().version;
+    let minute = Duration::from_secs(60);
+    let steps = [
+        ("t_a", latest + 1, format!("{latest:0>4}"), true),
+        ("t_b", latest + 2, "this".to_owned(), false),
+    ];
+    for (name, version, oldest, gets_it) in steps {
+        let sql = format!("-- oldest-server: {oldest}\nCREATE TABLE {name} (x INTEGER);");
+        newer.push(Migration {
+            version,
+            name,
+            sql: Box::leak(sql.into_boxed_str()),
+        });
+        store.migrate_with(&newer).await.unwrap();
+        let id = enqueue(&store, job("k")).await;
+        let claimed = claim_one(&store, "w", minute).await;
+        assert_eq!(claimed.map(|j| j.id), gets_it.then_some(id));
+        if !gets_it {
+            let left = get(&store, id).await;
+            assert_eq!((left.status, left.attempts), (JobStatus::Queued, 0));
+        }
+    }
 }
 
 /// Two versions with a different migration 2 migrate at once: one of them wins,
