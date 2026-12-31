@@ -61,7 +61,7 @@ writes are recorded in the console's access log as `members`.
 | `POST /members/{id}/close`, `POST /members/{id}/reopen` | ends or opens the membership |
 | `GET /groups` | all groups with their number of members and their profile, and all profiles with ID, name and whether it is an admin's |
 | `POST /groups`, `PATCH /groups/{id}`, `DELETE /groups/{id}` | `name` and `profile` |
-| `GET /grants?offset=` | 50 authorizations of the account: principal, agent, permission, start, end |
+| `GET /grants?offset=` | 50 authorizations of the account: principal and agent (ID, name, address), permission, start, end |
 | `DELETE /grants/{id}` | ends one |
 
 - A member has `id`, `name`, `email`, `status`, `profile`, `groups` (the account's own only),

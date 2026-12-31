@@ -33,7 +33,7 @@ fn date(v: &Value) -> Result<Option<OffsetDateTime>, ApiError> {
     ))
 }
 
-fn recorded(row: &Authorization) -> Result<Value, ApiError> {
+pub(crate) fn recorded(row: &Authorization) -> Result<Value, ApiError> {
     Ok(json!({
     "principalId":row.principal,"agentId":row.agent,"permission":row.permission,
     "startAt":crate::model::opt_date_time(row.start)?,"endAt":crate::model::opt_date_time(row.end)?,
@@ -234,6 +234,14 @@ pub(crate) async fn handle(
         .map_err(store_error)?;
     let mut results = vec![];
     let delete = method == Method::DELETE;
+    let access = users::Access {
+        state: &state,
+        lock: &lock,
+        held: &held,
+        user: actor,
+        ip,
+        console: false,
+    };
     for entry in entries {
         let validation = async {
             if entry["permission"]
@@ -349,38 +357,7 @@ pub(crate) async fn handle(
             }
             Err(err) => return Err(err),
         };
-        tx.save_authorization(&lock, &row, delete)
-            .await
-            .map_err(store_error)?;
-        let action = if delete {
-            "authorization.delete"
-        } else if old.is_some() {
-            "authorization.update"
-        } else {
-            "authorization.create"
-        };
-        let before = old.as_ref().map(recorded).transpose()?;
-        let after = (!delete).then(|| recorded(&row)).transpose()?;
-        tx.append_account_change(&AccountChange {
-            account_id: account,
-            actor: Some((actor.id, actor.name.clone())),
-            at,
-            client_ip: ip.clone(),
-            action: action.into(),
-            details: json!({"authorizationId":row.id,"old":before,"new":after}),
-        })
-        .await
-        .map_err(store_error)?;
-        if old.is_none() {
-            tx.enqueue_job(NewJob {
-                kind: signxline_store::AUTHORIZATION_KIND.into(),
-                payload: json!({"account":account,"principal":user,"id":row.id}),
-                run_at: Some(at),
-                ..Default::default()
-            })
-            .await
-            .map_err(store_error)?;
-        }
+        save(&mut *tx, &access, at, &row, old.as_ref(), delete).await?;
         rows.retain(|r| r.id != row.id);
         let v = if delete {
             json!({"authorizationId":row.id,"success":"true","errorMessage":""})
@@ -412,4 +389,49 @@ pub(crate) async fn handle(
         }),
     )
         .into_response())
+}
+
+pub(crate) async fn save(
+    tx: &mut dyn Tx,
+    access: &users::Access<'_>,
+    at: OffsetDateTime,
+    row: &Authorization,
+    old: Option<&Authorization>,
+    delete: bool,
+) -> Result<(), ApiError> {
+    let lock = access.lock;
+    let account = lock.account();
+    tx.save_authorization(lock, row, delete)
+        .await
+        .map_err(store_error)?;
+    let action = if delete {
+        "authorization.delete"
+    } else if old.is_some() {
+        "authorization.update"
+    } else {
+        "authorization.create"
+    };
+    let before = old.map(recorded).transpose()?;
+    let after = (!delete).then(|| recorded(row)).transpose()?;
+    tx.append_account_change(&AccountChange {
+        account_id: account,
+        actor: Some((access.held.actor, access.user.name.clone())),
+        at,
+        client_ip: access.ip.clone(),
+        action: action.into(),
+        details: json!({"authorizationId":row.id,"old":before,"new":after}),
+    })
+    .await
+    .map_err(store_error)?;
+    if old.is_none() {
+        tx.enqueue_job(NewJob {
+            kind: signxline_store::AUTHORIZATION_KIND.into(),
+            payload: json!({"account":account,"principal":row.principal,"id":row.id}),
+            run_at: Some(at),
+            ..Default::default()
+        })
+        .await
+        .map_err(store_error)?;
+    }
+    Ok(())
 }

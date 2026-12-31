@@ -20,6 +20,7 @@ pub struct AuthorizationQuery {
     pub task_source: Option<String>,
     pub task_type: Option<String>,
     pub user: String,
+    pub account_wide: bool,
     pub agent: bool,
     pub principal: Option<String>,
     pub id: Option<String>,
@@ -67,6 +68,8 @@ pub struct DirectoryQuery {
     pub search: Option<String>,
     pub kinds: Vec<String>,
     pub counts: bool,
+    pub by_name: bool,
+    pub all_profiles: bool,
 }
 
 pub const AUTHORIZATION_KIND: &str = "authorization_mail";
@@ -271,7 +274,7 @@ impl Dialect {
             "p.settings->>'allowEnvelopeSending'='true'"
         };
         format!("SELECT id,name,COALESCE(builtin='sender',false) AS sender,COALESCE({send},false) AS send,{} AS admin,COALESCE(builtin='viewer',false) AS viewer
-        FROM permission_profile p WHERE account_id=$1 AND (id IN ({}) OR ($3 AND builtin='viewer') OR ($4 AND builtin='sender'))",self.admin(), self.ids("$2"))
+        FROM permission_profile p WHERE account_id=$1 AND ($5 OR id IN ({}) OR ($3 AND builtin='viewer') OR ($4 AND builtin='sender'))",self.admin(), self.ids("$2"))
     }
     pub fn admins(&self) -> String {
         format!(
@@ -288,7 +291,7 @@ impl Dialect {
             self.values("$2")
         )
     }
-    pub fn users(&self, page: bool) -> String {
+    pub fn users(&self, page: bool, by_name: bool) -> String {
         let named = if page {
             String::new()
         } else {
@@ -312,6 +315,16 @@ impl Dialect {
           OR (g.builtin IS NULL AND NOT d.invited AND EXISTS(
             SELECT 1 FROM group_member gm WHERE gm.account_id=$1 AND gm.user_id=d.id AND gm.group_id=g.id))))",self.ids(param),self.admin())
         };
+        let search = self.contains("d.name", "$5");
+        let (search, order, outer) = if by_name {
+            (
+                format!("({search} OR {})", self.contains("d.email", "$5")),
+                "lower(name),id",
+                "lower(r.name),r.id",
+            )
+        } else {
+            (search, "id", "r.id")
+        };
         let email = if self.0 {
             "d.email=$3 COLLATE NOCASE"
         } else {
@@ -325,10 +338,10 @@ impl Dialect {
         AND (CAST($5 AS TEXT) IS NULL OR {})
         AND ($6 OR {}) AND NOT {})
         SELECT t.total,r.* FROM (SELECT count(*) AS total FROM filtered) t
-        LEFT JOIN (SELECT * FROM filtered ORDER BY id LIMIT $9 OFFSET $10) r ON true ORDER BY r.id",
+        LEFT JOIN (SELECT * FROM filtered ORDER BY {order} LIMIT $9 OFFSET $10) r ON true ORDER BY {outer}",
             self.values("$2"),
             self.contains("d.email", "$4"),
-            self.contains("d.name", "$5"),
+            search,
             belongs("$7"),
             belongs("$8")
         )
@@ -668,11 +681,10 @@ macro_rules! directory_tx {
                 q.push(" FROM user_authorization a JOIN app_user u ON u.id=a.")
                     .push(other)
                     .push(" WHERE a.account_id=")
-                    .push_bind(account.to_string())
-                    .push(" AND a.")
-                    .push(who)
-                    .push("=")
-                    .push_bind(&filter.user);
+                    .push_bind(account.to_string());
+                if !filter.account_wide {
+                    q.push(" AND a.").push(who).push("=").push_bind(&filter.user);
+                }
                 if let Some(source) = &filter.task_source {
                     q.push(" AND a.task_source=").push_bind(source);
                 }
@@ -768,7 +780,7 @@ macro_rules! directory_tx {
                 use sqlx::types::Json;
                 let a = account.to_string();
                 let dialect = crate::directory::Dialect($sqlite);
-                let mut q = sqlx::query(sqlx::AssertSqlSafe(dialect.users(query.page.is_some()))).bind(&a);
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(dialect.users(query.page.is_some(),query.by_name))).bind(&a);
                 if let Some((offset, limit)) = query.page {
                     q = q
                         .bind(Json(&query.statuses))
@@ -785,6 +797,7 @@ macro_rules! directory_tx {
                 }
                 let mut total = 0;
                 let mut users = std::collections::BTreeMap::new();
+                let mut order = Vec::new();
                 for r in q.fetch_all(&mut *self.tx).await? {
                     if query.page.is_some() {
                         total = r.try_get("total")?;
@@ -792,6 +805,7 @@ macro_rules! directory_tx {
                     let Some(id) = r.try_get::<Option<String>, _>("id")? else {
                         continue;
                     };
+                    order.push(id.clone());
                     users.insert(
                         id.clone(),
                         crate::DirectoryUser {
@@ -822,7 +836,7 @@ macro_rules! directory_tx {
                     }
                 }
                 Ok(crate::DirectoryPage {
-                    rows: users.into_values().collect(),
+                    rows: order.into_iter().filter_map(|id|users.remove(&id)).collect(),
                     total,
                 })
             }
@@ -881,7 +895,7 @@ macro_rules! directory_tx {
                 ))
                 .bind(account.to_string())
                 .bind(sqlx::types::Json(&query.profiles))
-                .bind(query.viewer).bind(query.sender)
+                .bind(query.viewer).bind(query.sender).bind(query.all_profiles)
                 .fetch_all(&mut *self.tx)
                 .await?
                 .into_iter()

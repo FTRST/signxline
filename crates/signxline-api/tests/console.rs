@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    console_brands, console_brand_edit,
+    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
@@ -2560,8 +2560,10 @@ async fn write(
         .header("cookie", cookie)
         .header("x-console-scope", field("scope"))
         .header("x-console-account", field("account"))
-        .header("x-console-csrf", field("csrf"))
         .header("x-request-id", key);
+    if let Some(csrf) = session["csrf"].as_str() {
+        request = request.header("x-console-csrf", csrf);
+    }
     if let Some(r) = revision {
         request = request.header("if-match", format!("\"{r}\""));
     }
@@ -7365,4 +7367,451 @@ async fn console_brand_edit() {
     assert_eq!(edit(id, a, saved["revision"].as_str().unwrap()).await, 412);
     e.add_member(e.sender_a.id, e.a.id, Builtin::Viewer).await;
     assert_eq!(edit(id, b, "2").await, 403);
+}
+
+async fn member_reason(r: Response) -> Value {
+    let status = r.status();
+    let bytes = to_bytes(r.into_body(), 4096).await.unwrap();
+    let reason = serde_json::from_slice::<Value>(&bytes).unwrap()["reason"].clone();
+    assert_eq!(status, if reason == "suspended" { 403 } else { 400 });
+    reason
+}
+
+async fn console_members() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let call =
+        async |m: &str, p: &str, r: Option<&str>, v: &Value| write(&app, &c, &s, m, p, r, v).await;
+    let get = async |p: &str| -> Value {
+        let r = call("GET", p, None, &json!({})).await;
+        assert_eq!(r.status(), 200, "{p}");
+        serde_json::from_str(&body(r).await).unwrap()
+    };
+    let id = e.add_user("Elsewhere", "elsewhere@example.org").await.id;
+    e.add_member(id, e.b.id, Builtin::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Sender).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.b.id).await.unwrap();
+    let foreign = signxline_store::DirectoryGroup {
+        id: 0,
+        name: "Elsewhere".into(),
+        profile: None,
+        builtin: None,
+    };
+    let group = tx.save_groups(&lock, &[foreign], &[]).await.unwrap()[0].1;
+    let grant = signxline_store::Authorization {
+        id: signxline_core::UserId::new().to_string(),
+        principal: id.to_string(),
+        agent: e.admin_a.id.to_string(),
+        permission: "send".into(),
+        start: None,
+        end: None,
+        task_type: None,
+        task_source: None,
+    };
+    tx.save_authorization(&lock, &grant, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let group_path = format!("groups/{group}");
+    let grant_path = format!("grants/{}", grant.id);
+    let paths = [
+        ("GET", "members"),
+        ("GET", "groups"),
+        ("GET", "grants"),
+        ("POST", "members"),
+        ("POST", "groups"),
+        ("PATCH", "members/ID"),
+        ("POST", "members/ID/resend"),
+        ("POST", "members/ID/close"),
+        ("POST", "members/ID/reopen"),
+        ("DELETE", group_path.as_str()),
+        ("PATCH", group_path.as_str()),
+        ("DELETE", grant_path.as_str()),
+    ];
+    for role in [Builtin::Sender, Builtin::Viewer, Builtin::Admin] {
+        e.add_member(e.sender_a.id, e.a.id, role).await;
+        let session = get("session").await;
+        assert_eq!(
+            session["rights"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("members")),
+            role == Builtin::Admin
+        );
+        assert!(session["mail"].is_boolean());
+        for (m, path) in paths {
+            let p = path.replace("ID", &id.to_string());
+            if role != Builtin::Admin {
+                assert_eq!(call(m, &p, None, &json!({})).await.status(), 403, "{p}");
+                continue;
+            }
+            if m != "GET" {
+                let mut bad = s.clone();
+                bad["csrf"] = Value::Null;
+                assert_eq!(
+                    write(&app, &c, &bad, m, &p, None, &json!({}))
+                        .await
+                        .status(),
+                    403,
+                    "{p}"
+                );
+                if p.contains('/') {
+                    assert_eq!(
+                        call(m, &p, Some("old"), &json!({})).await.status(),
+                        412,
+                        "{p}"
+                    );
+                }
+            }
+        }
+    }
+    let (vc, vs) = visit(
+        &e,
+        &app,
+        e.integration_key().await,
+        signxline_api::VisitKind::Console,
+        None,
+        &json!({}),
+    )
+    .await;
+    assert!(!vs["rights"].as_array().unwrap().contains(&json!("members")));
+    for (m, path) in paths {
+        let p = path.replace("ID", &id.to_string());
+        assert_eq!(
+            write(&app, &vc, &vs, m, &p, None, &json!({}))
+                .await
+                .status(),
+            403,
+            "visit {p}"
+        );
+    }
+    assert_eq!(get("members?search=Elsewhere").await["total"], 0);
+    assert_eq!(get("grants").await["total"], 0);
+    let groups = get("groups").await;
+    assert!(
+        groups["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["name"] != "Elsewhere")
+    );
+    let profile = groups["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["admin"] == false)
+        .unwrap()["id"]
+        .clone();
+    let group = json!({"name":"Support","profile":profile});
+    assert_eq!(call("POST", "groups", None, &group).await.status(), 204);
+    let reason = async |m: &str, p: &str, r: Option<&str>, v: &Value| -> Value {
+        member_reason(call(m, p, r, v).await).await
+    };
+    assert_eq!(reason("POST", "groups", None, &group).await, "name-taken");
+    let g = get("groups").await["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Support")
+        .unwrap()
+        .clone();
+    let path = format!("groups/{}", g["id"]);
+    assert_eq!(
+        call("PATCH", &path, Some("old"), &group).await.status(),
+        412
+    );
+    assert_eq!(call("PATCH", &path, None, &group).await.status(), 428);
+    let invite =
+        json!({"name":"Sam","email":"sam@example.org","profile":profile,"groups":[g["id"]]});
+    assert_eq!(call("POST", "members", None, &invite).await.status(), 204);
+    assert_eq!(reason("POST", "members", None, &invite).await, "known");
+    let member = async || get("members?search=sam%40example.org").await["members"][0].clone();
+    let u = member().await;
+    assert_eq!(u["groups"], invite["groups"]);
+    let user = format!("members/{}", u["id"].as_str().unwrap());
+    for (suffix, m, v) in [
+        ("", "PATCH", json!({"profile":profile,"groups":[]})),
+        ("/resend", "POST", json!({})),
+        ("/close", "POST", json!({})),
+        ("/reopen", "POST", json!({})),
+    ] {
+        let p = format!("{user}{suffix}");
+        assert_eq!(call(m, &p, Some("old"), &v).await.status(), 412);
+        assert_eq!(
+            call(m, &p, member().await["revision"].as_str(), &v)
+                .await
+                .status(),
+            204,
+            "{p}"
+        );
+    }
+    assert_eq!(
+        call(
+            "PATCH",
+            &path,
+            g["revision"].as_str(),
+            &json!({"name":"Help","profile":null})
+        )
+        .await
+        .status(),
+        204
+    );
+    assert_eq!(
+        call("DELETE", &path, g["revision"].as_str(), &json!({}))
+            .await
+            .status(),
+        412
+    );
+    let list = get("groups").await;
+    let updated = list["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == g["id"])
+        .unwrap();
+    assert_eq!(
+        call("DELETE", &path, updated["revision"].as_str(), &json!({}))
+            .await
+            .status(),
+        204
+    );
+    let admin = &groups["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["admin"] == true)
+        .unwrap()["id"];
+    assert_eq!(
+        reason(
+            "POST",
+            "groups",
+            None,
+            &json!({"name":"Ops","profile":admin})
+        )
+        .await,
+        "admin-group"
+    );
+    assert_eq!(
+        reason("POST", "members", None, &json!({"other":true})).await,
+        "invalid"
+    );
+    let token = e.token_a(&e.sender_a).await;
+    let (status,_,_)=e.call("UserAuthorization_CreateUserAuthorization",axum::http::Method::POST,&common::account_path(e.a.id,&format!("/users/{}/authorization",e.sender_a.id)),Some(&token),Some(&json!({"agentUser":{"userId":e.admin_a.id},"permission":"Manage","startDate":"2040-01-01T00:00:00Z"}))).await;
+    assert_eq!(status, 201);
+    let grants = get("grants").await;
+    assert_eq!(grants["total"], 1);
+    let g = &grants["grants"][0];
+    for (key, user) in [("principal", &e.sender_a), ("agent", &e.admin_a)] {
+        assert_eq!(
+            g[key],
+            json!({"id":user.id,"name":user.name,"email":user.email})
+        );
+    }
+    let path = format!("grants/{}", g["id"].as_str().unwrap());
+    assert_eq!(
+        call("DELETE", &path, Some("old"), &json!({}))
+            .await
+            .status(),
+        412
+    );
+    assert_eq!(
+        call("DELETE", &path, g["revision"].as_str(), &json!({}))
+            .await
+            .status(),
+        204
+    );
+    assert_eq!(get("grants").await["total"], 0);
+    let mut tx = e.store.begin().await.unwrap();
+    let changes = tx.account_changes(e.a.id).await.unwrap();
+    let actions: Vec<_> = changes.iter().map(|(_, c)| c.action.as_str()).collect();
+    assert!(
+        actions.ends_with(&[
+            "group.create",
+            "user.invite",
+            "user.update",
+            "user.update",
+            "user.close",
+            "user.update",
+            "group.update",
+            "group.delete",
+            "authorization.create",
+            "authorization.delete"
+        ]),
+        "{actions:?}"
+    );
+    let mut disabled = e.admin_a.clone();
+    disabled.status = signxline_store::UserStatus::Disabled;
+    tx.upsert_user(&disabled).await.unwrap();
+    tx.commit().await.unwrap();
+    let rows = get("members").await;
+    for (id, why) in [(e.admin_a.id, "disabled"), (e.sender_a.id, "last-admin")] {
+        let rev = rows["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == id.to_string())
+            .unwrap()["revision"]
+            .as_str();
+        assert_eq!(
+            reason("POST", &format!("members/{id}/close"), rev, &json!({})).await,
+            why
+        );
+    }
+}
+
+async fn console_members_race() {
+    let mut e = env().await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    std::mem::swap(&mut e.sender_a, &mut e.admin_a);
+    let (d, t) = signed_in(&e, &app).await;
+    let page: Value = serde_json::from_str(
+        &body(write(&app, &c, &s, "GET", "members", None, &json!({})).await).await,
+    )
+    .unwrap();
+    let close = async |cookie: &str, session: &Value, id: signxline_core::UserId| {
+        let rev = page["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == id.to_string())
+            .unwrap()["revision"]
+            .as_str();
+        write(
+            &app,
+            cookie,
+            session,
+            "POST",
+            &format!("members/{id}/close"),
+            rev,
+            &json!({}),
+        )
+        .await
+        .status()
+    };
+    let (x, y) = tokio::join!(close(&c, &s, e.sender_a.id), close(&d, &t, e.admin_a.id));
+    assert_ne!(x == 204, y == 204, "{x} {y}");
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    assert_eq!(tx.active_admins(&lock).await.unwrap(), 1);
+}
+async fn console_members_limits() {
+    let e = env().await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let read = async |path: &str| -> Value {
+        serde_json::from_str(&body(write(&app, &c, &s, "GET", path, None, &json!({})).await).await)
+            .unwrap()
+    };
+    let p = read("groups").await["profiles"][0]["id"].clone();
+    let invite = json!({"name":"New","email":"new@example.org","profile":p,"groups":[]});
+    let refused = async || -> Value {
+        member_reason(write(&app, &c, &s, "POST", "members", None, &invite).await).await
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.set_quota(&lock, "users", Some(Some(2))).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(refused().await, "seats");
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.set_quota(&lock, "users", None).await.unwrap();
+    tx.set_suspension(
+        &lock,
+        Some(&signxline_store::Suspension {
+            level: signxline_store::SuspensionLevel::Sending,
+            reason: "test".into(),
+            since: e.clock.now(),
+        }),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(read("members").await["total"], 2);
+    assert_eq!(refused().await, "suspended");
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.set_suspension(&lock, None).await.unwrap();
+    tx.commit().await.unwrap();
+    let token = e.token_a(&e.admin_a).await;
+    for batch in 0..2 {
+        let rows=(0..500).map(|i|json!({"userName":format!("Guest {batch}-{i:03}"),"email":format!("g{batch}-{i}@example.org")})).collect::<Vec<_>>();
+        let (status, _, _) = e
+            .call(
+                "Users_PostUsers",
+                axum::http::Method::POST,
+                &common::account_path(e.a.id, "/users"),
+                Some(&token),
+                Some(&json!({"newUsers":rows})),
+            )
+            .await;
+        assert_eq!(status, 201);
+    }
+    assert_eq!(refused().await, "mails");
+    let page = read("members?status=ActivationSent&search=Guest&offset=50").await;
+    assert_eq!(page["total"], 1000);
+    assert_eq!(page["members"][0]["name"], "Guest 0-050");
+    assert_eq!(page["members"].as_array().unwrap().len(), 50);
+}
+
+async fn console_members_grants() {
+    let e = env().await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let mut people = vec![e.sender_a.id, e.admin_a.id];
+    for i in 0..6 {
+        let id = e
+            .add_user("Agent", &format!("agent{i}@example.org"))
+            .await
+            .id;
+        e.add_member(id, e.a.id, Builtin::Sender).await;
+        people.push(id);
+    }
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    let mut ids = vec![];
+    for principal in &people {
+        for agent in &people {
+            if principal == agent {
+                continue;
+            }
+            let grant = signxline_store::Authorization {
+                id: signxline_core::UserId::new().to_string(),
+                principal: principal.to_string(),
+                agent: agent.to_string(),
+                permission: "send".into(),
+                start: None,
+                end: Some(e.clock.now() - Duration::days(1)),
+                task_type: None,
+                task_source: None,
+            };
+            tx.save_authorization(&lock, &grant, false).await.unwrap();
+            ids.push(grant.id);
+        }
+    }
+    tx.commit().await.unwrap();
+    ids.sort();
+    for offset in [0, 50, 56] {
+        let response = write(
+            &app,
+            &c,
+            &s,
+            "GET",
+            &format!("grants?offset={offset}"),
+            None,
+            &json!({}),
+        )
+        .await;
+        let page: Value = serde_json::from_str(&body(response).await).unwrap();
+        assert_eq!(page["total"], ids.len());
+        let rows = page["grants"].as_array().unwrap();
+        assert_eq!(rows.len(), 50.min(ids.len() - offset));
+        for (row, id) in rows.iter().zip(&ids[offset..]) {
+            assert_eq!(row["id"], *id);
+            assert!(row["end"].is_string());
+        }
+    }
 }
