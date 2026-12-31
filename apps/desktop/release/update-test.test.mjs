@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { checkConfigs, checkFolder, mergeConfigs } from "./check-config.mjs";
@@ -25,6 +26,7 @@ import {
   checkNoInstallation,
   checkOffers,
   checkRegistry,
+  describeMachine,
   filesOf,
   findProcesses,
   isUpdateOver,
@@ -40,6 +42,7 @@ import {
   plainVersion,
   plistVersion,
   startServer,
+  stopAfter,
   testConfig,
 } from "./update-test.mjs";
 
@@ -675,6 +678,44 @@ test("installation_in_another_folder_is_not_touched", () => {
       message: `the installer would use ${previous}, and this test needs ${folder}`,
     });
   }
+});
+
+test("limit_stops_the_test_and_says_why", async () => {
+  const calls = [];
+  const { signal } = new AbortController();
+  const stop = stopAfter(signal, 6, () => calls.push(stop.aborted));
+  // This wait also keeps the process alive, which the limit doesn't.
+  while (!stop.aborted) {
+    await sleep(1);
+  }
+  assert.equal(stop.reason, "the limit of 0.0001 min");
+  // Once, and before anything is ended.
+  assert.deepEqual(calls, [false]);
+  assert.equal(signal.aborted, false);
+});
+
+test("signal_stops_the_test_before_the_limit", async () => {
+  const calls = [];
+  const signals = new AbortController();
+  const stop = stopAfter(signals.signal, 20, () => calls.push("limit"));
+  assert.equal(stop.aborted, false);
+  signals.abort("SIGINT");
+  assert.equal(stop.aborted, true);
+  await sleep(100);
+  assert.equal(stop.reason, "SIGINT");
+  assert.deepEqual(calls, []);
+});
+
+test("machine_is_described", () => {
+  const [memory, builds, temporary, titles, ...processes] = describeMachine();
+  assert.match(memory, /^\d+\.\d GiB of \d+\.\d GiB of the memory are free$/);
+  assert.match(builds, /^\d+\.\d GiB of the disk with the builds are free$/);
+  assert.match(temporary, /^\d+\.\d GiB of the disk with the temporary folder are free$/);
+  assert.match(titles, process.platform === "win32" ? /^ID, CPU seconds/ : /^ *PID +PPID /);
+  // This one is there, without its arguments.
+  const own = processes.filter((line) => line.trim().startsWith(`${process.pid} `));
+  assert.equal(own.length, 1);
+  assert.doesNotMatch(own[0], /test\.mjs/);
 });
 
 test("wrong_arguments_are_refused", () => {

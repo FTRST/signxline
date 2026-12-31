@@ -20,14 +20,18 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  checkText,
   COPIED_TEXTS,
+  ENGINE_ADDITIONS,
   LEFT_OUT,
   makeNotices,
   NOT_BUILT,
   npmPackages,
+  OWN_ENGINE,
   readPageModules,
   readRustVersion,
   readStandardLibrary,
+  readText,
   rustPackages,
 } from "./notices.mjs";
 
@@ -469,6 +473,142 @@ test("crate_from_another_place_is_an_error", (t) => {
     const { problems } = rust(t, about([a], [licence("Text", [a])]));
     assert.deepEqual(problems, ["a 1.0.0: it isn't from crates.io"]);
   }
+});
+
+// The texts of a made-up repository that the engine's crates get.
+const OUR_LICENCE = "Apache License\n\nOf signxline";
+const OUR_NOTICE = "signxline\nCopyright 2026 The signxline authors";
+const OUR_OFL = "SIL Open Font License of the fonts";
+const ENGINE_FOLDER = "apps/desktop/release/engine-texts";
+
+// A made-up repository with the folders of some crates and of the app.
+function repository(t, files = {}) {
+  return folder(t, {
+    LICENSE: OUR_LICENCE,
+    NOTICE: OUR_NOTICE,
+    "crates/signxline-fonts/Cargo.toml": "",
+    "crates/signxline-pdf/Cargo.toml": "",
+    "crates/signxline-store/Cargo.toml": "",
+    "apps/desktop/src-tauri/Cargo.toml": "",
+    "apps/desktop/x/Cargo.toml": "",
+    [`${ENGINE_FOLDER}/OFL-1.1.txt`]: OUR_OFL,
+    ...files,
+  });
+}
+
+// A crate by path, as cargo-about lists one: without a source.
+function pathCrate(manifest, name, { license = "Apache-2.0", source = null } = {}) {
+  return { license, package: { name, version: "1.0.0", license, source, manifest_path: manifest } };
+}
+
+// Like `rust`, with the repository as that of the engine, or without one.
+function engineRust(t, repo, json, { withEngine = true } = {}) {
+  const problems = [];
+  const engine = { repository: repo, folder: join(repo, ENGINE_FOLDER) };
+  const packages = rustPackages(problems, json, {
+    table: [],
+    folder: folder(t),
+    ...(withEngine ? { engine } : {}),
+  });
+  return { packages, problems };
+}
+
+test("engine_crate_by_path_gets_licence_and_notice", (t) => {
+  const repo = repository(t);
+  const pdf = pathCrate(join(repo, "crates/signxline-pdf/Cargo.toml"), "signxline-pdf");
+  const json = about([pdf], [licence("Text", [pdf], { id: "Apache-2.0" })]);
+  const { packages, problems } = engineRust(t, repo, json);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(packages, [
+    {
+      name: "signxline-pdf",
+      version: "1.0.0",
+      licence: "Apache-2.0",
+      texts: ["Text", OUR_LICENCE, OUR_NOTICE],
+    },
+  ]);
+
+  // They are checked like any other text, and must be there.
+  const template = repository(t, { NOTICE: "Copyright <year> A" });
+  const atTemplate = pathCrate(join(template, "crates/signxline-pdf/Cargo.toml"), "signxline-pdf");
+  const withTemplate = about([atTemplate], [licence("Text", [atTemplate])]);
+  assert.deepEqual(engineRust(t, template, withTemplate).problems, [
+    "signxline-pdf 1.0.0: a licence text has the placeholder <year>",
+  ]);
+  const bare = repository(t);
+  rmSync(join(bare, "NOTICE"));
+  const atBare = pathCrate(join(bare, "crates/signxline-pdf/Cargo.toml"), "signxline-pdf");
+  const { problems: missing } = engineRust(t, bare, about([atBare], [licence("Text", [atBare])]));
+  assert.equal(missing.length, 1);
+  assert.ok(missing[0].startsWith("signxline-pdf 1.0.0: NOTICE: ENOENT"), missing[0]);
+});
+
+test("engine_fonts_get_the_ofl_text", (t) => {
+  const repo = repository(t);
+  const fonts = pathCrate(join(repo, "crates/signxline-fonts/Cargo.toml"), "signxline-fonts");
+  const json = about([fonts], [licence("Text", [fonts], { id: "Apache-2.0" })]);
+  const { packages, problems } = engineRust(t, repo, json);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(packages[0].texts, ["Text", OUR_LICENCE, OUR_NOTICE, OUR_OFL]);
+});
+
+test("other_path_crates_are_refused_by_name", (t) => {
+  const repo = repository(t);
+  const elsewhere = folder(t, { "Cargo.toml": "" });
+  const pdf = join(repo, "crates/signxline-pdf/Cargo.toml");
+  const noSource = pathCrate(pdf, "signxline-pdf");
+  noSource.package.source = undefined;
+  for (const [what, user, options] of [
+    ["unlisted", pathCrate(join(repo, "crates/signxline-store/Cargo.toml"), "signxline-store")],
+    ["outside", pathCrate(join(elsewhere, "Cargo.toml"), "signxline-pdf")],
+    ["in the app", pathCrate(join(repo, "apps/desktop/x/Cargo.toml"), "signxline-pdf")],
+    ["the app", pathCrate(join(repo, "apps/desktop/src-tauri/Cargo.toml"), "signxline-pdf")],
+    ["git", pathCrate(pdf, "signxline-pdf", { source: "git+https://github.com/a/a#1" })],
+    ["registry", pathCrate(pdf, "signxline-pdf", { source: `${CRATES_IO}x` })],
+    ["no source", noSource],
+    ["MIT", pathCrate(pdf, "signxline-pdf", { license: "MIT" })],
+    ["no engine", pathCrate(pdf, "signxline-pdf"), { withEngine: false }],
+  ]) {
+    const text = user.license === "MIT" ? MIT : "Text";
+    const { packages, problems } = engineRust(t, repo, about([user], [licence(text, [user])]), options);
+    assert.deepEqual(problems, [`${user.package.name} 1.0.0: it isn't from crates.io`], what);
+    // Without the texts of the repository.
+    assert.deepEqual(packages[0].texts, [text], what);
+  }
+});
+
+test("real_engine_texts_are_named", () => {
+  assert.deepEqual(OWN_ENGINE, [
+    "signxline-core",
+    "signxline-fonts",
+    "signxline-pdf",
+    "signxline-seal",
+  ]);
+  const texts = join(RELEASE, "engine-texts");
+  const files = [...ENGINE_ADDITIONS.values()].flat();
+  assert.deepEqual(files.toSorted(), readdirSync(texts).sort());
+  for (const name of ENGINE_ADDITIONS.keys()) {
+    assert.ok(OWN_ENGINE.includes(name), name);
+  }
+  const ofl = readText(texts, "OFL-1.1.txt");
+  checkText(ofl);
+  for (const part of ["SIL OPEN FONT LICENSE Version 1.1", "Pacifico", "Sacramento"]) {
+    assert.ok(ofl.includes(part), part);
+  }
+  // That font is under Apache-2.0, whose text is the repository's LICENSE.
+  assert.ok(!ofl.includes("Yellowtail"));
+  // It begins with the licence of signxline-fonts, word for word. Lines of spaces only
+  // count as empty.
+  const blank = (text) => text.replace(/^[ \t]+$/gm, "");
+  const fonts = readText(join(APP, "../../crates/signxline-fonts/fonts"), "LICENSE");
+  assert.ok(blank(ofl).startsWith(`${blank(fonts)}\n\n`));
+});
+
+test("unnamed_engine_text_is_a_problem", (t) => {
+  const repo = repository(t, { [`${ENGINE_FOLDER}/x.txt`]: "Other" });
+  const pdf = pathCrate(join(repo, "crates/signxline-pdf/Cargo.toml"), "signxline-pdf");
+  const { problems } = engineRust(t, repo, about([pdf], [licence("Text", [pdf])]));
+  assert.deepEqual(problems, ["engine-texts/x.txt: the table doesn't name it"]);
 });
 
 test("folder_that_is_not_built_is_really_not_built", () => {
@@ -989,6 +1129,9 @@ test("source_of_each_package_can_be_found", () => {
   // MPL-2.0 asks for this. An address isn't broken, so that it can be copied.
   assert.match(introduction, /\bnpm:\s+https:\/\/www\.npmjs\.com\/package\/<name>\/v\/<version>\n/);
   assert.match(introduction, /\ball others:\s+https:\/\/crates\.io\/crates\/<name>\/<version>\n/);
+  // The crates of the engine are in this repository.
+  const own = "signxline-core, signxline-fonts, signxline-pdf and signxline-seal:";
+  assert.ok(introduction.includes(`\n- ${own}\n  part of signxline, https://github.com/occupysaas/signxline\n`));
 });
 
 test("long_lists_of_names_are_wrapped", () => {

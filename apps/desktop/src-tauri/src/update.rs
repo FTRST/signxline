@@ -241,6 +241,10 @@ fn cause(error: &PluginError) -> String {
 type Install = dyn Fn(&Update, &[u8]) -> Result<(), PluginError> + Send + Sync;
 type Restart<R> = dyn Fn(&AppHandle<R>) + Send + Sync;
 
+/// `None` while there is unsaved work, because the app may not end then. What it
+/// returns otherwise keeps new work away until it is dropped.
+pub(crate) type MayClose = dyn Fn() -> Option<Box<dyn Send>> + Send + Sync;
+
 /// What the tests change. The app always uses `new`.
 struct Options<R: Runtime> {
     mode: UpdateMode,
@@ -249,13 +253,13 @@ struct Options<R: Runtime> {
     download_timeout: Duration,
     max_bytes: u64,
     can_be_replaced: fn() -> bool,
-    may_close: fn() -> bool,
+    may_close: Arc<MayClose>,
     install: Box<Install>,
     restart: Box<Restart<R>>,
 }
 
 impl<R: Runtime> Options<R> {
-    fn new(mode: UpdateMode) -> Self {
+    fn new(mode: UpdateMode, may_close: Arc<MayClose>) -> Self {
         Self {
             mode,
             // The update test has its server on the same computer, without TLS.
@@ -499,10 +503,10 @@ impl<R: Runtime> Updates<R> {
         bytes: &[u8],
     ) -> Result<(), Failure> {
         let options = &self.0.options;
-        if !(options.may_close)() {
+        let Some(no_work) = (options.may_close)() else {
             // Nothing is wrong, so the update stays available.
             return Err(Failure::new(UpdateError::Other, "the app can't close now"));
-        }
+        };
 
         // Without this, nobody would notice an installer that fails on Windows,
         // because the app has ended by then. So if it can't be saved, stop.
@@ -528,6 +532,8 @@ impl<R: Runtime> Updates<R> {
         }
         // Nothing else may begin before the app has ended.
         running.then = UpdateState::Installing;
+        // Never dropped: the restart would lose work that began now.
+        mem::forget(no_work);
         Ok(())
     }
 
@@ -571,13 +577,14 @@ impl<R: Runtime> Updates<R> {
 }
 
 /// Registers the updater if this build has one, and starts the automatic checks.
-pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+/// Nothing is installed while `may_close` says no.
+pub(crate) fn start<R: Runtime>(app: &AppHandle<R>, may_close: Arc<MayClose>) -> tauri::Result<()> {
     let mode = mode(app.config(), Platform::current());
     if mode != UpdateMode::Off {
         app.plugin(tauri_plugin_updater::Builder::new().build())?;
     }
     let state = first_state(&app.state::<SettingsStore>(), &app.package_info().version);
-    let updates = Updates::new(app, Options::new(mode), state);
+    let updates = Updates::new(app, Options::new(mode, may_close), state);
     app.manage(updates.clone());
     #[cfg(feature = "update-test")]
     tracing::info!("{MARKER} {}", app.package_info().version);
@@ -720,12 +727,6 @@ fn is_in_bundle(executable: &Path) -> bool {
 /// A version from the server for the log. It isn't signed and can be any length.
 fn for_log(version: &str) -> String {
     one_line(version, MAX_VERSION_CHARS)
-}
-
-/// Whether the app may end now. Plan 4.2 gives this a real answer, when there
-/// can be unsaved work.
-pub(crate) fn may_close() -> bool {
-    true
 }
 
 /// Looked at before the download, so that the user gets the right message. The
@@ -944,10 +945,11 @@ mod tests {
         }
     }
 
-    /// An address where nothing answers.
+    /// An address where nothing answers. The system gives this port to nobody who
+    /// asks for a free one. One that was free a moment ago could be that of another
+    /// test's server by now.
     fn closed_address() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
+        "http://127.0.0.1:1".to_owned()
     }
 
     // The app
@@ -1010,7 +1012,7 @@ mod tests {
 
             let installed = Arc::new(Mutex::new(Vec::new()));
             let restarts = Arc::new(AtomicU64::new(0));
-            let mut options = Options::new(UpdateMode::InPlace);
+            let mut options = Options::new(UpdateMode::InPlace, no_work());
             options.https_only = false;
             // The test program isn't in an app bundle.
             options.can_be_replaced = || true;
@@ -1370,7 +1372,7 @@ mod tests {
 
     #[test]
     fn app_uses_the_strict_options() {
-        let options: Options<MockRuntime> = Options::new(UpdateMode::InPlace);
+        let options: Options<MockRuntime> = Options::new(UpdateMode::InPlace, no_work());
         // Off in the build for the update test, and in no other.
         assert_eq!(options.https_only, !cfg!(feature = "update-test"));
         assert_eq!(options.check_timeout.as_secs(), 30);
@@ -1925,17 +1927,24 @@ mod tests {
         assert_eq!(server.requests(), ["/latest.json"]);
     }
 
+    /// As if there were never any unsaved work.
+    fn no_work() -> Arc<MayClose> {
+        Arc::new(|| Some(Box::new(())))
+    }
+
     /// The test program isn't in an app bundle, and only macOS cares.
     #[test]
     fn only_macos_needs_an_app_bundle() {
-        let options: Options<MockRuntime> = Options::new(UpdateMode::InPlace);
+        let options: Options<MockRuntime> = Options::new(UpdateMode::InPlace, no_work());
         assert_eq!((options.can_be_replaced)(), !cfg!(target_os = "macos"));
     }
 
     #[test]
     fn nothing_is_installed_while_the_app_may_not_close() {
         let server = Server::good();
-        let test = Test::new(&server.address, |options| options.may_close = || false);
+        let test = Test::new(&server.address, |options| {
+            options.may_close = Arc::new(|| None)
+        });
         assert_eq!(test.check(), Ok(Some(info())));
         assert_eq!(test.install(), Err(UpdateError::Other));
         // The question comes after the download.
@@ -1943,6 +1952,27 @@ mod tests {
         // It can be tried again.
         assert_eq!(test.updates.state(), UpdateState::Available(info()));
         test.assert_not_installed();
+    }
+
+    /// New work may begin again only if the app isn't replaced.
+    #[test]
+    fn work_is_kept_away_until_the_restart() {
+        for fails in [true, false] {
+            let server = Server::good();
+            let guard = Arc::new(());
+            let given = guard.clone();
+            let test = Test::new(&server.address, |options| {
+                options.may_close = Arc::new(move || Some(Box::new(given.clone())));
+                if fails {
+                    options.install = Box::new(|_, _| Err(PluginError::InvalidUpdaterFormat));
+                }
+            });
+            assert_eq!(test.check(), Ok(Some(info())));
+            assert_eq!(test.install().is_err(), fails);
+            // The one here, the one in the closure, and the one that is still held.
+            let expected = if fails { 2 } else { 3 };
+            assert_eq!(Arc::strong_count(&guard), expected);
+        }
     }
 
     #[test]
@@ -2092,7 +2122,7 @@ mod tests {
         let app = mock_builder().build(mock_context()).unwrap();
         app.manage(SettingsStore::open(dir.path()));
         log::testing::take();
-        start(app.handle()).unwrap();
+        start(app.handle(), no_work()).unwrap();
         let text = log::testing::take();
 
         let executable = fs::read(std::env::current_exe().unwrap()).unwrap();

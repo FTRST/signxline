@@ -32,10 +32,11 @@ checks on amd64 and Node signing scenario 1 on arm64.
 
      ```bash
      cargo update --workspace
-     for crate in api pdf; do
+     for crate in api pdf templates; do
        cargo update --manifest-path crates/signxline-$crate/fuzz/Cargo.toml \
          -p signxline-$crate
      done
+     cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml >/dev/null
      ```
 
      They must change nothing but the versions of signxline's own crates.

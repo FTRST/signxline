@@ -9,14 +9,14 @@ use der::Decode;
 use signxline_core::{AccountId, KeyRing, SealAuthorityId, SealKeyId, SecretPurpose};
 use signxline_oauth::Clock;
 use signxline_store::{SealAuthority, SealKey, Store, StoreError, Tx};
-use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::authority::{self, Issuer, MakeError, YEAR};
+use crate::identity::shown;
 use crate::operator::OperatorError;
-use crate::{PrivateKey, SealError, Sealer, Tsa, crl};
+use crate::{PrivateKey, SealError, SealIdentity, Sealer, Tsa, crl};
 
 /// Lists start this long before now, so that clocks may differ by as much.
 const LIST_AGE: Duration = Duration::minutes(5);
@@ -35,11 +35,6 @@ const OPERATOR_WARNING: Duration = Duration::days(60);
 
 /// The gauge that is 1 while a list can't be made or a stored time is ahead of the clock.
 pub const CRL_RENEWAL_FAILED: &str = "signxline_crl_renewal_failed";
-
-/// `time` for a message.
-pub(crate) fn shown(time: OffsetDateTime) -> String {
-    time.format(&Rfc3339).unwrap_or_else(|_| time.to_string())
-}
 
 /// A stored time is ahead of this server's clock, so one of the clocks is or was wrong.
 #[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,27 +68,6 @@ pub enum KeysError {
     Store(#[from] StoreError),
 }
 
-/// The key that seals one job's files. `Debug` shows nothing of the key but its curve.
-#[derive(Clone)]
-pub struct SealIdentity {
-    /// `None` for the operator's.
-    pub(crate) id: Option<SealKeyId>,
-    pub(crate) key: PrivateKey,
-    pub(crate) chain: Vec<Vec<u8>>,
-    pub(crate) not_before: OffsetDateTime,
-    pub(crate) not_after: OffsetDateTime,
-}
-
-impl fmt::Debug for SealIdentity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SealIdentity")
-            .field("id", &self.id)
-            .field("key", &self.key)
-            .field("not_after", &self.not_after)
-            .finish_non_exhaustive()
-    }
-}
-
 impl SealIdentity {
     /// A throwaway identity for a send trial. Neither key leaves memory.
     pub fn trial(now: OffsetDateTime) -> Result<Self, KeysError> {
@@ -110,11 +84,6 @@ impl SealIdentity {
             not_before: made.not_before,
             not_after: made.not_after,
         })
-    }
-
-    /// The certificates that go into each signature (DER), the key's own first.
-    pub fn chain(&self) -> &[Vec<u8>] {
-        &self.chain
     }
 
     pub fn sealer(&self, tsa: Option<Tsa>) -> Result<Sealer, SealError> {

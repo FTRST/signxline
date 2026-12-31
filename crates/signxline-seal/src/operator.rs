@@ -12,7 +12,7 @@ use x509_cert::Certificate;
 use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
 use zeroize::Zeroizing;
 
-use crate::tsa::ALGORITHMS;
+use crate::algorithms::ALGORITHMS;
 use crate::{PrivateKey, SealIdentity};
 
 /// Why an operator's certificate can't be used. None of these shows anything of the files.
@@ -41,9 +41,9 @@ pub enum OperatorError {
          algorithm that isn't supported"
     )]
     WrongIssuer(String),
-    #[error("the certificate is valid only from {}", crate::keys::shown(*.0))]
+    #[error("the certificate is valid only from {}", crate::identity::shown(*.0))]
     NotYetValid(OffsetDateTime),
-    #[error("the certificate expired at {}", crate::keys::shown(*.0))]
+    #[error("the certificate expired at {}", crate::identity::shown(*.0))]
     Expired(OffsetDateTime),
 }
 

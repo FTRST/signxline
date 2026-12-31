@@ -45,6 +45,7 @@ dev:
 # last lines say which were skipped.
 test:
 	cargo test --workspace
+	cargo test --locked -p signxline-seal --no-default-features
 	@need() { [ -n "$$1" ] || echo "SKIPPED, but counted as passed: the tests that need $$2 (run make $$3)"; }; \
 	need "$$SIGNXLINE_TEST_PG_URL" PostgreSQL test-pg; \
 	need "$$SIGNXLINE_TEST_S3_ENDPOINT" S3 test-s3; \
@@ -181,6 +182,7 @@ conformance-test:
 lint:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked -p signxline-seal --no-default-features --all-targets -- -D warnings
 
 deny:
 	cargo deny check
@@ -303,9 +305,12 @@ ifeq ($(shell uname -s),Linux)
 DESKTOP_SCREEN := env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a
 endif
 
-# Start the built app and check that its page works.
+# Start the built app and check that its page works. Then start it twice, and check that
+# the second start ends by itself and the first one opens its file. Then start it with a
+# file. On macOS it isn't started twice.
 desktop-start-test:
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/start-test.mjs "$(DESKTOP_EXECUTABLE)"
+	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/open-test.mjs "$(DESKTOP_EXECUTABLE)"
 
 # Build the app twice, install the first one, and let it update itself. On Linux it only
 # has to find the new version. On Windows this installs signxline for the current user

@@ -1068,3 +1068,46 @@ async fn hosted_races() {
     storetest::hosted::hosted_races(Arc::new(PgStore::open(&url).await.unwrap())).await;
     drop_schema(&base, &schema).await;
 }
+
+/// A worker asks for a job while another process is in the middle of a migration that its
+/// version doesn't cope with.
+#[tokio::test]
+async fn no_job_during_a_migration_that_outdates_the_worker() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    let store = Arc::new(PgStore::open(&url).await.unwrap());
+    store.migrate().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let new = signxline_store::NewJob {
+        kind: "k".to_owned(),
+        ..Default::default()
+    };
+    tx.enqueue_job(new).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut newer = store.migrations().to_vec();
+    let sql = format!("-- oldest-server: this\nSELECT pg_sleep(2) AS {schema};");
+    newer.push(Migration {
+        version: newer.last().unwrap().version + 1,
+        name: "slow",
+        sql: Box::leak(sql.into_boxed_str()),
+    });
+    let other = PgStore::open(&url).await.unwrap();
+    let migration = tokio::spawn(async move { other.migrate_with(&newer).await });
+    let mut raw = PgConnection::connect(&base).await.unwrap();
+    let running = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+        WHERE query LIKE '%pg_sleep(2) AS ' || $1 || '%' AND pid <> pg_backend_pid())";
+    while !migration.is_finished() {
+        let query = sqlx::query_scalar(running).bind(&schema);
+        if query.fetch_one(&mut raw).await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let minute = std::time::Duration::from_secs(60);
+    let jobs = store.claim_jobs("w", &["k"], 1, minute).await.unwrap();
+    migration.await.unwrap().unwrap();
+    assert!(jobs.is_empty(), "{jobs:?}");
+    drop_schema(&base, &schema).await;
+}

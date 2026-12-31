@@ -228,6 +228,10 @@ pub static MIGRATIONS: &[Migration] = &[
 /// migrate the same database at once.
 const MIGRATE_LOCK: i64 = 0x5349_474e_584c_494e;
 
+/// Names the lock that a migration has for itself and that claims of jobs share, so that no
+/// job goes to a worker while the schema gets too new for it. With the schema's name.
+const SCHEMA_LOCK: &str = "signxline schema ";
+
 /// "SIGNSEED": the advisory lock of a transaction that seeds.
 const SEED_LOCK: i64 = 0x5349_474e_5345_4544;
 
@@ -307,6 +311,13 @@ impl PgStore {
         let mut count = 0;
         for m in migrate::pending(migrations, db) {
             let mut tx = conn.begin().await?;
+            // Before any other lock. See `claim_jobs_shared`.
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1 || current_schema(), 0))",
+            )
+            .bind(SCHEMA_LOCK)
+            .execute(&mut *tx)
+            .await?;
             sqlx::raw_sql(m.sql).execute(&mut *tx).await?;
             sqlx::query(
                 "INSERT INTO schema_migration (version, name, checksum, applied_at)
@@ -424,15 +435,25 @@ impl Store for PgStore {
         per_lane: u32,
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        // In a statement of its own: the next ones then see a migration that this waited for.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1 || current_schema(), 0))",
+        )
+        .bind(SCHEMA_LOCK)
+        .execute(&mut *tx)
+        .await?;
         let now = OffsetDateTime::now_utc();
         sqlx::query(
             "UPDATE job SET status = 'failed', locked_by = NULL, locked_until = NULL,
                 last_error = $1
-             WHERE status = 'running' AND locked_until < $2 AND attempts >= max_attempts",
+             WHERE status = 'running' AND locked_until < $2 AND attempts >= max_attempts
+               AND NOT EXISTS (SELECT 1 FROM schema_support WHERE oldest_server > $3)",
         )
         .bind(LAST_LEASE_EXPIRED)
         .bind(now)
-        .execute(&self.pool)
+        .bind(migrate::latest(MIGRATIONS))
+        .execute(&mut *tx)
         .await?;
         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
         // `place`: how many of its lane run or come before it, and itself. A
@@ -448,6 +469,7 @@ impl Store for PgStore {
                        ROW_NUMBER() OVER (PARTITION BY lane ORDER BY run_at, id) AS n
                 FROM job
                 WHERE kind = ANY($3)
+                  AND NOT EXISTS (SELECT 1 FROM schema_support WHERE oldest_server > $7)
                   AND ((status = 'queued' AND run_at <= $4)
                     OR (status = 'running' AND locked_until < $4))),
              placed AS (
@@ -473,8 +495,10 @@ impl Store for PgStore {
         .bind(now)
         .bind(i64::from(max))
         .bind(i64::from(per_lane))
-        .fetch_all(&self.pool)
+        .bind(migrate::latest(MIGRATIONS))
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         let mut jobs = rows.iter().map(job_row).collect::<Result<Vec<_>, _>>()?;
         jobs.sort_by_key(|j| (j.run_at, j.id));
         Ok(jobs)

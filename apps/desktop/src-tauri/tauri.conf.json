@@ -25,13 +25,24 @@
     "homepage": "https://github.com/occupysaas/signxline",
     "category": "Productivity",
     "shortDescription": "Desktop app of the open-source project signxline",
-    "longDescription": "This early version starts, shows what it is and looks for updates. It can't open or sign documents yet.",
+    "longDescription": "Opens a PDF, lets you fill it in and sign it, and saves a flattened copy, with a digital seal if you like. It does all of that on your computer, without a network. This is an early version.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["pdf"],
+        "contentTypes": ["com.adobe.pdf"],
+        "mimeType": "application/pdf",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "name": "signxline.pdf",
+        "description": "PDF"
+      }
     ],
     "linux": {
       "deb": {
@@ -48,7 +59,8 @@
         "type": "downloadBootstrapper"
       },
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "installer.nsh"
       }
     }
   }
