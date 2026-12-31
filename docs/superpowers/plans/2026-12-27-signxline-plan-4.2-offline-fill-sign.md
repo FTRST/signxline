@@ -68,7 +68,8 @@ plan's commit makes in the spec too.
   line in `desktop-start-test`; Task 10: the comment above it), `NOTICE` (Task 11: where
   the second copy of the script fonts is), `README.md` and `docs/` (Task 13).
   `signxline-pdf`, `signxline-fonts` and `signxline-core` don't change. No change in `.github/`, `scripts/`, any
-  `deny.toml` or `rust-toolchain.toml`.
+  `deny.toml` or `rust-toolchain.toml`. (Since the review of the pull request, `desktop.yml`
+  names the four crates.)
 - `make lint`, `make deny` and `make test` behave as before, plus the test
   and the clippy run that Task 1 adds.
 - The app keeps `#![forbid(unsafe_code)]`.
@@ -697,12 +698,16 @@ Spec §6.1, §6.2. Safety-critical: keys.
   `pub(crate) fn unlock(&self, passphrase, now) -> Result<SealIdentity, KeyError>`:
   reads the `.p12`, `from_pkcs12`, compares `seal-key.pem` with `chain()` and
   rewrites it if they differ (spec §6.2), then `check_validity(now)`, so that the
-  settings are right for an expired key too.
+  settings are right for an expired key too. Since the review of the pull request, it then
+  fails with `OtherCertificate` if the file was rewritten, or if `seal_key()` last answered
+  with something else than this certificate (`Shown`, kept behind the lock).
+- Since that review too, `is_own_file(target, found)` says whether a copy would replace one of
+  the two files, also under another name, and `save_copy` refuses that target (`IsKeyFile`).
 - Passphrases and PKCS#8 bytes are `Zeroizing<String>` and
   `Zeroizing<Vec<u8>>` from the command's arguments on; the archive is
   dropped right after use. No passphrase is in a log or an error.
 - `KeyError::{NoKey, WrongPassphrase, TooShort, BadPassphrase, BadName, BadEmail,
-  Expired, NotYetValid, RsaNotSupported, Unusable, IsOwnFile, Io}`; `Debug` and `Display` name the kind only.
+  Expired, NotYetValid, RsaNotSupported, Unusable, OtherCertificate, IsOwnFile, IsOriginal, Io}`; `Debug` and `Display` name the kind only.
 
 - [ ] **Step 1: Write failing tests** (unit, in a temporary folder):
   - One key is made once and shared by the tests that only read it.

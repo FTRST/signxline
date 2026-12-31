@@ -291,8 +291,15 @@ One key at a time. It can be replaced, exported as PKCS#12, and deleted.
   subject, issuer and expiry from there. Both files are replaced and deleted together, and
   a replacement that fails leaves the old key. At
   each seal the app compares `seal-key.pem` byte for byte with the chain of the identity it
-  decrypted (`chain()`). If they differ, it writes `seal-key.pem` again from the identity,
-  so settings show the key that really seals. The settings file holds neither.
+  decrypted (`chain()`). If they differ or the file is missing, it writes `seal-key.pem` again
+  from the identity, so settings show the key that really seals. The settings file holds neither.
+- The app seals only with a certificate that the person was shown. So if `seal-key.pem` had to be
+  written again, or another instance has replaced the key since `seal_key()` last answered,
+  nothing is saved, and the error is `OtherCertificate`. The page then reads the key again and
+  asks again. The page asks for the key at its start, before anything can be saved; if nobody had
+  asked, only the file would be compared. (Changed after the review of the pull request. Before, it sealed at once.)
+- A copy is never saved over one of the two files, nor at the place of one that is missing,
+  because there may be no other copy of the key.
 
 **Why not the system's keychain.** The keychain would mean a new crate with a
 different backend on each platform. On Linux it also needs a running secret service, which
@@ -475,7 +482,7 @@ itself (4.1 §4.3).
   - the unsaved prompt;
   - that an error report carries no message text.
 - **macOS and Windows:** the worker's unit tests, its limits included, run there through the
-  `--lib` run of `desktop.yml`'s platform job. No change to `desktop.yml` is needed.
+  `--lib` run of `desktop.yml`'s platform job. No change to the jobs of `desktop.yml` is needed.
 - **Start tests of the built app:** one starts it as before, on Linux without a session bus. A
   second one opens a sample PDF given on the command line, and on Linux and Windows also one
   given to a second start, and waits for its first page.

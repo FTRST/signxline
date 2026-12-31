@@ -1968,6 +1968,34 @@ describe("the document", () => {
       expect(calls("save_copy")).toHaveLength(2);
     });
 
+    test("one whose certificate can't be read any more is asked about again", async () => {
+      answers.seal_key = () => ({ ...info, selfSigned: true });
+      const page = await start();
+      const type = () => {
+        const input = page.dialog()!.querySelector<HTMLInputElement>("input[type=password]")!;
+        enter(input, "a long passphrase");
+      };
+      await page.press(strings.toolbar.save);
+      answers.save_copy = () => {
+        answers.seal_key = () => {
+          throw { kind: "unusable" };
+        };
+        throw { kind: "sealKey", error: { kind: "otherCertificate" } };
+      };
+      type();
+      await page.pressInDialog(strings.saveDialog.save);
+      const text = page.dialog()?.textContent;
+      expect(text).toContain(strings.saveDialog.keyUnusable);
+      expect(text).not.toContain(strings.saveDialog.key(info.subject));
+      expect(text).toContain(strings.sealErrors.otherCertificate);
+      answers.save_copy = () => "saved";
+      type();
+      await page.pressInDialog(strings.saveDialog.save);
+      expect(page.dialog()).toBeNull();
+      const sealed = { seal: true, passphrase: "a long passphrase" };
+      expect(calls("save_copy")).toMatchObject([sealed, sealed]);
+    });
+
     test("while it is read again, no key can be made and no copy is saved", async () => {
       answers.import_seal_key = () => "done";
       answers.save_copy = () => "saved";

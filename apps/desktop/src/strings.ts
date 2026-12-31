@@ -303,8 +303,10 @@ export const strings = {
       "Nothing was saved. By this computer's clock, the certificate of the seal key is not valid yet. Make sure that the clock is right.",
     rsaNotSupported: `Nothing was saved, because the app can't seal with this key. ${onlyEcdsa}`,
     unusable: "Nothing was saved, because the app can't seal with this key.",
+    // Also said if only the file was wrong, and the app may still be unable to read it. So
+    // this says neither that something wrong was shown nor that it is right now.
     otherCertificate:
-      "Nothing was saved yet. The app had no certificate of this key to show, or that of another one. Now it is the right one. Look whose key it is, then type the passphrase again.",
+      "Nothing was saved yet, because the app may not have shown whose key this is. Read what it says about the key now, then type the passphrase again.",
     badSeal:
       "Nothing was saved, because the sealed copy failed its check. Please try again, or save the copy without a seal.",
     other: "Nothing was saved, because the copy could not be sealed. Please try again.",
