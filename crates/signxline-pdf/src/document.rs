@@ -121,7 +121,9 @@ impl Document {
                     pages: self.pages.len() as u32,
                 });
             };
-            render::render(found, info, size)
+            let apart = self.read()?;
+            let counted = apart.pages().get(info.number as usize - 1);
+            render::render(found, counted.ok_or(PdfError::Internal)?, info, size)
         })
     }
 

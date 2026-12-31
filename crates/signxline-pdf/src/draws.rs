@@ -42,15 +42,19 @@ impl Draws {
     }
 
     /// For the text of a whole document: `forms`, and some more for each page.
-    pub(crate) fn of_text(forms: u64, pages: &[Page<'_>]) -> Self {
-        let own = |page: &Page<'_>| {
-            let content = page.page_stream().map_or(0, |content| content.len() as u64);
-            PER_PAGE + content / BYTES_PER_CLIP
-        };
-        let forms = forms.saturating_add(pages.iter().map(own).sum());
+    pub(crate) fn of_text(forms: u64) -> Self {
         Self {
             left: forms.saturating_mul(START),
         }
+    }
+
+    /// Adds what the text of this page may take. Only when it is its turn: hayro repairs
+    /// the list of objects of a damaged file while it reads, so to read the content of a
+    /// later page first can change what an earlier one shows.
+    pub(crate) fn add_text_of(&mut self, page: &Page<'_>) {
+        let content = page.page_stream().map_or(0, |content| content.len() as u64);
+        let clips = PER_PAGE + content / BYTES_PER_CLIP;
+        self.left = self.left.saturating_add(clips * START);
     }
 
     /// Counts a clip. hayro makes one for each form that it draws, and tells a device
@@ -69,7 +73,8 @@ impl Draws {
 }
 
 /// Counts what rendering a page draws, before it is done. It follows everything that the
-/// renderer does. What is outside the image counts too.
+/// renderer does. What is outside the image counts too. `page` can't be the one that is
+/// rendered, see `Document::read`.
 pub(crate) fn check_page<'a>(page: &'a Page<'a>, settings: &InterpreterSettings) {
     check_page_with(page, settings, Draws::of_page());
 }

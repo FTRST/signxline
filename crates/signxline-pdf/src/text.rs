@@ -169,7 +169,7 @@ pub(crate) fn extract_with(
         last_fill: None,
         left: limits,
         limit_reached: false,
-        draws: Draws::of_text(limits.forms, pdf.pages()),
+        draws: Draws::of_text(limits.forms),
     };
     let mut pages = Vec::new();
     for page in pdf.pages().iter() {
@@ -182,6 +182,7 @@ pub(crate) fn extract_with(
             settings.clone(),
         );
         collector.last_fill = None;
+        collector.draws.add_text_of(page);
         interpret_page(page, &mut context, &mut collector);
         if collector.limit_reached {
             return Err(PdfError::TooComplex);

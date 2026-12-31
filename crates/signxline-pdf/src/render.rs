@@ -68,15 +68,17 @@ pub(crate) fn image_size(page: &PageInfo, size: RenderSize) -> Result<(u16, u16)
     Ok((width as u16, height as u16))
 }
 
-/// Renders a page on white, with its annotations. `info` belongs to `page`.
+/// Renders a page on white, with its annotations. `info` belongs to `page`, and `counted`
+/// is the same page of another `Pdf`.
 pub(crate) fn render<'a>(
     page: &'a Page<'a>,
+    counted: &Page<'_>,
     info: &PageInfo,
     size: RenderSize,
 ) -> Result<PageImage, PdfError> {
     let (width, height) = image_size(info, size)?;
     let how = InterpreterSettings::default();
-    check_page(page, &how);
+    check_page(counted, &how);
     // Rounding makes the two scales differ slightly.
     let scale = Affine::scale_non_uniform(
         f64::from(width) / info.width,
