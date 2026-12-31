@@ -1,0 +1,12 @@
+{
+  "client": "Elm Press",
+  "provider": "Sky Mill",
+  "agreement": "Design services agreement of March 1, 2027",
+  "work": "a digital proof by email",
+  "due": "2027-05-03",
+  "test": "The proof shows all six ink colors.",
+  "review": "4 days",
+  "fix": "3 days",
+  "price": "USD 600",
+  "pay": "14 days"
+}
