@@ -66,4 +66,4 @@ and the sign-up and day rows
 - [x] `/metrics/accounts`, `account usage`
 - [x] `docs/hosting.md`, `README.md`, `CHANGELOG.md` with the upgrade note, `docs/compat`, decisions
 - [x] A review by another account over the whole branch, one round of fixes
-- [ ] The full run of all examples with the new version, table published
+- [x] The full run of all examples with the new version, table published

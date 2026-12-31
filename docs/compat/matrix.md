@@ -177,7 +177,7 @@ below, and only from a full run of the pinned examples. A cell that is not
 server refused `formulaTabs`. A different refusal or success fails the check.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:d76fe1bbb0ebb4e357fd3023d744b8ae463e71a9324ba5b26bff2165e7ce8a3e`, in dev mode.
+From a full run of the image `sha256:1d09e96fb972ab75ef83a6c5476228330afa56d204d861d9f4bde1e3a96ce176`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
