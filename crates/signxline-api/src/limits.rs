@@ -47,7 +47,7 @@ pub async fn seats(tx: &mut dyn Tx, state: &ApiState, a: AccountId) -> Result<i6
     })
 }
 pub async fn storage(state: &ApiState, a: AccountId, size: u64) -> Result<(), ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let q = limits(&mut *tx, state, a).await?;
     check_storage(&mut *tx, q, a, size).await
 }
@@ -183,7 +183,7 @@ pub async fn call(parts: &Parts, state: &ApiState, a: AccountId) -> Result<(), A
         let total = totals.entry(a).or_default();
         *total = total.saturating_add(1);
     }
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let q = limits(&mut *tx, state, a).await?;
     if q.api_calls_per_hour.is_none() && q.api_calls_per_30_seconds.is_none() {
         return Ok(());

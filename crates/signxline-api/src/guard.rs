@@ -243,7 +243,7 @@ async fn read_account(
     ),
     StoreError,
 > {
-    let mut tx = store.begin().await?;
+    let mut tx = store.begin_read().await?;
     let account = tx.get_account(id).await?;
     let rights = tx.member_rights(id, user).await?;
     tx.rollback().await?;
