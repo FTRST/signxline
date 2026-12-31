@@ -16,10 +16,10 @@ labelled `path`. The design behind these rules is
 Sub-project 1 is complete: Plans 1.1 to 1.8 have merged, and so have 2.1 to 2.6,
 3.1 to 3.6, and 4.1, 4.2 and 4.4.
 
-**Free: Plan 4.3** (template editor). Plans 4.5 and 4.6 follow it, in the order of
-their track.
+No roadmap item is free: Plan 4.3 (template editor) is claimed by a contributor, and
+Plans 4.5 and 4.6 by the maintainer.
 
-This section is a snapshot from 2026-12-30. The live status is always the
+This section is a snapshot from 2026-12-31. The live status is always the
 issue list:
 
 ```bash
