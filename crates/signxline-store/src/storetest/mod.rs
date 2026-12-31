@@ -584,9 +584,20 @@ async fn an_outdated_worker_gets_no_jobs(store: Arc<dyn Store>) {
             name,
             sql: Box::leak(sql.into_boxed_str()),
         });
+        // Its worker died, and it was the last attempt.
+        let last = NewJob {
+            max_attempts: 1,
+            ..job("dead")
+        };
+        let dead = enqueue(&store, last).await;
+        let taken = store.claim_jobs("w", &["dead"], 1, Duration::ZERO).await;
+        assert_eq!(taken.unwrap().len(), 1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
         store.migrate_with(&newer).await.unwrap();
         let id = enqueue(&store, job("k")).await;
         let claimed = claim_one(&store, "w", minute).await;
+        let failed = get(&store, dead).await.status == JobStatus::Failed;
+        assert_eq!(failed, gets_it);
         assert_eq!(claimed.map(|j| j.id), gets_it.then_some(id));
         if !gets_it {
             let left = get(&store, id).await;
