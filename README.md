@@ -577,8 +577,9 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   servers go on working meanwhile, and may restart, unless the changelog says
   that all of them must be stopped. Then stop them before `migrate`, those with
   the role `worker` too. One that is too old for the new schema doesn't start. One that
-  still runs gets no more jobs, and ends with an error within seconds. Stop it
-  yourself all the same: until then it answers requests, and versions up to
+  still runs gets no more jobs. Within seconds it takes no new connections, and
+  ends with an error once open requests are done. Its jobs get 30 seconds. Stop it
+  yourself all the same: until then it goes on by the old rules, and versions up to
   `0.1.0-rc.2` go on. If the changelog doesn't say otherwise, you can also go back to the
   version before without restoring the database. `0.1.0-rc.2` and earlier don't know this yet: they
   don't start on a newer schema.

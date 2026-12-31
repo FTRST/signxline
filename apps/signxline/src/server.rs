@@ -555,9 +555,12 @@ async fn watch_schema(store: Arc<dyn Store>, shutdown: CancellationToken) -> any
             () = shutdown.cancelled() => return Ok(()),
             () = tokio::time::sleep(SCHEMA_PERIOD) => {}
         }
-        if let Err(e @ StoreError::SchemaTooNew { .. }) =
-            store.check_schema(store.migrations()).await
-        {
+        // One that hangs mustn't hold up the shutdown or the next question.
+        let asked = tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            asked = tokio::time::timeout(SCHEMA_PERIOD, store.check_schema(store.migrations())) => asked,
+        };
+        if let Ok(Err(e @ StoreError::SchemaTooNew { .. })) = asked {
             tracing::error!(error = %e, "shutting down: this version is too old for the database");
             return Err(anyhow::Error::new(e)
                 .context("this version is too old for the database; start the new one"));
