@@ -392,7 +392,7 @@ pub async fn get_account_fields(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
 ) -> Result<Json<CustomFieldsResponse>, ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fields = tx.account_fields(caller.account.id).await;
     let fields = fields.map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;

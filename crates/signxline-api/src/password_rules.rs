@@ -287,7 +287,7 @@ pub async fn get_password_rules(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
 ) -> Result<Json<Value>, ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let (_, current) = read(&mut *tx, caller.account.id).await?;
     tx.rollback().await.map_err(store_error)?;
     Ok(Json(current.answer()))

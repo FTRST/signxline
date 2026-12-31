@@ -765,7 +765,7 @@ pub(crate) async fn get_notification(
     params: PathParams,
 ) -> Result<Json<Value>, ApiError> {
     let id = path_envelope_id(&params)?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let row = tx
         .get_envelope(
             caller.account.id,

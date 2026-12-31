@@ -247,7 +247,7 @@ pub async fn get_folder_items(
         ids: None,
     };
 
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let (rows, total) = tx
         .list_envelopes(caller.account.id, &caller.viewer, &filter)
         .await
@@ -351,7 +351,7 @@ async fn check_moves(
     to: Folder,
 ) -> Result<Vec<EnvelopeKind>, ApiError> {
     let count = u32::try_from(ids.len()).map_err(|_| ApiError::InvalidRequestParameter)?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let mut rows = Vec::with_capacity(ids.len());
     // To somebody who acts for the owner, a template looks like no envelope
     // at all (D-0329).
