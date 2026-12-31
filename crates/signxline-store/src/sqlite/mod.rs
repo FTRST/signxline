@@ -230,6 +230,9 @@ pub static MIGRATIONS: &[Migration] = &[
 /// Every write takes the database's write lock at once, so two writers
 /// queue on `busy_timeout` instead of failing when one upgrades a read.
 const BEGIN: &str = "BEGIN IMMEDIATE";
+/// A transaction that only reads takes no lock until its first read, and then
+/// only a snapshot: in WAL mode it runs beside a writer (#118).
+const BEGIN_READ: &str = "BEGIN DEFERRED";
 
 /// How long a statement waits for another process, such as a command of the
 /// operator for the server. As long as writers of one process wait for each
@@ -244,6 +247,10 @@ const QUEUE_WAIT: Duration = Duration::from_secs(60);
 
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// Connections with `query_only` set, for [`Store::begin_read`]. None for a
+    /// database in memory, whose shared cache locks tables instead of using
+    /// WAL: reads there go through `pool` as writes do.
+    reads: Option<SqlitePool>,
     /// Writers of this process queue here, first come first served. SQLite's own
     /// waiting is by polling: under load one can lose until its time is up.
     writer: Arc<Mutex<()>>,
@@ -286,8 +293,15 @@ impl SqliteStore {
                 }
             }
         };
+        // A write in a read transaction then fails at once with
+        // SQLITE_READONLY instead of waiting for the lock.
+        let in_memory = url.contains(":memory:") || url.contains("mode=memory");
+        let reads = (!in_memory).then(|| {
+            SqlitePoolOptions::new().connect_lazy_with(options.clone().pragma("query_only", "ON"))
+        });
         Ok(SqliteStore {
             pool,
+            reads,
             writer: Arc::default(),
         })
     }
@@ -447,7 +461,18 @@ impl Store for SqliteStore {
         Ok(Box::new(SqliteTx {
             locks: Default::default(),
             tx: self.pool.begin_with(BEGIN).await?,
-            _turn: turn,
+            _turn: Some(turn),
+        }))
+    }
+
+    async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        let Some(reads) = &self.reads else {
+            return self.begin().await;
+        };
+        Ok(Box::new(SqliteTx {
+            locks: Default::default(),
+            tx: reads.begin_with(BEGIN_READ).await?,
+            _turn: None,
         }))
     }
 
@@ -733,8 +758,8 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
 struct SqliteTx {
     locks: crate::rights::Locks,
     tx: Transaction<'static, Sqlite>,
-    /// Last, so that it outlives the transaction.
-    _turn: OwnedMutexGuard<()>,
+    /// Last, so that it outlives the transaction. None for one that only reads.
+    _turn: Option<OwnedMutexGuard<()>>,
 }
 
 fn account_row(r: &SqliteRow) -> Result<Account, StoreError> {
@@ -5477,6 +5502,36 @@ impl Tx for SqliteTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While another process holds the write lock, a read transaction still
+    /// reads, and a write that waited all of `busy_timeout` is `Busy` (#118).
+    #[tokio::test]
+    async fn reads_pass_a_held_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}/r.db?mode=rwc", dir.path().display());
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.migrate().await.unwrap();
+        let options = SqliteConnectOptions::from_str(&url).unwrap();
+        let mut other = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::raw_sql("BEGIN IMMEDIATE; INSERT INTO instance (id, master_key_id) VALUES (1, 'k')")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let mut tx = store.begin_read().await.unwrap();
+            assert_eq!(tx.completion_candidates(10).await.unwrap(), vec![]);
+            tx.rollback().await.unwrap();
+            assert_eq!(store.completable(10).await.unwrap(), vec![]);
+        }
+        let write = store.begin().await;
+        assert!(
+            matches!(write, Err(StoreError::Busy(_))),
+            "{:?}",
+            write.err()
+        );
+        sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+        store.begin().await.unwrap().rollback().await.unwrap();
+    }
 
     /// Writers take turns in the order they came.
     #[tokio::test]
