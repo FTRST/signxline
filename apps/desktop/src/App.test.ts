@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "vue";
 import { reportError, type DocumentView, type Notice, type Placed, type UpdateState } from "./api";
 import App from "./App.vue";
-import { strings } from "./strings";
+import { strings, server } from "./strings";
 import { enter, later, openView, signatureField, textField, textValue } from "./test/document";
 
 type Args = Record<string, unknown>;
@@ -24,6 +24,8 @@ let answers: Record<string, (args?: Args) => unknown>;
 
 beforeEach(() => {
   answers = {
+    connection: () => ({ current: null, choices: [], redirectAddresses: [], removalFailed: [] }),
+    send_entries: () => ({ revision: 0, entries: null, unsaved: false, sent: false }),
     app_info: () => ({ version: "9.8.7", platform: "linux", updates: "off" }),
     get_settings: () => ({ autoCheck: true }),
     set_auto_check: () => null,
@@ -132,6 +134,7 @@ describe("the page", () => {
     const buttons = [...root.querySelectorAll("button")];
     expect(buttons.map((button) => button.textContent?.trim())).toEqual([
       strings.openPdf,
+      server.title,
       strings.sealKey.make,
       strings.sealKey.import,
       strings.licences.button,
@@ -266,6 +269,8 @@ describe("the document", () => {
   function commands() {
     const others = [
       "app_info",
+      "connection",
+      "send_entries",
       "get_settings",
       "watch",
       "document",
@@ -334,6 +339,62 @@ describe("the document", () => {
     await pass();
     return page;
   }
+
+  test("a value that cannot be sent is marked and gets focus after the dialog", async () => {
+    answers.connection = () => ({
+      current: { server: "example", accountName: "Team" },
+      loggedIn: true, choices: [], removalFailed: [], redirectAddresses: [],
+    });
+    answers.send_entries = () => ({
+      revision: 3,
+      entries: {
+        subject: "Letter", message: "", inOrder: false,
+        signers: [{
+          name: "Alice", email: "a@example.test",
+          fields: [{ page: 1, kind: "signature", x: 1, y: 2 }],
+        }],
+      },
+      unsaved: true,
+    });
+    answers.page_image = throwKind("tooLarge");
+    answers.send_document = () => {
+      throw { kind: "unusable", place: { group: "=name" } };
+    };
+    const page = await start();
+    await page.press(server.start);
+    await page.pressInDialog(server.summary);
+    await page.pressInDialog(server.send);
+    expect(page.dialog()).toBeNull();
+    expect(page.input().getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(page.input());
+    expect(page.messages()).toContain(strings.unusable);
+  });
+
+  test.each(["close", "open", "file", "end"] as const)(
+    "waits for a signer's name before asking about unsaved work (%s)",
+    async (action) => {
+      answers.connection = () => ({
+        current: { server: "example", accountName: "Team" },
+        loggedIn: true, choices: [], removalFailed: [], redirectAddresses: [],
+      });
+      const wait = later<void>();
+      answers.set_send_entries = () => wait.promise;
+      answers.page_image = throwKind("tooLarge");
+      const page = await start();
+      await page.press(server.start);
+      enter(page.dialog()!.querySelector<HTMLInputElement>("#signer-0")!, "Alice");
+      await page.pressInDialog(server.close);
+      await acts[action](page);
+      expect(page.dialog()).toBeNull();
+      expect(calls("close_document")).toEqual([]);
+      expect(calls("open_document")).toEqual([]);
+      expect(calls("open_dropped")).toEqual([]);
+      wait.resolve();
+      await pass();
+      expect(page.title()).toBe(strings.questions[action].title);
+      expect(page.dialog()?.textContent).toContain(server.unsaved);
+    },
+  );
 
   describe("when the page is loaded again", () => {
     test.each([false, true])("a document that is open is shown, unsaved: %s", async (unsaved) => {

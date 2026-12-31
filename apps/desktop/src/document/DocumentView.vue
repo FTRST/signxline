@@ -704,7 +704,27 @@ onUpdated(() => {
   }
 });
 
+async function showInvalid(place: { group: string } | { placed: number }) {
+  let key: string | undefined;
+  if ("group" in place) {
+    unusable.groups.add(place.group);
+    key = inOrder.value.find(({ field }) => field?.group === place.group)?.key;
+  } else {
+    const item = items.value[place.placed];
+    if (item) {
+      unusable.items.add(item.id);
+      key = itemKey(item.id);
+    }
+  }
+  // Let the dialog return focus before moving it to the value.
+  await nextTick();
+  await nextTick();
+  emit("message", strings.unusable);
+  if (key) await focusEntry(key);
+}
 defineExpose({
+  showInvalid,
+  missingRequired: () => !!missing.value,
   settled,
   readyToCopy,
   isUnheard,
