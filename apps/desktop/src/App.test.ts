@@ -1988,12 +1988,22 @@ describe("the document", () => {
       expect(text).toContain(strings.saveDialog.keyUnusable);
       expect(text).not.toContain(strings.saveDialog.key(info.subject));
       expect(text).toContain(strings.sealErrors.otherCertificate);
+      // The app doesn't seal with a key that it couldn't show. Now it can read it again.
+      answers.save_copy = () => {
+        answers.seal_key = () => ({ ...info, selfSigned: true });
+        throw { kind: "sealKey", error: { kind: "otherCertificate" } };
+      };
+      type();
+      await page.pressInDialog(strings.saveDialog.save);
+      expect(page.dialog()?.textContent).toContain(strings.saveDialog.key(info.subject));
+      expect(page.dialog()?.textContent).not.toContain(strings.saveDialog.keyUnusable);
+      const sealed = { seal: true, passphrase: "a long passphrase" };
+      expect(calls("save_copy")).toMatchObject([sealed, sealed]);
       answers.save_copy = () => "saved";
       type();
       await page.pressInDialog(strings.saveDialog.save);
       expect(page.dialog()).toBeNull();
-      const sealed = { seal: true, passphrase: "a long passphrase" };
-      expect(calls("save_copy")).toMatchObject([sealed, sealed]);
+      expect(calls("save_copy")).toMatchObject([sealed, sealed, sealed]);
     });
 
     test("while it is read again, no key can be made and no copy is saved", async () => {

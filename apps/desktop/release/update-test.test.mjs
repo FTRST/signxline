@@ -19,6 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import { checkConfigs, checkFolder, mergeConfigs } from "./check-config.mjs";
+import { LOG } from "./lib/app.mjs";
 import { makeSigner } from "./lib/test-signer.mjs";
 import { releaseFiles } from "./manifest.mjs";
 import {
@@ -41,6 +42,7 @@ import {
   OLD,
   plainVersion,
   plistVersion,
+  runCase,
   startServer,
   stopAfter,
   testConfig,
@@ -704,6 +706,41 @@ test("signal_stops_the_test_before_the_limit", async () => {
   await sleep(100);
   assert.equal(stop.reason, "SIGINT");
   assert.deepEqual(calls, []);
+});
+
+test("stopped_case_keeps_its_problems_and_the_log", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "update-test-"));
+  try {
+    const stop = new AbortController();
+    const data = join(dir, "data");
+    const platform = {
+      kind: "exe",
+      executable: join(dir, "app"),
+      env: process.env,
+      folders: [join(dir, "app")],
+      listProcesses: () => "",
+      install() {
+        mkdirSync(join(data, "logs"), { recursive: true });
+        writeFileSync(join(data, "logs", LOG), "a line\n");
+        stop.abort("the limit of 30 min");
+        throw new Error("the installer takes too long");
+      },
+    };
+    const home = join(dir, "home");
+    const server = { serve: () => ["GET /latest.json"] };
+    const folders = { home, temp: join(home, "temp"), data };
+    const result = await runCase(
+      { ...folders, platform, offers: {}, server, stop: stop.signal },
+      { offer: "good" },
+    );
+    assert.deepEqual(result, {
+      problems: ["stopped", "the installer takes too long"],
+      log: "a line\n",
+      requests: ["GET /latest.json"],
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("machine_is_described", () => {

@@ -100,8 +100,9 @@ certificate beside it in `seal-key.pem`:
 If the two don't belong together, or the certificate is missing, the app writes it again when
 you seal a copy. It doesn't seal then: it shows whose key it is, and asks you again. It does
 the same if another instance of the app has replaced the key since it was shown. There can be
-one on macOS (`open -n`), on Linux without a session bus, and if you are logged in twice. The
-app never saves a copy over one of these files.
+one on macOS (`open -n`) and on Linux without a session bus. There may also be one if you are
+logged in twice, which depends on the system. The app never saves a copy over one of these
+files.
 
 **Exporting the key is the backup.** The exported file has the same passphrase. Make one
 before you delete that folder, and before you remove the app on Windows: its
@@ -265,7 +266,7 @@ update keys that are made for this run. It installs 0.1.0 and offers it
 0.1.1 from the same computer. Then it offers four bad updates, and the app
 must refuse each of them for the right reason. The builds take long. They are
 in a folder of their own, `src-tauri/target/update-test`. On GitHub, the test stops
-after 35 minutes and lists what was running, because a job that reaches its own
+after 30 minutes and lists what was running, because a job that reaches its own
 limit can end without a log.
 
 - **On Windows, it installs signxline for the current user, and removes it at
