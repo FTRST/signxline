@@ -588,34 +588,50 @@ fn can_be_sent(source: &Gathered, copy: &ListCopy) -> Result<(), ApiError> {
     crate::account_fields::require_filled(source.fresh.account_fields()?, &fields)
 }
 
-/// Why a group of the list can't be sent to, each group looked up once.
-async fn bad_groups(
+/// The groups of the account, if a copy names one.
+async fn groups_for(
     tx: &mut dyn Tx,
     state: &ApiState,
     account: AccountId,
     copies: &[ListCopy],
-) -> Result<BTreeMap<SigningGroupId, &'static str>, ApiError> {
-    let people = copies.iter().flat_map(|copy| &copy.recipients);
-    let mut bad = BTreeMap::new();
-    for id in people
-        .filter_map(CopyRecipient::group)
-        .collect::<BTreeSet<_>>()
-    {
-        if let Err(reason) = crate::signing_groups::lookup(tx, state, account, id, true).await? {
-            bad.insert(id, reason);
-        }
+) -> Result<Groups, ApiError> {
+    let mut people = copies.iter().flat_map(|copy| &copy.recipients);
+    if !people.any(|person| person.group().is_some()) {
+        return Ok(Groups::Known(BTreeMap::new()));
     }
-    Ok(bad)
+    if !crate::account_settings::allow_signing_groups(tx, state, account).await? {
+        return Ok(Groups::Off);
+    }
+    // An account has few, and a list can name very many that don't exist.
+    let groups = tx
+        .signing_groups(account, true)
+        .await
+        .map_err(store_error)?;
+    let groups = groups.into_iter().map(|g| (g.id, !g.members.is_empty()));
+    Ok(Groups::Known(groups.collect()))
 }
 
-fn check_groups(
-    bad: &BTreeMap<SigningGroupId, &'static str>,
-    copy: &ListCopy,
-) -> Result<(), ApiError> {
-    let mut groups = copy.recipients.iter().filter_map(CopyRecipient::group);
-    match groups.find_map(|id| bad.get(&id)) {
-        Some(reason) => Err(bad_group(reason)),
-        None => Ok(()),
+enum Groups {
+    Off,
+    /// Whether each has members.
+    Known(BTreeMap<SigningGroupId, bool>),
+}
+
+impl Groups {
+    fn check(&self, copy: &ListCopy) -> Result<(), ApiError> {
+        use crate::signing_groups::{NO_GROUP, NO_MEMBERS, OFF};
+        for id in copy.recipients.iter().filter_map(CopyRecipient::group) {
+            let reason = match self {
+                Groups::Off => OFF,
+                Groups::Known(groups) => match groups.get(&id) {
+                    None => NO_GROUP,
+                    Some(false) => NO_MEMBERS,
+                    Some(true) => continue,
+                },
+            };
+            return Err(bad_group(reason));
+        }
+        Ok(())
     }
 }
 
@@ -746,10 +762,10 @@ async fn submit(
         if source.frozen {
             return Err(ApiError::BulkSendEnvelopeNotInSendableState);
         }
-        let bad = bad_groups(&mut *tx, state, owner.account, &copies).await?;
+        let groups = groups_for(&mut *tx, state, owner.account, &copies).await?;
         for (i, copy) in copies.iter().enumerate() {
             if let Err(e) = map_copy(&source, copy)
-                .and_then(|_| check_groups(&bad, copy))
+                .and_then(|_| groups.check(copy))
                 .and_then(|_| can_be_sent(&source, copy))
             {
                 if send {

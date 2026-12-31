@@ -858,11 +858,11 @@ async fn bulk_groups_and_people() {
     let jobs = e.faults.enqueued("bulk.copy");
     assert_eq!(jobs.len(), 3);
     let expected = [
-        ("Team", "", Some(&id)),
-        ("Lawyers", "", Some(&other)),
-        ("One", "one@example.org", None),
+        ("Team", "", Some(&id), "p1@example.org"),
+        ("Lawyers", "", Some(&other), "p2@example.org"),
+        ("One", "one@example.org", None, "one@example.org"),
     ];
-    for ((_, job), (name, email, group)) in jobs.iter().zip(expected) {
+    for ((_, job), (name, email, group, to)) in jobs.iter().zip(expected) {
         signxline_api::jobs::bulk_job(&e.api, &job.payload, false)
             .await
             .unwrap();
@@ -875,12 +875,32 @@ async fn bulk_groups_and_people() {
         let row = e.read_recipients(child).await.remove(0);
         assert_eq!((&*row.name, &*row.email), (name, email));
         assert_eq!(row.group_id().map(|g| g.0.to_string()).as_ref(), group);
+        assert_eq!(invited(&e, child).await, [to]);
     }
-    let to_members = e.faults.mails().into_iter().filter(|mail| {
+}
+
+/// Whom the only mails to a recipient went to: its group's members, or itself.
+async fn invited(e: &Env, envelope: signxline_core::EnvelopeId) -> Vec<String> {
+    let row = e.read_recipients(envelope).await.remove(0);
+    let mut tx = e.store.begin().await.unwrap();
+    let mut found = vec![];
+    for mail in e.faults.mails() {
+        let to = match mail.to {
+            signxline_store::MailTarget::Recipient(guid) if guid == row.recipient_id_guid => {
+                row.email.clone()
+            }
+            signxline_store::MailTarget::Member(guid, member) if guid == row.recipient_id_guid => {
+                let group = row.group_id().expect("a group");
+                let mut members = tx.mail_members(group, Some(member)).await.unwrap();
+                members.remove(0).email
+            }
+            _ => continue,
+        };
         assert_eq!(mail.kind, signxline_core::mail::MailKind::Invitation);
-        matches!(mail.to, signxline_store::MailTarget::Member(..))
-    });
-    assert_eq!(to_members.count(), 2);
+        found.push(to);
+    }
+    tx.rollback().await.unwrap();
+    found
 }
 
 async fn bulk_group_errors() {
@@ -953,7 +973,8 @@ async fn a_group_emptied_before_its_bulk_copy() {
     let list = list(&e, &token, json!([copy(&id), copy(&other)])).await;
     let batch = bulk(&e, &token, &list, &source, true).await;
     empty(&e, &id).await;
-    for (_, job) in e.faults.enqueued("bulk.copy") {
+    let jobs = e.faults.enqueued("bulk.copy");
+    for (_, job) in &jobs {
         signxline_api::jobs::bulk_job(&e.api, &job.payload, false)
             .await
             .unwrap();
@@ -975,6 +996,10 @@ async fn a_group_emptied_before_its_bulk_copy() {
     );
     let error = &v["bulkErrors"][0];
     assert_eq!(error["recipientEmails"], json!([]));
+    assert_eq!(error["envelopeId"], jobs[0].1.payload["childId"]);
+    let healthy = jobs[1].1.payload["childId"].as_str().unwrap();
+    let to = invited(&e, healthy.parse().unwrap()).await;
+    assert_eq!(to, ["p2@example.org"]);
     let text = error["errorMessage"].as_str().unwrap();
     assert!(text.starts_with("INVALID_REQUEST_PARAMETER"), "{v}");
 }
