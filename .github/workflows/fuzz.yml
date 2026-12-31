@@ -13,6 +13,7 @@ on:
       - "crates/signxline-pdf/**"
       - "crates/signxline-templates/**"
       - ".github/workflows/fuzz.yml"
+      - "scripts/fuzz-report*.sh"
   push:
     # Keeps what the pull requests take from the cache.
     branches: [main]
@@ -56,6 +57,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: What a failure may say
+        run: bash scripts/fuzz-report_test.sh
       - name: Toolchains
         run: |
           rustup show
@@ -102,8 +105,9 @@ jobs:
       - name: Fuzz
         # Anyone can read this log. An input that breaks the parser may be a
         # security problem of a library that others use, too. So of what the
-        # run writes, only the number of runs is shown: cargo-fuzz and libFuzzer
-        # print the input, and a panic message can quote it. To search for such
+        # run writes, only the number of runs is shown, and after a failure what
+        # scripts/fuzz-report.sh lets through: cargo-fuzz and libFuzzer print the
+        # input, and a panic message can quote it. To search for such
         # an input, run `make fuzz` on your own computer, if needed with
         # FUZZ_SECONDS=900.
         working-directory: crates/${{ matrix.crate }}
@@ -132,5 +136,6 @@ jobs:
             grep -xE 'Done [0-9]+ runs in [0-9]+ second\(s\)' "$log"
             exit 0
           fi
+          bash "$GITHUB_WORKSPACE/scripts/fuzz-report.sh" "$log" || true
           echo "::error::Fuzzing $TARGET failed. The log doesn't show the input, see fuzz.yml."
           exit "$status"
