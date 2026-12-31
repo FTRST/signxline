@@ -25,6 +25,8 @@ const note = ref("");
 const busy = ref(false);
 const sending = ref(false);
 const summary = ref(false);
+// What was sent isn't offered again. Opened anew, the app asks before it sends it twice.
+const done = ref(false);
 const question = ref<"alreadySent" | "unsettled" | "required" | "discard">();
 const title = useTemplateRef<HTMLElement>("title");
 function focus() {
@@ -91,7 +93,10 @@ async function send() {
       entries.revision(),
       answer === "unsettled",
     );
-    if (result.state === "sent") entries.unsaved.value = false;
+    if (result.state === "sent") {
+      entries.unsaved.value = false;
+      done.value = true;
+    }
     note.value = outcome(result);
   } catch (reason) {
     if (!sending.value) {
@@ -117,7 +122,7 @@ async function cancel() {
 }
 </script>
 <template>
-  <h3 ref="title" tabindex="-1">{{ summary ? s.summary : s.start }}</h3>
+  <h3 ref="title" tabindex="-1">{{ summary && !done ? s.summary : s.start }}</h3>
   <div role="status">
     {{ entries.error.value }} {{ note }} <span v-if="sending">{{ s.sending }}</span>
   </div>
@@ -189,7 +194,7 @@ async function cancel() {
       </fieldset>
     </form>
     <template v-else>
-      <p>{{ s.copyNote }}</p>
+      <p v-if="!done">{{ s.copyNote }}</p>
       <p>
         {{ current.server }} {{ s.dot }} {{ current.accountName }} {{ s.dot }}
         {{ data.inOrder ? s.order : s.together }}
@@ -202,6 +207,7 @@ async function cancel() {
       <p>{{ data.subject }}</p>
       <p>{{ data.message }}</p>
       <button
+        v-if="!done"
         :disabled="busy"
         @click="
           summary = false;
@@ -211,7 +217,7 @@ async function cancel() {
       >
         {{ s.previous }}
       </button>
-      <button :disabled="busy" class="primary" @click="send">{{ s.send }}</button>
+      <button v-if="!done" :disabled="busy" class="primary" @click="send">{{ s.send }}</button>
       <button v-if="note" :disabled="busy" @click="emit('list')">{{ s.sent }}</button>
     </template>
   </template>

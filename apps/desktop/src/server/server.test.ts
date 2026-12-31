@@ -359,3 +359,14 @@ test("a disconnect that couldn't clear the list still shows the login", async ()
   expect(root.textContent).toContain(s.address);
   expect(root.textContent).not.toContain(s.disconnect);
 });
+
+test("what was sent isn't offered again", async () => {
+  answer.send_document = () => ({ id: "x", state: "sent", error: null, notRecorded: false });
+  await review();
+  await press(s.send);
+  expect(root.textContent).toContain(s.state.sent);
+  const buttons = Array.from(root.querySelectorAll("button"), (b) => b.textContent?.trim());
+  expect(buttons).toContain(s.sent);
+  expect(buttons).not.toContain(s.send);
+  expect(buttons).not.toContain(s.previous);
+});

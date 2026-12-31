@@ -266,7 +266,8 @@ make desktop-deny
 - To run `cargo` yourself in `src-tauri`, run `make desktop-page` before. The
   page is put into the program when it is compiled.
 
-CI runs all of this in `.github/workflows/desktop.yml`, and the packages, the
+CI runs the test with a server in `.github/workflows/desktop-server.yml`, all the rest in
+`.github/workflows/desktop.yml`, and the packages, the
 start test and the update test on all three platforms. What is in
 `src-tauri/tests` runs on Linux only.
 
