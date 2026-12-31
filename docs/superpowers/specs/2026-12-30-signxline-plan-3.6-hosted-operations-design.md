@@ -92,7 +92,7 @@ says that there is a user now, and to sign in. No second account is made. If the
 first, an open invitation goes on as for any existing user, and the default account stays.
 Finishing the same link twice at once makes one account; the second gets the same page.
 
-**Limits:** five requests an hour from a client address in each process, as for the sign-in. Three
+**Limits:** five requests at once from a client address, then one every twelve minutes, in each process, as for the sign-in. Three
 mails a day to an address, ten times `per_day` sign-up mails a day in all, and `per_day` new
 accounts are counted in the database: a row for each day and kind that is raised only while it is
 under its limit, in the transaction that queues the mail or makes the account. Mails to people who

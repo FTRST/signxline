@@ -38,6 +38,7 @@ signup:
 Sign-up requires `email`, the public `oauth_url` and `signup.quotas`.
 Use `{}` for no sign-up overrides. The terms link and domain list are
 optional. `per_day` caps new accounts across the installation (default 100).
+One client can send five requests at once, then one every twelve minutes.
 
 Try `/oauth/signup` on the OAuth host. The form always asks you to check
 your mail. A new address gets a one-use link good for a day. Existing users
@@ -64,7 +65,7 @@ signxline account quota set --account "$ID" --default envelopes_per_month
 |---|---|
 | `envelopes_per_month` | First dispatch in a UTC calendar month. The send fails with 400 `ENVELOPE_ALLOWANCE_EXCEEDED`. Voiding or deleting gives no credit. |
 | `recipients_per_day` | All recipients at dispatch, including copies and later routing steps, per UTC day. Same send error. Corrections can add recipients and count on the day of the change. |
-| `users` | Active members and open invitations, even expired ones. Close unused invitations. Each excess user gets 400 `USER_LIMIT_EXCEEDED`. |
+| `users` | Active members and open invitations, even expired ones. Close unused invitations. Each excess user in a list gets `USER_LIMIT_EXCEEDED` in its `errorDetails`, and the others are added. Reopening a single user fails with 400. |
 | `storage_mib` | All stored files in MiB. New uploads can fail with 400 `STORAGE_LIMIT_EXCEEDED`. Concurrent uploads and server-made files can take usage over the limit. Space returns on actual deletion. |
 | `api_calls_per_hour` | Account API calls per process per clock hour. Excess calls get 429 `HOURLY_APIINVOCATION_LIMIT_EXCEEDED`. |
 | `api_calls_per_30_seconds` | Same calls in fixed 30-second windows. Excess calls get 429 `BURST_APIINVOCATION_LIMIT_EXCEEDED`. |
@@ -112,7 +113,7 @@ in each process.
 Keep `server.metrics_listen` (default `127.0.0.1:9090`, plain HTTP) private.
 Scrape `GET /metrics/accounts` separately from `/metrics` on API processes.
 Each series carries the account ID in `account`. Names and addresses stay out.
-Database values refresh at most once a minute. A read error returns 503.
+Database values refresh at most once a minute. A read error returns 503, and the next request reads again.
 Retry on the next scrape.
 
 All names start with `signxline_account_`. The suffixes are

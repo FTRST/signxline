@@ -4262,7 +4262,7 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   the same address.
 - The page answers the same for every address. Only the mail tells its owner
   whether there is a user already. A worker looks that up after the answer.
-- At most five requests an hour from one client in each process, three mails a day to one
+- Five requests at once from one client in each process, then one every twelve minutes, three mails a day to one
   address, and 100 accounts a day for the server. The last number can be changed.
 
 ## D-0361: Limits of an account
@@ -4313,13 +4313,14 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Basis:** Our choice.
 - **Decision:** `/metrics/accounts` has a path of its own, since not every operator
   wants a series for each account. It names accounts by ID only. The numbers of the database
-  are read at most once a minute, and a failed read is an error, not an old number.
+  are read at most once a minute, and a failed read is an error, not an old number. The next request then reads again.
 
 ## D-0366: Codes of our own
 
 - **Basis:** The published lists name no code for these cases.
 - **Decision:** `USER_LIMIT_EXCEEDED` and `STORAGE_LIMIT_EXCEEDED` with `400`, and
-  `ACCOUNT_SUSPENDED` with `403`. In a list of users, each refused one gets its code.
+  `ACCOUNT_SUSPENDED` with `403`. In a list of users, each refused one gets its code
+  in `errorDetails`, and the answer as a whole is a success.
 
 ## D-0440: Original agreements and the sender's notice
 

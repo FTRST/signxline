@@ -191,7 +191,22 @@ impl Deliverer {
             Begun::Attempt(delivery, max_attempts, read) => (delivery, max_attempts, read),
         };
         let attempt = match read {
-            Ok(read) => self.attempt(blobs, &delivery, &read.0, &read.1).await,
+            Ok(read) => {
+                let (settings, parts) = *read;
+                match self.body(blobs, &delivery, &settings, &parts).await {
+                    // Reading documents can take long enough for a suspension.
+                    Ok(_)
+                        if parts.documents.is_some()
+                            && is_suspended(&mut *store.begin().await?, delivery.account_id)
+                                .await? =>
+                    {
+                        let error = "account suspended";
+                        return self.give_up(store, lease, &delivery, None, error).await;
+                    }
+                    Ok(body) => Ok(self.client.post(&settings.url, body, &parts.secrets).await),
+                    Err(error) => Err(error),
+                }
+            }
             Err(error) => Err(error),
         };
         let attempt = attempt.unwrap_or_else(|error| Attempt::Failed {
@@ -227,18 +242,6 @@ impl Deliverer {
                 Err(DeliverError::Retry(error))
             }
         }
-    }
-
-    /// Puts the message together and posts it.
-    async fn attempt(
-        &self,
-        blobs: &Blobs,
-        delivery: &DeliveryRow,
-        settings: &Settings,
-        parts: &Parts,
-    ) -> Result<Attempt, String> {
-        let body = self.body(blobs, delivery, settings, parts).await?;
-        Ok(self.client.post(&settings.url, body, &parts.secrets).await)
     }
 
     /// Reads what to do, and counts the attempt if there is to be one. Both in
@@ -288,11 +291,7 @@ impl Deliverer {
             }
             Err(Unmade::Store(e)) => return Err(e),
         };
-        if tx
-            .suspension(account_id)
-            .await?
-            .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
-        {
+        if is_suspended(&mut *tx, account_id).await? {
             return Ok(Begun::Suspended(delivery));
         }
         tx.commit().await?;
@@ -486,6 +485,12 @@ impl Deliverer {
             );
         }
     }
+}
+
+/// Whether nothing of the account may go out.
+async fn is_suspended(tx: &mut dyn Tx, account: AccountId) -> Result<bool, StoreError> {
+    let found = tx.suspension(account).await?;
+    Ok(found.is_some_and(|s| s.level == signxline_store::SuspensionLevel::All))
 }
 
 /// A transaction that ends before anybody else can claim the job of `lease`.

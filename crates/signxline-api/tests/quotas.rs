@@ -155,7 +155,9 @@ async fn users() {
         .await
         .unwrap();
     let invite = async |i: u32| {
-        e.call("Users_PostUsers",Method::POST,&account_path(e.a.id,"/users"),Some(&t),Some(&json!({"newUsers":[{"userName":"One","email":format!("a{i}@example.org")},{"userName":"Two","email":format!("b{i}@example.org")}]}))).await.2
+        let (status, _, v) = e.call("Users_PostUsers",Method::POST,&account_path(e.a.id,"/users"),Some(&t),Some(&json!({"newUsers":[{"userName":"One","email":format!("a{i}@example.org")},{"userName":"Two","email":format!("b{i}@example.org")}]}))).await;
+        assert_eq!(status, 201);
+        v
     };
     set(&e, "users", Some(0)).await;
     assert_eq!(
