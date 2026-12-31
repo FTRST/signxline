@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { allowed } from "./rights";
-import { nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { accept, cancelSaves, clearSession, finish, logout, LostSession, probe, session, step, switchAccount, type Session } from "./api";
-import { dirty, flushAll, keep } from "./queue";
+import { dirty, flushAll, keep, resetSettings } from "./queue";
 import { localInstant, zone } from "./display";
 import { leaveGuard, mayLeave, visible } from "./switch";
 import { base, done, ended, first, leave, longest, openVisit, shown, visiting, waiting } from "./visit";
@@ -14,13 +14,24 @@ import List from "./List.vue";
 import { en } from "./strings";
 
 import Brands from "./Brands.vue";
-const managing = ref("");
-async function closeBrands() {
-  managing.value = "";
-  await nextTick();
-  document.getElementById("manage")?.focus();
-}
+import Members from "./Members.vue";
 const identity = ref<Session>();
+const managing = ref<{ page: "brands" | "members"; scope: string }>();
+const page = computed(() => {
+  const user = identity.value, open = managing.value;
+  if (!visit && !shown.value && !user?.visit && open && user?.scope === open.scope && user.rights.includes(open.page))
+    return open.page;
+});
+function leaveSettings() {
+  managing.value = undefined;
+  resetSettings();
+}
+async function closeSettings() {
+  const link = page.value === "members" ? "manage-people" : "manage";
+  leaveSettings();
+  await nextTick();
+  document.getElementById(link)?.focus();
+}
 const failed = ref(false);
 const unavailable = ref(false);
 
@@ -315,11 +326,17 @@ onUnmounted(() => {
       </template>
     </div>
     <div :inert="moving">
-    <template v-if="identity && !shown && identity.rights.includes('brands')">
-      <a v-if="managing !== identity.scope" id="manage" href="#brands" @click.prevent="managing = identity.scope">Manage brands</a>
-      <Brands v-else :key="identity.scope" @lost="lost" @close="closeBrands" />
+    <template v-if="identity && !shown && !visit && !identity.visit">
+      <Members v-if="page === 'members'" :key="identity.scope"
+        :mail="!!identity.mail" @lost="lost" @refresh="leaveSettings(); check()" @close="closeSettings" />
+      <Brands v-else-if="page === 'brands'" :key="identity.scope"
+        @lost="lost" @close="closeSettings" />
+      <template v-else>
+        <a v-if="identity.rights.includes('brands')" id="manage" href="#brands" @click.prevent="managing = { page: 'brands', scope: identity.scope }">Manage brands</a>{{ " " }}
+        <a v-if="identity.rights.includes('members')" id="manage-people" href="#people" @click.prevent="managing = { page: 'members', scope: identity.scope }">Manage people</a>
+      </template>
     </template>
-    <List v-if="identity?.account && allowed(identity.rights, 'list') && (managing !== identity.scope || !identity.rights.includes('brands'))" :can-create="allowed(identity.rights, 'create')" :key="identity.scope"
+    <List v-if="identity?.account && allowed(identity.rights, 'list') && !page" :can-create="allowed(identity.rights, 'create')" :key="identity.scope"
       :start="first" :returns="returns()" @left="left" @lost="lost" />
     <Progress v-else-if="identity && shown?.targetId" :id="shown.targetId" :key="identity.step" @lost="lost" />
     </div>

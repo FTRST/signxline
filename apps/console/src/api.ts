@@ -17,6 +17,7 @@ export interface VisitInfo {
 }
 
 export interface Session {
+  mail?: boolean;
   step?: "Prepare" | "Tagger";
   visit?: VisitInfo;
   scope: string;
@@ -475,7 +476,14 @@ export interface Brand {
 }
 
 export async function brandRequest(path = "", method = "GET", revision?: string, body?: File | string) {
-  if (!current?.rights.includes("brands") || current.visit) throw new LostSession();
+  const response = await settingsRequest("brands", "brands" + path, method, revision, body);
+  await check(response);
+  return response;
+}
+
+export async function settingsRequest(right: "brands" | "members", path: string, method = "GET",
+  revision?: string, body?: File | string) {
+  if (!current?.rights.includes(right) || current.visit) throw new LostSession();
   const headers = new Headers(envelopeHeaders());
   if (revision) headers.set("If-Match", JSON.stringify(revision));
   if (method !== "GET") {
@@ -483,7 +491,5 @@ export async function brandRequest(path = "", method = "GET", revision?: string,
     headers.set("X-Request-ID", crypto.randomUUID());
     if (typeof body === "string") headers.set("Content-Type", "application/json");
   }
-  const response = await fetch(base() + "brands" + path, { ...options, referrerPolicy: "same-origin", headers, method, body, signal: requests.signal });
-  await check(response);
-  return response;
+  return fetch(base() + path, { ...options, referrerPolicy: "same-origin", headers, method, body, signal: requests.signal });
 }

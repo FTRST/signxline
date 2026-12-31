@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { brandRequest, LostSession, Refused, type Brand } from "./api";
-import { editingBrand } from "./queue";
+import { editingSettings, settings } from "./queue";
 import { en } from "./strings";
 import { visible } from "./switch";
 
 const emit = defineEmits<{ lost: []; close: [] }>();
 const rows = ref<Brand[]>([]);
-const draft = ref<Brand>();
+const draft = computed({
+  get: () => settings.value.draft as Brand | undefined,
+  set: draft => { settings.value = { draft, original: form(draft) }; },
+});
 // Logos save by themselves.
 const form = (b?: Brand) => b && JSON.stringify([b.name, b.signing, b.sending,
   colors.map(c => b.colors[c.key] || "")]);
-const opened = ref<string>();
 const busy = ref(false);
 const error = ref("");
 const field = ref("");
@@ -50,8 +52,8 @@ function release() {
   images.value = {};
 }
 let active = true;
-watch(() => !!draft.value && form(draft.value) !== opened.value, now => { editingBrand.value = now; }, { flush: "sync" });
-onUnmounted(() => { active = editingBrand.value = false; release(); });
+watch(() => !!draft.value && form(draft.value) !== settings.value.original, now => { editingSettings.value = now; }, { flush: "sync" });
+onUnmounted(() => { active = false; release(); });
 async function run(task: () => Promise<void>, target: string, problem: string) {
   if (busy.value) return;
   busy.value = true;
@@ -77,14 +79,18 @@ async function run(task: () => Promise<void>, target: string, problem: string) {
     if (active) await focus(!draft.value && !error.value ? "brands" : target);
   }
 }
+async function load() { rows.value = await (await brandRequest()).json(); }
 async function list() {
-  rows.value = await (await brandRequest()).json();
+  await load();
   release();
   draft.value = undefined;
 }
 function reload() { return run(list, "brands", "Could not load brands."); }
-function back() { if (!editingBrand.value || confirm(en.abandon)) return reload(); }
-onMounted(reload);
+function back() { if (!editingSettings.value || confirm(en.abandon)) return reload(); }
+onMounted(() => draft.value ? run(async () => {
+  await load();
+  for (const slot of draft.value!.logos) await image(draft.value!, slot);
+}, "brand-name", "Could not load the logos.") : reload());
 function path(b: Brand, slot: string) { return "/" + b.id + "/logos/" + slot; }
 async function image(b: Brand, slot: string) {
   const blob = await (await brandRequest(path(b, slot))).blob();
@@ -95,7 +101,6 @@ function edit(b?: Brand) {
     release();
     draft.value = b ? { ...b, colors: { ...b.colors } } :
       { id: "", name: "", signing: false, sending: false, colors: {}, logos: [], revision: "" };
-    opened.value = form(draft.value);
     if (b) for (const slot of b.logos) await image(b, slot);
   }, "brand-name", "Could not load the logos.");
 }

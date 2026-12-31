@@ -99,7 +99,7 @@ up to 8 hours, and an application may hold a refresh token for longer. So do bot
 signxline too:
 
 1. Close the person's membership in each account. An admin of the account does this
-   through the API, with `DELETE /restapi/v2.1/accounts/{accountId}/users` and the body
+   in [Manage people](console.md#people) or through the API, with `DELETE /restapi/v2.1/accounts/{accountId}/users` and the body
    `{"users": [{"userId": "…"}]}`. The last active admin can't be closed: make somebody
    else an admin first.
 2. Remove the link. This also ends their sessions, and the same login can't come back
