@@ -231,8 +231,10 @@ pub static MIGRATIONS: &[Migration] = &[
 /// queue on `busy_timeout` instead of failing when one upgrades a read.
 const BEGIN: &str = "BEGIN IMMEDIATE";
 
-/// How long a statement waits for another writer.
-const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// How long a statement waits for another process, such as a command of the
+/// operator for the server. As long as writers of one process wait for each
+/// other: SQLite's waiting is by polling, so under load it takes many tries.
+const BUSY_WAIT: Duration = QUEUE_WAIT;
 /// How long `migrate` does, for another process that is migrating too.
 const MIGRATE_WAIT: Duration = Duration::from_secs(300);
 
@@ -249,7 +251,7 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens `url` (for example `sqlite://data/signxline.db?mode=rwc`) with
-    /// `journal_mode=WAL`, `foreign_keys=ON` and `busy_timeout=5000`.
+    /// `journal_mode=WAL`, `foreign_keys=ON` and a `busy_timeout` of `BUSY_WAIT`.
     pub async fn open(url: &str) -> Result<SqliteStore, StoreError> {
         let options = SqliteConnectOptions::from_str(url)
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
@@ -5526,7 +5528,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .unwrap();
-            assert_eq!(wait, 5000);
+            assert_eq!(wait, 60_000);
             held.push(conn);
         }
     }
