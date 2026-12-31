@@ -5,16 +5,27 @@
 //! Only debug builds of Tauri name the missing permission in a refusal, so these
 //! tests don't pass with `--release`.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
+use lopdf::{Document, Object, dictionary};
 use serde_json::{Value, json};
+use signxline_desktop_lib::Hooks;
+use signxline_desktop_lib::dialogs::Dialogs;
+use signxline_desktop_lib::worker::WORKER_FLAG;
+use signxline_desktop_lib::workers::{Deadlines, WorkerCommand};
 use tauri::ipc::{CallbackFn, CapabilityBuilder, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Config, Context, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    App, AppHandle, Config, Context, Manager, Runtime, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use tempfile::TempDir;
 
 const OWN_ADDRESS: &str = if cfg!(windows) {
@@ -228,10 +239,78 @@ static LOGS: LazyLock<PathBuf> = LazyLock::new(|| {
     dir
 });
 
+/// A file with one empty Letter page.
+fn one_page() -> Vec<u8> {
+    let mut file = Document::with_version("1.7");
+    let tree = file.new_object_id();
+    let page = file.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "MediaBox" => [0, 0, 612, 792].map(Object::from).to_vec(),
+    });
+    let kids = dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()] };
+    file.set_object(tree, kids);
+    let root = file.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    file.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    file.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+/// Dialogs that show nothing: the person always chooses these files.
+struct TestDialogs {
+    pdf: PathBuf,
+    /// The file for a seal key. Without one, the person cancels.
+    key: Mutex<Option<PathBuf>>,
+    /// How often the person was asked for a file.
+    shown: AtomicUsize,
+}
+
+impl<R: Runtime> Dialogs<R> for TestDialogs {
+    fn pick_pdf(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        Some(self.pdf.clone())
+    }
+
+    /// Beside the file, with the name that is offered.
+    fn save_target(&self, _app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        Some(self.pdf.with_file_name(name))
+    }
+
+    fn pick_key(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        self.key.lock().unwrap().clone()
+    }
+
+    fn key_target(&self, _app: &AppHandle<R>, _name: &str) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        self.key.lock().unwrap().clone()
+    }
+}
+
+/// The built app as the worker.
+fn own_worker() -> WorkerCommand {
+    WorkerCommand {
+        program: env!("CARGO_BIN_EXE_signxline-desktop").into(),
+        args: vec![OsString::from(WORKER_FLAG)],
+    }
+}
+
+/// With deadlines that are long enough for any machine.
+fn hooks(dialogs: Arc<TestDialogs>, worker: WorkerCommand) -> Hooks<MockRuntime> {
+    Hooks {
+        worker,
+        deadlines: Deadlines::all(Duration::from_secs(600)),
+        dialogs,
+    }
+}
+
 struct TestApp {
     app: App<MockRuntime>,
     /// The addresses that would have been opened in the browser.
     opened: Arc<Mutex<Vec<String>>>,
+    dialogs: Arc<TestDialogs>,
     config_dir: PathBuf,
     _dir: TempDir,
 }
@@ -270,11 +349,15 @@ impl TestApp {
         })
     }
 
+    fn start_with(change: impl FnOnce(&mut Config)) -> Self {
+        Self::start_with_worker(change, own_worker())
+    }
+
     #[expect(
         deprecated,
         reason = "`run_iteration` is the way to run the setup hook without waiting for the end"
     )]
-    fn start_with(change: impl FnOnce(&mut Config)) -> Self {
+    fn start_with_worker(change: impl FnOnce(&mut Config), worker: WorkerCommand) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("config");
 
@@ -293,10 +376,19 @@ impl TestApp {
 
         let opened = Arc::new(Mutex::new(Vec::new()));
         let recorder = opened.clone();
-        let builder = signxline_desktop_lib::configure(mock_builder(), move |_, url| {
+        let open_url = move |_: &AppHandle<MockRuntime>, url: &str| {
             recorder.lock().unwrap().push(url.to_owned());
             true
+        };
+        let pdf = dir.path().join("test-form.pdf");
+        fs::write(&pdf, one_page()).unwrap();
+        let dialogs = Arc::new(TestDialogs {
+            pdf,
+            key: Mutex::new(None),
+            shown: AtomicUsize::new(0),
         });
+        let hooks = hooks(dialogs.clone(), worker);
+        let builder = signxline_desktop_lib::configure(mock_builder(), open_url, hooks);
 
         // One after the other, so that nothing is logged while the first app
         // sets the log.
@@ -309,6 +401,7 @@ impl TestApp {
         Self {
             app,
             opened,
+            dialogs,
             config_dir,
             _dir: dir,
         }
@@ -361,11 +454,23 @@ fn call(
         })
 }
 
+/// Arguments that every command takes when all are called in the order of the
+/// list: a document is open once `open_document` was called.
 fn args(command: &str) -> Value {
     match command {
+        "close_document" => json!({ "force": false }),
+        "import_seal_key" => json!({ "filePassword": "", "passphrase": "0123456789" }),
+        "make_seal_key" => json!({ "name": "A Test", "email": null, "passphrase": "0123456789" }),
+        // No file has this one.
+        "open_dropped" => json!({ "token": "0".repeat(32) }),
         "page_error" => json!({ "text": "from a test" }),
+        "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
+        "save_copy" => json!({ "document": 1, "seal": false, "passphrase": null }),
         "set_auto_check" => json!({ "enabled": true }),
+        "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
+        "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),
         "install_update" => json!({ "version": "1.3.0" }),
+        "watch" => json!({ "channel": "__CHANNEL__:7" }),
         _ => json!({}),
     }
 }
@@ -399,6 +504,506 @@ fn commands_answer() {
     // It is saved, and in the test's own folder.
     let file = fs::read_to_string(app.config_dir.join("settings.json")).unwrap();
     assert!(file.contains(r#""auto_check": false"#), "{file}");
+}
+
+#[test]
+fn document_commands_answer() {
+    let app = TestApp::start();
+    let no_document = Err(r#"{"kind":"noDocument"}"#.to_owned());
+    assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+    let image = json!({ "document": 1, "page": 1, "width": 100 });
+    assert_eq!(app.call("page_image", image.clone()), no_document);
+
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let view = app.call("document", json!({})).unwrap();
+    // The name without its folder.
+    assert_eq!(view["name"], json!("test-form.pdf"));
+    assert_eq!(view["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(view["unsaved"], json!(false));
+    let png = app.call("page_image", image).unwrap();
+    let start = json!([0x89, 0x50, 0x4E, 0x47]);
+    assert_eq!(png.as_array().unwrap()[..4], start.as_array().unwrap()[..]);
+
+    assert_eq!(view["id"], json!(1));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    // Without a dialog, which would come before the question about the work.
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    assert_eq!(shown(), 1);
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("unsaved")));
+    assert_eq!(shown(), 1);
+    let close = |force: bool| app.call("close_document", json!({ "force": force }));
+    assert_eq!(close(false), Ok(json!("unsaved")));
+    assert_eq!(close(true), Ok(json!("closed")));
+    assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+
+    // What can't be read is refused without quoting it.
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["id"], json!(2));
+    assert_eq!(view["unsaved"], json!(false));
+    let bad = json!({ "fields": { "a": "secret-value-1" }, "placed": [] });
+    let bad = json!({ "document": 2, "values": bad });
+    let refused = Err(r#"{"kind":"refused"}"#.to_owned());
+    assert_eq!(app.call("set_values", bad), refused);
+    // But it is work that the app doesn't have.
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["unsaved"], json!(true));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "page_image failed: NoDocument",
+        "set_values failed: Refused",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in ["test-form", "secret-value-1"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+/// The page can't open anything with a token that the app didn't give it.
+#[test]
+fn open_dropped_answers() {
+    let app = TestApp::start();
+    let token = json!({ "token": "0123456789abcdef0123456789abcdef" });
+    assert_eq!(app.call("open_dropped", token), Ok(json!("gone")));
+    assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    assert!(!log.contains("0123456789abcdef"), "the token is in the log");
+}
+
+#[test]
+fn save_copy_answers() {
+    let app = TestApp::start();
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    let is_unsaved = || app.call("document", json!({})).unwrap()["unsaved"].clone();
+    assert_eq!(is_unsaved(), json!(true));
+
+    let save = |document: u32| {
+        let args = json!({ "document": document, "seal": false, "passphrase": null });
+        app.call("save_copy", args)
+    };
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    let no_document = Err(r#"{"kind":"noDocument"}"#.to_owned());
+    assert_eq!(save(2), no_document);
+    assert_eq!(shown(), 1, "only for the file to open");
+    assert_eq!(is_unsaved(), json!(true));
+    assert_eq!(save(1), Ok(json!("saved")));
+    assert_eq!(shown(), 2);
+    assert_eq!(is_unsaved(), json!(false));
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    assert!(fs::read(&copy).unwrap().starts_with(b"%PDF-"));
+
+    // A folder is where the copy should be.
+    fs::remove_file(&copy).unwrap();
+    fs::create_dir(&copy).unwrap();
+    assert_eq!(save(1), Err(r#"{"kind":"unwritable"}"#.to_owned()));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "save_copy failed: NoDocument",
+        "save_copy failed: Unwritable",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in ["test-form", "-signed", "%PDF-"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+#[test]
+fn sealed_copy_answers() {
+    const RIGHT: &str = "sealing-words-1";
+    const WRONG: &str = "mistaken-words-1";
+
+    let app = TestApp::start();
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    let is_unsaved = || app.call("document", json!({})).unwrap()["unsaved"].clone();
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let assert_not_saved = || {
+        assert_eq!(shown(), 1, "only for the file to open");
+        assert!(!copy.exists());
+        assert_eq!(is_unsaved(), json!(true));
+    };
+
+    let save = |passphrase: Value| {
+        let args = json!({ "document": 1, "seal": true, "passphrase": passphrase });
+        app.call("save_copy", args)
+    };
+    let assert_refused = |passphrase: Value, kind: &str| {
+        let error: Value = serde_json::from_str(&save(passphrase).unwrap_err()).unwrap();
+        let expected = json!({ "kind": "sealKey", "error": { "kind": kind } });
+        assert_eq!(error, expected);
+        assert_not_saved();
+    };
+    assert_refused(json!(RIGHT), "noKey");
+    let args = json!({ "name": "Seal Name 3", "email": null, "passphrase": RIGHT });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    assert_refused(Value::Null, "wrongPassphrase");
+    assert_refused(json!(WRONG), "wrongPassphrase");
+
+    // One that doesn't say whether to seal must not give a copy without a seal.
+    for args in [
+        json!({ "document": 1 }),
+        json!({ "document": 1, "seal": null }),
+        json!({ "document": 1, "passphrase": RIGHT }),
+    ] {
+        let error = app.call("save_copy", args).unwrap_err();
+        let start = "invalid args `seal` for command `save_copy`";
+        assert!(error.starts_with(start), "{error}");
+        assert_not_saved();
+    }
+
+    assert_eq!(save(json!(RIGHT)), Ok(json!("saved")));
+    assert_eq!(shown(), 2);
+    assert_eq!(is_unsaved(), json!(false));
+    let bytes = fs::read(&copy).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    let key = b"/ByteRange[";
+    assert!(bytes.windows(key.len()).any(|part| part == key), "no seal");
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "save_copy failed: SealKey: NoKey",
+        "save_copy failed: SealKey: WrongPassphrase",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in [RIGHT, WRONG, "Seal Name 3", "test-form"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+/// The other reasons for a refusal come first, as with a passphrase.
+#[test]
+fn seal_without_passphrase_is_refused() {
+    let app = TestApp::start();
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let assert_refused = |document: u32, expected: Value, shown: usize| {
+        let args = json!({ "document": document, "seal": true, "passphrase": null });
+        let error = app.call("save_copy", args).unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(error, expected);
+        // Only for the file to open.
+        assert_eq!(app.dialogs.shown.load(Ordering::Relaxed), shown);
+        assert!(!copy.exists());
+    };
+    assert_refused(1, json!({ "kind": "noDocument" }), 0);
+
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    assert_refused(2, json!({ "kind": "noDocument" }), 1);
+
+    let set = |values: Value| {
+        let args = json!({ "document": 1, "values": values });
+        app.call("set_values", args)
+    };
+    let refused = Err(r#"{"kind":"refused"}"#.to_owned());
+    let bad = json!({ "fields": { "a": "unreadable" }, "placed": [] });
+    assert_eq!(set(bad), refused);
+    assert_refused(1, json!({ "kind": "refused" }), 1);
+
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let good = json!({ "fields": {}, "placed": [check] });
+    assert_eq!(set(good), Ok(Value::Null));
+    let expected = json!({ "kind": "sealKey", "error": { "kind": "wrongPassphrase" } });
+    assert_refused(1, expected, 1);
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["unsaved"], json!(true));
+}
+
+/// Whoever wants no seal gets none, and the key isn't even opened.
+#[test]
+fn a_passphrase_without_seal_is_not_used() {
+    const PASSPHRASE: &str = "unneeded-words-1";
+    const SEAL: &[u8] = b"/ByteRange";
+
+    let app = TestApp::start();
+    let args = json!({ "name": "Seal Name 4", "email": null, "passphrase": PASSPHRASE });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    // Opening the key writes the certificates again if they are missing.
+    let folder = app.app.path().app_data_dir().unwrap();
+    let certificates = folder.join("seal-key.pem");
+    fs::remove_file(&certificates).unwrap();
+    let key = || fs::read(folder.join("seal-key.p12")).unwrap();
+    let before = key();
+
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    let save = |seal: bool| {
+        let args = json!({ "document": 1, "seal": seal, "passphrase": PASSPHRASE });
+        app.call("save_copy", args)
+    };
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let has_seal = || {
+        let bytes = fs::read(&copy).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        bytes.windows(SEAL.len()).any(|part| part == SEAL)
+    };
+
+    assert_eq!(save(false), Ok(json!("saved")));
+    assert!(!has_seal());
+    assert!(!certificates.exists(), "the key was opened");
+    assert!(key() == before, "the key file changed");
+
+    // The same passphrase does open the key, so the checks above can fail. At first
+    // nobody could be shown whose key it is, so the app asks again.
+    let error: Value = serde_json::from_str(&save(true).unwrap_err()).unwrap();
+    let expected = json!({ "kind": "sealKey", "error": { "kind": "otherCertificate" } });
+    assert_eq!(error, expected);
+    assert!(certificates.is_file());
+    assert!(!has_seal());
+    assert_eq!(save(true), Ok(json!("saved")));
+    assert!(has_seal());
+    assert!(certificates.is_file());
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    assert!(!log.contains(PASSPHRASE), "the passphrase is in the log");
+}
+
+#[test]
+fn seal_key_commands_answer() {
+    let app = TestApp::start();
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    let info = || app.call("seal_key", json!({}));
+    assert_eq!(info(), Ok(Value::Null));
+    // There is nothing to export, so the person isn't asked where to.
+    let export = || app.call("export_seal_key", json!({}));
+    assert_eq!(export(), Ok(json!("noKey")));
+    assert_eq!(shown(), 0);
+
+    let make = |passphrase: &str| {
+        let args = json!({
+            "name": "Seal Name 1",
+            "email": "seal-1@example.com",
+            "passphrase": passphrase,
+        });
+        app.call("make_seal_key", args)
+    };
+    let too_short = Err(r#"{"kind":"tooShort"}"#.to_owned());
+    assert_eq!(make("secret-1"), too_short);
+    assert_eq!(info(), Ok(Value::Null));
+    assert_eq!(make("secret-phrase-1"), Ok(Value::Null));
+    let found = info().unwrap();
+    assert_eq!(found["subject"], json!("Seal Name 1"));
+    assert_eq!(found["issuer"], json!("Seal Name 1"));
+    assert_eq!(found["selfSigned"], json!(true));
+    assert!(found["notAfter"].as_str().unwrap().ends_with('Z'));
+
+    assert_eq!(export(), Ok(json!("cancelled")));
+    assert_eq!(shown(), 1);
+    let import = |passphrase: &str| {
+        let args = json!({ "filePassword": "file-secret-1", "passphrase": passphrase });
+        app.call("import_seal_key", args)
+    };
+    assert_eq!(import("secret-phrase-1"), Ok(json!("cancelled")));
+    assert_eq!(shown(), 2);
+    assert_eq!(import("secret-1"), too_short);
+    assert_eq!(shown(), 2, "the passphrase comes first");
+    assert_eq!(info(), Ok(found), "the key is still there");
+
+    let delete = || app.call("delete_seal_key", json!({}));
+    assert_eq!(delete(), Ok(json!("done")));
+    assert_eq!(info(), Ok(Value::Null));
+    assert_eq!(delete(), Ok(json!("noKey")));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "make_seal_key failed: TooShort",
+        "import_seal_key failed: TooShort",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in ["secret-1", "secret-phrase-1", "Seal Name 1", "seal-1@"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+/// There may be no other copy of the key.
+#[test]
+fn a_copy_never_replaces_the_seal_key() {
+    let app = TestApp::start();
+    let args = json!({ "name": "A Test", "email": null, "passphrase": "0123456789" });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let args = json!({ "document": 1, "seal": false, "passphrase": null });
+    let save = || app.call("save_copy", args.clone());
+
+    // The dialog gives this name, which is the key's file here.
+    let target = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let folder = app.app.path().app_data_dir().unwrap();
+    for own in ["seal-key.p12", "seal-key.pem"] {
+        let own = folder.join(own);
+        let before = fs::read(&own).unwrap();
+        fs::hard_link(&own, &target).unwrap();
+        assert_eq!(save(), Err(r#"{"kind":"isKeyFile"}"#.to_owned()));
+        assert!(fs::read(&own).unwrap() == before);
+        assert!(fs::read(&target).unwrap() == before);
+        fs::remove_file(&target).unwrap();
+    }
+    assert_eq!(save(), Ok(json!("saved")));
+}
+
+/// Also under another name of the same file.
+#[test]
+fn the_seal_key_never_replaces_the_open_document() {
+    let app = TestApp::start();
+    let args = json!({ "name": "A Test", "email": null, "passphrase": "0123456789" });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+
+    let pdf = app.dialogs.pdf.clone();
+    let before = fs::read(&pdf).unwrap();
+    let link = pdf.with_file_name("another-name.pdf");
+    fs::hard_link(&pdf, &link).unwrap();
+    let export = |target: &Path| {
+        *app.dialogs.key.lock().unwrap() = Some(target.to_owned());
+        app.call("export_seal_key", json!({}))
+    };
+    let is_original = Err(r#"{"kind":"isOriginal"}"#.to_owned());
+    for target in [&pdf, &link] {
+        assert_eq!(export(target), is_original, "{}", target.display());
+        assert!(fs::read(target).unwrap() == before);
+    }
+
+    // Any other file can be replaced, also while the document is open.
+    let other = pdf.with_file_name("other.p12");
+    fs::write(&other, "old").unwrap();
+    assert_eq!(export(&other), Ok(json!("done")));
+    assert!(fs::read(&other).unwrap() != b"old");
+    assert!(fs::read(&pdf).unwrap() == before);
+}
+
+/// The same while the document is only being opened. Its worker is a script that waits
+/// until the test is done.
+#[cfg(unix)]
+#[test]
+fn the_seal_key_never_replaces_a_document_that_is_being_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let (begun, done) = (dir.path().join("begun"), dir.path().join("done"));
+    // It ends after some minutes too, or it would outlive a test that was stopped.
+    let script = r#": > "$0"; i=0
+        until [ -e "$1" ] || [ $i -ge 6000 ]; do /bin/sleep 0.1; i=$((i + 1)); done"#;
+    let worker = WorkerCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into(), (&begun).into(), (&done).into()],
+    };
+    let app = TestApp::start_with_worker(|_| {}, worker);
+    let args = json!({ "name": "A Test", "email": null, "passphrase": "0123456789" });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+
+    let pdf = app.dialogs.pdf.clone();
+    let before = fs::read(&pdf).unwrap();
+    *app.dialogs.key.lock().unwrap() = Some(pdf.clone());
+    let window = app.window();
+    let open = move || call(&window, OWN_ADDRESS, "open_document", json!({}));
+    let opening = std::thread::spawn(open);
+    // The app knows the file before it starts the worker. An app that never starts one
+    // answers instead.
+    while !begun.exists() && !opening.is_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = app.call("export_seal_key", json!({}));
+    let after = fs::read(&pdf).unwrap();
+    // Before anything can fail, or the thread would wait on.
+    fs::write(&done, "").unwrap();
+    let opened = opening.join().unwrap();
+
+    assert!(begun.exists());
+    assert_eq!(result, Err(r#"{"kind":"isOriginal"}"#.to_owned()));
+    assert!(after == before);
+    assert_eq!(opened, Err(r#"{"kind":"crashed"}"#.to_owned()));
+}
+
+/// With a file that the person chooses. No path, name or passphrase gets into the
+/// log, whether it works or not.
+#[test]
+fn seal_key_files_are_not_logged() {
+    let app = TestApp::start();
+    let folder = app.dialogs.pdf.with_file_name("key-folder-1");
+    fs::create_dir(&folder).unwrap();
+    let choose = |path: PathBuf| *app.dialogs.key.lock().unwrap() = Some(path);
+    let info = || app.call("seal_key", json!({}));
+    let export = || app.call("export_seal_key", json!({}));
+    let import = |file_password: &str| {
+        let args = json!({ "filePassword": file_password, "passphrase": "new-phrase-1" });
+        app.call("import_seal_key", args)
+    };
+    let failed = |kind: &str| Err(format!(r#"{{"kind":"{kind}"}}"#));
+
+    let args = json!({
+        "name": "Seal Name 2",
+        "email": "seal-2@example.com",
+        "passphrase": "first-phrase-1",
+    });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    let made = info().unwrap();
+
+    let file = folder.join("key-file-1.p12");
+    choose(file.clone());
+    assert_eq!(export(), Ok(json!("done")));
+    assert!(file.is_file());
+    choose(folder.join("missing-1").join("key-file-1.p12"));
+    assert_eq!(export(), failed("io"));
+    assert_eq!(import("first-phrase-1"), failed("io"));
+
+    choose(file);
+    assert_eq!(app.call("delete_seal_key", json!({})), Ok(json!("done")));
+    assert_eq!(import("wrong-phrase-1"), failed("wrongPassphrase"));
+    assert_eq!(info(), Ok(Value::Null));
+    assert_eq!(import("first-phrase-1"), Ok(json!("done")));
+    assert_eq!(info(), Ok(made));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "export_seal_key failed: Io",
+        "import_seal_key failed: Io",
+        "import_seal_key failed: WrongPassphrase",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in [
+        "-phrase-1",
+        "Seal Name 2",
+        "seal-2@",
+        "key-folder-1",
+        "key-file-1",
+        "missing-1",
+        "seal-key",
+    ] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
 }
 
 #[test]
@@ -500,6 +1105,25 @@ fn plugin_commands_are_refused() {
     let app = TestApp::start_with_updater();
     // The arguments are wrong, so that nothing happens when the call is allowed.
     for (command, name, permission, args) in [
+        // Without their options, no dialog is even made.
+        (
+            "plugin:dialog|open",
+            "dialog.open",
+            "dialog:allow-open",
+            json!({}),
+        ),
+        (
+            "plugin:dialog|save",
+            "dialog.save",
+            "dialog:allow-save",
+            json!({}),
+        ),
+        (
+            "plugin:dialog|message",
+            "dialog.message",
+            "dialog:allow-message",
+            json!({}),
+        ),
         (
             "plugin:opener|open_url",
             "opener.open_url",

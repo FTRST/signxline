@@ -69,11 +69,13 @@ async function nextPoll() {
   await vi.advanceTimersByTimeAsync(1000);
 }
 
-async function mount(updates?: AppInfo["updates"]) {
+async function mount(updates?: AppInfo["updates"], beforeInstall?: () => Promise<boolean>) {
   const root = document.createElement("div");
   document.body.append(root);
   const mode = shallowRef(updates);
-  const vue = createApp({ render: () => h(UpdateNotice, { updates: mode.value }) });
+  const vue = createApp({
+    render: () => h(UpdateNotice, { updates: mode.value, beforeInstall }),
+  });
   vue.mount(root);
   unmount = () => vue.unmount();
 
@@ -345,6 +347,31 @@ describe("installing", () => {
     expect(invoke).toHaveBeenCalledWith("install_update", { version: "1.4.0" });
   });
 
+  test("nothing is installed while the app may lack work", async () => {
+    app = available;
+    let answer = later<boolean>();
+    const beforeInstall = vi.fn(() => answer.promise);
+    const { button, press } = await mount("inPlace", beforeInstall);
+    invoke.mockClear();
+    await press(texts.install);
+    await press(texts.install);
+    // It waits for this answer, before anything else.
+    expect(beforeInstall).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(button(texts.install).disabled).toBe(true);
+    answer.resolve(false);
+    await settle();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(button(texts.install).disabled).toBe(false);
+
+    answer = later<boolean>();
+    await press(texts.install);
+    answer.resolve(true);
+    await settle();
+    expect(beforeInstall).toHaveBeenCalledTimes(2);
+    expect(count("install_update")).toBe(1);
+  });
+
   test("doesn't install if the state can't be asked for", async () => {
     app = available;
     const { button, press } = await mount("inPlace");
@@ -384,7 +411,9 @@ describe("errors of the commands", () => {
       throw "not allowed";
     };
     await press(texts.check);
-    expect(invoke).toHaveBeenCalledWith("page_error", { text: "not allowed" });
+    expect(invoke).toHaveBeenCalledWith("page_error", {
+      text: "unknown at check_for_update",
+    });
     expect(button(texts.check).getAttribute("aria-disabled")).toBe("false");
   });
 

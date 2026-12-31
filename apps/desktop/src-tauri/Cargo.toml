@@ -20,26 +20,87 @@ name = "signxline_desktop_lib"
 update-test = []
 
 [dependencies]
+png = "0.18"
+# The ID of a copy, and the serial number of a certificate.
+rand = "0.10"
+# Whether two paths are one file, so that a copy never replaces its original.
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 semver = "1"
 serde_json = "1"
+# The PDF engine and the seal of this repository, by path; the seal without its server parts.
+signxline-core = { path = "../../../crates/signxline-core" }
+signxline-fonts = { path = "../../../crates/signxline-fonts" }
+signxline-pdf = { path = "../../../crates/signxline-pdf" }
+signxline-seal = { path = "../../../crates/signxline-seal", default-features = false }
 tauri = { version = "2.13", features = [] }
+# Called from Rust only: the page has none of its permissions.
+tauri-plugin-dialog = "2.9"
 tauri-plugin-opener = "2"
 # The minor version is fixed because `configure_client` hands out the plugin's
 # own HTTP client. Without the default feature `zip`: it only unpacks zipped
 # installers on Windows and compressed AppImages, and the app has neither.
 tauri-plugin-updater = { version = "~2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
+# A copy is written beside its place, then renamed.
+tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url = "2"
+# The personal seal key: its certificate, and the PKCS#12 and PEM files that hold it.
+# At the root workspace's versions and features.
+der = { version = "0.8", features = ["alloc", "derive", "oid", "pem", "std"] }
+p12-keystore = "0.4"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pkcs8", "std"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pkcs8", "std"] }
+rustls-pki-types = "1"
+x509-cert = { version = "0.3", features = ["builder"] }
+zeroize = "1"
+
+# The worker's guards and limits without `unsafe` code, as the server's, at the
+# root workspace's versions and features.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+rustix = { version = "1.1", features = ["fs", "process", "thread"] }
+
+# Not on macOS: its socket would be at a fixed place in `/tmp`, which another user could take.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri-plugin-single-instance = "2.5"
+
+# Whether an open file is a pipe, which the standard library doesn't tell on Windows.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
 
 [dev-dependencies]
+# Reads the seal of a copy back. At the root workspace's version.
+cms = { version = "=0.3.0-rc.2", default-features = false }
+lopdf = { version = "0.47", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+sha2 = { version = "0.11", default-features = false }
 tauri = { version = "2.13", features = ["test"] }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
+
+# Writing or reading a seal key takes three times 600,000 iterations. Unoptimised,
+# that makes the tests and a debug build crawl.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.pkcs5]
+opt-level = 3
+
+[profile.dev.package.pkcs12]
+opt-level = 3
+
+[profile.dev.package.p12-keystore]
+opt-level = 3

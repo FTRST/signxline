@@ -7,13 +7,27 @@
   "permissions": [
     "allow-app-info",
     "allow-check-for-update",
+    "allow-close-document",
+    "allow-delete-seal-key",
+    "allow-document",
+    "allow-export-seal-key",
     "allow-get-settings",
     "allow-get-update-state",
+    "allow-import-seal-key",
     "allow-install-update",
     "allow-licences",
+    "allow-make-seal-key",
+    "allow-open-document",
     "allow-open-download-page",
+    "allow-open-dropped",
     "allow-page-error",
+    "allow-page-image",
     "allow-page-ready",
-    "allow-set-auto-check"
+    "allow-save-copy",
+    "allow-seal-key",
+    "allow-set-auto-check",
+    "allow-set-signature",
+    "allow-set-values",
+    "allow-watch"
   ]
 }

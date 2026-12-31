@@ -12,17 +12,18 @@ use der::asn1::{Int, OctetString, OctetStringRef, SetOfVec, Uint};
 use der::{Any, Decode, Encode, Sequence, Tag, Tagged};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy;
-use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
+use rustls_pki_types::{CertificateDer, UnixTime};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use spki::AlgorithmIdentifierOwned;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 use url::Url;
-use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert, aws_lc_rs as algorithms};
+use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 use x509_cert::Certificate;
 use x509_cert::attr::Attribute;
 use x509_cert::ext::Extensions;
 use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, SubjectKeyIdentifier};
 
+use crate::algorithms::{ALGORITHMS, Algorithm};
 use crate::cms::{IssuerSerial, SIGNING_CERTIFICATE, SIGNING_CERTIFICATE_V2};
 use crate::cms::{SignedData, SigningCertificateV2};
 
@@ -423,28 +424,6 @@ impl Hash {
     }
 }
 
-type Algorithm = &'static dyn SignatureVerificationAlgorithm;
-
-/// The algorithms that a certificate or a token may be signed with: ECDSA, and RSA from 2048
-/// bits, with SHA-2.
-pub(crate) static ALGORITHMS: &[Algorithm] = &[
-    algorithms::ECDSA_P256_SHA256,
-    algorithms::ECDSA_P384_SHA256,
-    algorithms::ECDSA_P521_SHA256,
-    algorithms::ECDSA_P256_SHA384,
-    algorithms::ECDSA_P384_SHA384,
-    algorithms::ECDSA_P521_SHA384,
-    algorithms::ECDSA_P256_SHA512,
-    algorithms::ECDSA_P384_SHA512,
-    algorithms::ECDSA_P521_SHA512,
-    algorithms::RSA_PKCS1_2048_8192_SHA256,
-    algorithms::RSA_PKCS1_2048_8192_SHA384,
-    algorithms::RSA_PKCS1_2048_8192_SHA512,
-    algorithms::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
-    algorithms::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-    algorithms::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
-];
-
 fn absent_or_null(a: &AlgorithmIdentifierOwned) -> bool {
     a.parameters.as_ref().is_none_or(|p| *p == Any::null())
 }
@@ -597,6 +576,7 @@ fn check_chain(
 mod tests {
     use der::DecodePem;
     use time::macros::datetime;
+    use webpki::aws_lc_rs as algorithms;
 
     use super::*;
 

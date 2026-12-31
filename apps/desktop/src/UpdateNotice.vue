@@ -13,8 +13,8 @@ import {
   checkForUpdate,
   getUpdateState,
   installUpdate,
-  logError,
   openDownloadPage,
+  reportError,
   type AppInfo,
   type UpdateInfo,
   type UpdateState,
@@ -26,7 +26,15 @@ const MAX_NOTES = 5000;
 
 // Undefined until the app has said it. The notice is there before that, because
 // a screen reader only announces a change in a region that it already knows.
-const props = defineProps<{ updates?: AppInfo["updates"] }>();
+const props = defineProps<{
+  updates?: AppInfo["updates"];
+  // Asked before an installation, which ends the app. If it answers false, nothing is
+  // installed: something would be lost, and the page says so itself.
+  beforeInstall?: () => Promise<boolean>;
+}>();
+// Whether an update is being installed. After one that succeeds, the app says so until it
+// starts again, so false means that it has failed or was refused.
+const emit = defineEmits<{ installing: [isInstalling: boolean] }>();
 
 // What the app said last. Nothing else decides what is shown, except the few
 // things below that the app doesn't keep.
@@ -45,6 +53,12 @@ const busy = computed(
     installing.value ||
     ["checking", "downloading", "installing"].includes(state.value.state),
 );
+
+// Also after the page was loaded again meanwhile. A check alone ends nothing.
+const isInstalling = computed(
+  () => installing.value || ["downloading", "installing"].includes(state.value.state),
+);
+watch(isInstalling, (is) => emit("installing", is));
 
 const message = computed(() => {
   if (props.updates === "off") return strings.updates.off;
@@ -121,7 +135,7 @@ function refresh(): Promise<UpdateState | undefined> {
       return now;
     } catch (error) {
       // Once, or there would be a line each second.
-      if (!failureLogged) void logError(error);
+      if (!failureLogged) void reportError(error, "get_update_state");
       failureLogged = true;
       return undefined;
     }
@@ -151,8 +165,9 @@ onBeforeUnmount(() => {
 
 // The state says what went wrong, and "busy" means that it shows something else
 // that runs. So only what isn't an UpdateError is left, and that is a bug.
-function logUnexpected(error: unknown) {
-  if (typeof error !== "object" || error === null || !("kind" in error)) void logError(error);
+function logUnexpected(error: unknown, command: string) {
+  if (typeof error === "object" && error !== null && "kind" in error) return;
+  void reportError(error, command);
 }
 
 async function check() {
@@ -164,7 +179,7 @@ async function check() {
   try {
     found = await checkForUpdate();
   } catch (error) {
-    logUnexpected(error);
+    logUnexpected(error, "check_for_update");
   }
   const now = await refresh();
   newest.value = found === null && now?.state === "idle";
@@ -175,6 +190,10 @@ async function install() {
   const shown = state.value;
   if (busy.value || shown.state !== "available") return;
   installing.value = true;
+  if (props.beforeInstall && !(await props.beforeInstall())) {
+    installing.value = false;
+    return;
+  }
   openPageFailed.value = false;
   // The app installs what it found last. That can be newer than what the user
   // has just agreed to, so look again. If it is, the user sees it now and can
@@ -185,7 +204,7 @@ async function install() {
     try {
       await installUpdate(shown.version);
     } catch (error) {
-      logUnexpected(error);
+      logUnexpected(error, "install_update");
     }
     await refresh();
   }

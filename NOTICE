@@ -386,10 +386,11 @@ Third-party material
    License, Version 1.1. The README.md there has the sources and notices, and
    OFL.txt the licence. No binary includes them.
 
-13. Script fonts of the signing page
-   The files in apps/signing-ui/src/adopt/fonts are the Latin subsets of
-   three fonts, taken unchanged from the npm packages @fontsource/pacifico
-   6.0.0, @fontsource/sacramento 6.0.0 and @fontsource/yellowtail 5.3.1.
+13. Script fonts of the signing page and the desktop app
+   The files in apps/signing-ui/src/adopt/fonts, and the same files in
+   apps/desktop/src/sign/fonts, are the Latin subsets of three fonts, taken
+   unchanged from the npm packages @fontsource/pacifico 6.0.0,
+   @fontsource/sacramento 6.0.0 and @fontsource/yellowtail 5.3.1.
 
    Yellowtail, Copyright (c) 2011 by Brian J. Bonislawsky DBA Astigmatic
    (AOETI), all rights reserved, is available under the Apache License,

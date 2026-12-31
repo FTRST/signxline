@@ -8,11 +8,20 @@
  *     and the main button against the page)
  *   --background on --accent (main button)      7.29    9.87
  *   --border on --background                    4.54    5.85
+ *   --danger on --background (marks on a        7.32       -
+ *     page of a document)
+ *
+ * A page of a document is white in both, so what lies on it has the light colours
+ * in both (document/PageCanvas.vue).
  *
  * There are no other pairs: the checkbox and the progress bar are drawn by the
  * system. A disabled button has the colours of a normal one and a dashed border,
  * so that its text can still be read.
  */
+
+/* The styles of a component are in its file, and begin with its class. They aren't
+   `scoped`: Vite's plugin would then add code of its own to the page, whose licence
+   release/notices.mjs doesn't know. */
 :root {
   color-scheme: light dark;
   --background: #ffffff;
@@ -25,6 +34,9 @@
   /* Sizes are in rem, so that they grow with the size of the text. */
   font-family: system-ui, sans-serif;
   line-height: 1.5;
+  /* Always there: without it, the pages of a document would be wider and so higher,
+     which could bring it back, and so on. */
+  overflow-y: scroll;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -52,6 +64,25 @@ main {
   max-width: 40rem;
   margin: 0 auto;
   padding: 1rem;
+}
+
+/* With a document. */
+main.wide {
+  max-width: 64rem;
+}
+
+/* Below the document, but always in view while any of it is. */
+.messages {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+}
+
+.messages p {
+  margin: 0;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--background);
 }
 
 h1,

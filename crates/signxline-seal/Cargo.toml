@@ -7,28 +7,38 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["server"]
+server = [
+    "dep:signxline-store",
+    "dep:signxline-oauth",
+    "dep:reqwest",
+    "dep:url",
+    "dep:metrics",
+]
+
 [dependencies]
 aws-lc-rs.workspace = true
 cms.workspace = true
 const-oid.workspace = true
 der.workspace = true
-metrics.workspace = true
+metrics = { workspace = true, optional = true }
 p12-keystore.workspace = true
 p256.workspace = true
 p384.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 sha2.workspace = true
 signxline-core.workspace = true
-signxline-oauth.workspace = true
-signxline-store.workspace = true
+signxline-oauth = { workspace = true, optional = true }
+signxline-store = { workspace = true, optional = true }
 spki.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-url.workspace = true
+url = { workspace = true, optional = true }
 uuid.workspace = true
 x509-cert.workspace = true
 zeroize.workspace = true
@@ -43,3 +53,7 @@ tempfile.workspace = true
 time = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+
+[[example]]
+name = "validator_cases"
+required-features = ["server"]

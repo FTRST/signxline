@@ -336,10 +336,12 @@ or agent ever sees it.
 ### 7.2 Workflows
 
 **`desktop.yml`**, for pull requests and pushes to `main` that touch
-`apps/desktop`, `rust-toolchain.toml`, the `Makefile`, any workflow (a test
-reads them all) or, from 4.2 on, `crates/signxline-pdf`. No secrets, and
-`contents: read`. It runs the checks of §8 on the three platforms. It uploads
-nothing, because publishing waits for the trademark search.
+`apps/desktop`, `rust-toolchain.toml`, the `Makefile`, `deny.toml` or any workflow
+(a test reads them all). From 4.2 on, it also runs for pushes to `main` that touch
+`crates/signxline-core`, `-fonts`, `-pdf` or `-seal`, which the app is built with, but not
+for pull requests, which would wait for a Mac. No secrets, and `contents: read`. It
+runs the checks of §8 on the three platforms. It uploads nothing, because publishing
+waits for the trademark search.
 
 **`desktop-release.yml`**, for a tag `desktop-v<version>`. Each job has only
 what it needs:
