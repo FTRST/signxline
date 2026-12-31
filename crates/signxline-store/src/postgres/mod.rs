@@ -448,6 +448,7 @@ impl Store for PgStore {
                        ROW_NUMBER() OVER (PARTITION BY lane ORDER BY run_at, id) AS n
                 FROM job
                 WHERE kind = ANY($3)
+                  AND NOT EXISTS (SELECT 1 FROM schema_support WHERE oldest_server > $7)
                   AND ((status = 'queued' AND run_at <= $4)
                     OR (status = 'running' AND locked_until < $4))),
              placed AS (
@@ -473,6 +474,7 @@ impl Store for PgStore {
         .bind(now)
         .bind(i64::from(max))
         .bind(i64::from(per_lane))
+        .bind(migrate::latest(MIGRATIONS))
         .fetch_all(&self.pool)
         .await?;
         let mut jobs = rows.iter().map(job_row).collect::<Result<Vec<_>, _>>()?;

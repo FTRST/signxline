@@ -576,9 +576,10 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   `signxline migrate` once, then replace the servers one after the other. Old
   servers go on working meanwhile, and may restart, unless the changelog says
   that all of them must be stopped. Then stop them before `migrate`, those with
-  the role `worker` too. One that is too old for the new schema doesn't start. If it
-  still runs, `/readyz` answers `503` with `"schema": "error"`, but its workers
-  go on. If the changelog doesn't say otherwise, you can also go back to the
+  the role `worker` too. One that is too old for the new schema doesn't start. One that
+  still runs gets no more jobs, and ends with an error within seconds. Stop it
+  yourself all the same: until then it answers requests, and versions up to
+  `0.1.0-rc.2` go on. If the changelog doesn't say otherwise, you can also go back to the
   version before without restoring the database. `0.1.0-rc.2` and earlier don't know this yet: they
   don't start on a newer schema.
 

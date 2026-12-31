@@ -19,7 +19,7 @@ use signxline_api::{ApiState, BuildId};
 use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use signxline_signing::SigningState;
-use signxline_store::SchemaState;
+use signxline_store::{SchemaState, Store, StoreError};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -189,6 +189,9 @@ fn oauth_state_with(app: &App, oidc: Option<signxline_oauth::oidc::Oidc>) -> OAu
 
 mod accounts;
 
+/// How often a running server asks whether the database still accepts it.
+const SCHEMA_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Process and account metrics, served on `server.metrics_listen` only.
 pub fn metrics_router(state: Arc<ApiState>) -> Router {
     let handle = telemetry::metrics_handle();
@@ -284,7 +287,8 @@ async fn track(mut req: Request, next: Next) -> Response {
 }
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
-/// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
+/// SIGTERM or Ctrl-C, which cancel it. If another process migrates the database
+/// to a schema that this version doesn't work with, it ends with an error. `handlers` are those of the first
 /// worker pool, to which it adds the prepare job's on the API's state
 /// ([`PrepareHandler`]); the second sends webhook messages
 /// ([`connect_handlers`](crate::worker::connect_handlers)) and the third mails
@@ -491,6 +495,7 @@ async fn run(
             });
         }
     }
+    tasks.spawn(watch_schema(app.store.clone(), shutdown.clone()));
     let signals = tokio::spawn(cancel_on_signal(shutdown.clone()));
     let mut result = Ok(());
     while let Some(done) = tasks.join_next().await {
@@ -539,6 +544,25 @@ async fn render_setup(app: &App, role: ServeRole) -> anyhow::Result<RenderSetup>
         role,
     );
     Ok(RenderSetup { pool, build })
+}
+
+/// Fails once the database no longer accepts this version, which ends the server.
+/// Until it notices, the store gives its workers no more jobs. A database that
+/// doesn't answer is no reason to end.
+async fn watch_schema(store: Arc<dyn Store>, shutdown: CancellationToken) -> anyhow::Result<()> {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = tokio::time::sleep(SCHEMA_PERIOD) => {}
+        }
+        if let Err(e @ StoreError::SchemaTooNew { .. }) =
+            store.check_schema(store.migrations()).await
+        {
+            tracing::error!(error = %e, "shutting down: this version is too old for the database");
+            return Err(anyhow::Error::new(e)
+                .context("this version is too old for the database; start the new one"));
+        }
+    }
 }
 
 async fn cancel_on_signal(shutdown: CancellationToken) {
