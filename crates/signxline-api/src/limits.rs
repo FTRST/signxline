@@ -418,9 +418,13 @@ async fn take(
             Step::Take => block.start_take(),
         }
     };
+    // After a commit that failed nobody knows whether the database has the
+    // calls back. Giving them back again could let too many calls through.
+    let mut unsure = false;
     let taken = async {
         let mut tx = state.store.begin().await?;
         let got = tx.take_calls(a, &windows, want).await?;
+        unsure = true;
         tx.commit().await?;
         Ok::<_, signxline_store::StoreError>(got)
     }
@@ -430,7 +434,9 @@ async fn take(
     let (granted, counts) = match taken {
         Ok(got) => got,
         Err(e) => {
-            block.undo_take(&windows);
+            if !unsure {
+                block.undo_take(&windows);
+            }
             return Err(store_error(e));
         }
     };
