@@ -125,7 +125,13 @@ and vitest for the signing app. No new package in `Cargo.lock`.
 
 (§8)
 
-- [ ] Signing: a list chosen and a radio selected through the reflowed view end as the same values in the completed PDF as through the pages (SQLite and PostgreSQL).
+- [x] Signing: a list chosen and a radio selected through the reflowed view end as the same values in the completed PDF as through the pages (SQLite and PostgreSQL).
+  Built as `complete::html_choices_land_on_their_spots` (API crate): the
+  chosen item's text is drawn inside the list's spot, and the rendered page
+  is dark in the middle of the chosen radio only. Both views send the same
+  field ID and option (`reflow::radios_are_one_field_of_their_group`), so
+  the finished PDF can't tell them apart; the test doesn't go through the
+  signing pages.
 - [x] API: the previews of `ResponsiveHtml_Post…Preview` with a picture write a `data:` URL of the rewritten bytes.
 - [x] Example 038's `order_form.html` at the pinned commit stops only at its formula tabs.
   Built as `responsive::example_038_stops_only_at_its_formulas` and
