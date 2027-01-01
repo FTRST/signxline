@@ -558,10 +558,67 @@ async fn send_restart_retry_and_download() {
             &format!(r#"{{"envelopes":[{}]}}"#, check("completed")),
         )
         .await;
+        // This server ignores who sent it, so the list is the one of this computer. What
+        // was just resolved isn't asked for twice.
+        let (s, req) = receive(&server).await;
+        assert!(req.contains("&count=1&user_id="));
+        reply(
+            s,
+            200,
+            &format!(r#"{{"envelopes":[{}],"totalSetSize":"7"}}"#, check("sent")),
+        )
+        .await;
     };
-    let page = tokio::join!(op.page(0), flow).0.unwrap();
-    assert_eq!(json!(page)["items"][0]["id"], json!(id));
+    let page = json!(tokio::join!(op.page(0), flow).0.unwrap());
+    assert_eq!(page["items"][0]["id"], json!(id));
+    assert_eq!(page["items"][0]["envelope"]["status"], "completed");
+    assert_eq!(
+        (&page["total"], &page["everywhere"]),
+        (&json!(1), &json!(false))
+    );
     assert!(List::load(path).unwrap().rows[0].state == Phase::Sent);
+
+    // One that answers for the sender. Its list has what this computer doesn't know.
+    let other = EnvelopeId::new();
+    let declined = json!({"envelopeId":other,"emailSubject":"b","status":"declined","recipients":{
+        "signers":[{"name":"N","email":"e","status":"declined","routingOrder":"1","declinedReason":"Wrong price"}]}});
+    assert!(matches!(op.detail(other).await, Err(Error::NotAllowed)));
+    assert!(matches!(op.pdf(other, &stop).await, Err(Error::NotAllowed)));
+    let flow = async {
+        let (s, req) = receive(&server).await;
+        assert!(req.contains("&count=1&user_id="));
+        reply(s, 200, r#"{"envelopes":[],"totalSetSize":"0"}"#).await;
+        let (s, req) = receive(&server).await;
+        assert!(req.starts_with(&format!(
+            "GET {root}?from_date=2000-01-01&status=sent,delivered,completed,declined,voided\
+             &user_filter=sender&order_by=sent&order=desc&count=25&start_position=25 "
+        )));
+        let body = json!({"envelopes":[declined],"totalSetSize":"26"});
+        reply(s, 200, &body.to_string()).await;
+    };
+    let page = json!(tokio::join!(op.page(25), flow).0.unwrap());
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], json!(other));
+    assert_eq!(
+        (&page["total"], &page["everywhere"]),
+        (&json!(26), &json!(true))
+    );
+    for status in ["declined", "created"] {
+        let flow = async {
+            let (s, _) = receive(&server).await;
+            let mut body = declined.clone();
+            body["status"] = json!(status);
+            reply(s, 200, &body.to_string()).await;
+        };
+        match tokio::join!(op.detail(other), flow).0 {
+            Ok(view) => {
+                let view = json!(view);
+                assert_eq!((status, &view["state"]), ("declined", &json!("sent")));
+                assert_eq!(view["signers"][0]["reason"], "Wrong price");
+            }
+            Err(e) => assert_eq!((status, e), ("created", Error::Unexpected)),
+        }
+    }
     for cut in [true, false] {
         let flow = async {
             let (s, req) = receive(&server).await;

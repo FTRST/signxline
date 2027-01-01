@@ -91,6 +91,7 @@ onMounted(() => read());
         </button>
         <button @click="consolePage">{{ s.console }}</button>
         <template v-if="page">
+          <p v-if="!page.everywhere">{{ s.onlyHere }}</p>
           <p v-if="!page.total && !page.unsettled.length">{{ s.empty }}</p>
           <article v-for="item in [...page.unsettled, ...page.items]" :key="item.id">
             <button @click="selected = item.id">{{ item.envelope?.subject || item.id }}</button>
@@ -104,7 +105,7 @@ onMounted(() => read());
             <p v-if="stateOf(item) === 'sent' && item.envelope?.sent">
               {{ s.time }} {{ when(item.envelope.sent) }}
             </p>
-            <p v-else>{{ s.recorded }} {{ when(item.at) }}</p>
+            <p v-else-if="item.at">{{ s.recorded }} {{ when(item.at) }}</p>
             <p v-if="item.envelope?.changed">{{ s.changed }} {{ when(item.envelope.changed) }}</p>
           </article>
           <button v-if="page.start" @click="read(Math.max(0, page.start - 25))">

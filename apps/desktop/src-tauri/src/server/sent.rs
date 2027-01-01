@@ -3,7 +3,10 @@ use super::{connection::Record, *};
 use crate::document::Documents;
 use serde::Deserialize;
 use signxline_core::EnvelopeId;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -42,14 +45,23 @@ pub fn now() -> Result<String, Error> {
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| Error::Unexpected)
 }
+/// What lasts until the app ends.
 #[derive(Default)]
-pub struct Origins(HashMap<(String, AccountId, EnvelopeId), (u32, u64)>);
+pub struct Origins {
+    /// The open document that an envelope was made from.
+    made: HashMap<(String, AccountId, EnvelopeId), (u32, u64)>,
+    /// What the server listed as sent by the person of a connection.
+    listed: HashSet<(IntegrationKeyId, EnvelopeId)>,
+}
 impl Origins {
     fn key(row: &Row) -> (String, AccountId, EnvelopeId) {
         (row.server.as_str().into(), row.account, row.id)
     }
+    pub fn list(&mut self, r: &Record, id: EnvelopeId) {
+        self.listed.insert((r.id, id));
+    }
     pub fn mark(&mut self, row: &Row, docs: &Documents) {
-        if let Some(origin) = self.0.remove(&Self::key(row)) {
+        if let Some(origin) = self.made.remove(&Self::key(row)) {
             docs.sent(origin)
         }
     }
@@ -63,7 +75,7 @@ impl List {
         let rows: Vec<Row> = files::read(&path)
             .map_err(|_| Error::SentListUnreadable)?
             .unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         if rows.len() > 1000
             || rows.iter().any(|r| {
                 !seen.insert(Origins::key(r))
@@ -86,6 +98,14 @@ impl List {
             .iter()
             .position(|row| row.belongs(r) && row.id == id)
             .ok_or(Error::NotAllowed)
+    }
+    /// The page can name only what it was told of: what is on this list, or was on the
+    /// server's.
+    pub fn known(&self, r: &Record, id: EnvelopeId, origins: &Origins) -> Result<(), Error> {
+        if origins.listed.contains(&(r.id, id)) {
+            return Ok(());
+        }
+        self.index(r, id).map(drop)
     }
     pub fn prepare(&mut self, r: &Record, anyway: bool) -> Result<(), Error> {
         if self.rows.len() >= 1000 {
@@ -128,7 +148,7 @@ impl List {
             },
         );
         self.save()?;
-        origins.0.insert(Origins::key(&self.rows[0]), origin);
+        origins.made.insert(Origins::key(&self.rows[0]), origin);
         Ok(())
     }
     pub fn finish(

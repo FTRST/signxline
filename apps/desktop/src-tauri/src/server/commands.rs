@@ -110,7 +110,7 @@ async fn fetch<R: Runtime>(
     let mut origins = s.lock()?;
     let docs = app.state::<Documents>().inner().clone();
     let session = session(c, &mut origins, &docs).await?;
-    session.list.index(&session.r, id)?;
+    session.list.known(&session.r, id, session.origins)?;
     let stop = Server::start(&s.download).await;
     let pdf = match session.pdf(id, &stop.signal).await {
         Err(Error::Cancelled) => return Ok(false),

@@ -473,6 +473,9 @@ export const server = {
   draft: "Send the draft",
   asWas: "Send this draft as it was then, without any later changes on this computer?",
   console: "Open the console",
+  onlyHere:
+    "This server is too old to say what was sent from elsewhere. The list has only what this app sent from this computer.",
+  reason: "Reason:",
   missing: "No longer available",
   empty: "There are no sent documents here yet.",
   download: "Download sealed copy",
