@@ -1036,6 +1036,63 @@ const IMAGE_SIZING: &[&str] = &[
     "clip",
 ];
 
+/// CSS functions that show a picture (spec §3.4). In an inline style they
+/// are refused by name: dropping them would hide a picture the sender meant
+/// to show, and only `<img>` is read.
+const PICTURE_FUNCTIONS: &[&str] = &[
+    "url",
+    "src",
+    "image",
+    "image-set",
+    "-webkit-image-set",
+    "cross-fade",
+    "-webkit-cross-fade",
+    "element",
+    "-moz-element",
+];
+
+/// The first function of a lower-cased declaration value that shows a
+/// picture, outside quoted text.
+fn picture_function(value: &str) -> Option<&'static str> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut quote = None;
+    let mut name = String::new();
+    // After `#` or `@` a name is a hash or an at-keyword, not a function.
+    let mut hash = false;
+    for &c in &chars {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                name.clear();
+                hash = false
+            }
+            '(' => {
+                if let Some(f) = PICTURE_FUNCTIONS.iter().find(|f| **f == name && !hash) {
+                    return Some(f);
+                }
+                name.clear();
+                hash = false
+            }
+            '#' | '@' => {
+                name.clear();
+                hash = true
+            }
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() => name.push(c),
+            _ => {
+                name.clear();
+                hash = false
+            }
+        }
+    }
+    None
+}
+
 const CSS_WIDE: &[&str] = &["inherit", "initial", "unset", "revert", "revert-layer"];
 
 const FONT_SIZE_WORDS: &[&str] = &[
@@ -1954,6 +2011,17 @@ impl Reader<'_> {
                 "vertical-align" => matches!(value, "sub" | "super"),
                 _ => false,
             };
+            if let Some(function) = picture_function(value) {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "The style {prop} shows a picture with {function}(…), which isn't read: use <img> with a data: URL."
+                    ),
+                );
+                ok = false;
+                continue;
+            }
             if strikes {
                 self.problems.add(
                     path,

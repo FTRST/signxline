@@ -152,7 +152,7 @@ reflowed view of the signing page.
   from that route with `alt`, `width` and `height`, made smaller to fit the
   screen. The app refuses an `image` node with content, a number below
   zero, a size outside 1–10000 or no `alt` string (the pages show instead).
-  Still to build: CSS `url(…)` refusals (§3.4).
+  CSS pictures are refused as §3.4 says.
 
 ### 3.3 Where the bytes are kept and how they are shown
 
@@ -178,6 +178,16 @@ reflowed view of the signing page.
 `url(…)` and any other declaration with `url(…)` in an inline style are refused
 by name. Today the other declarations are dropped; dropping these would hide
 a picture the sender meant to show.
+
+Built: an inline-style declaration whose value calls `url`, `src`, `image`,
+`image-set`, `-webkit-image-set`, `cross-fade`, `-webkit-cross-fade`,
+`element` or `-moz-element` is refused, whatever the property: "The style
+background shows a picture with url(…), which isn't read: use <img> with a
+data: URL." A name inside quoted text, after `#` or `@`, or one that only
+ends in `url` (`myurl(…)`) isn't a function call and is dropped like any
+other look. Gradients (`linear-gradient(…)`) are drawn by the browser, hold
+no sender picture, and stay dropped (our choice). `<style>` elements stay
+ignored as a whole, as today.
 
 ## 4. Merged cells
 

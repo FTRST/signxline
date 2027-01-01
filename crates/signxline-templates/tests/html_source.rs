@@ -1257,8 +1257,18 @@ fn styles_are_tokenized_as_css_tokenizes_them() {
             "The style display: none",
         );
     }
-    shown("<p style=\"background:url('a;b');color:red\">x</p>");
-    shown("<p style=\"background:url(a/*b*/c);color:red\">x</p>");
+    // A `;` or comment inside `url(…)` is its own text: only the picture
+    // is refused (spec §3.4), never a declaration read out of it.
+    for style in [
+        "background:url('a;display:none');color:red",
+        "background:url(a/*;display:none*/c);color:red",
+    ] {
+        let p = problems(read(&format!("<p style=\"{style}\">x</p>")));
+        assert!(
+            p.contains("The style background shows a picture") && !p.contains("display"),
+            "{style}: {p}"
+        );
+    }
     shown("<p style=\"font-family:'a)b';color:rgb(0,0,0)\">x</p>");
 }
 
@@ -1484,6 +1494,50 @@ fn pictures_are_blocks_of_their_own() {
     // pictures() keeps the same order, the one the route fetches by.
     let widths: Vec<u32> = doc.filled.pictures().iter().map(|f| f.width).collect();
     assert_eq!(widths, [30, 6]);
+}
+
+/// Spec §3.4: a style that shows a picture is refused by name, since
+/// dropping it would hide the picture; quoted text isn't a function.
+#[test]
+fn pictures_in_styles_refused_by_name() {
+    for (style, function) in [
+        ("background-image:url(a.png)", "url"),
+        ("background:#fff URL('a.png') no-repeat", "url"),
+        ("list-style-image:url(data:image/png;base64,AA==)", "url"),
+        ("border-image:url(a.png) 30 round", "url"),
+        ("content:url(a.png)", "url"),
+        ("cursor:url(a.cur), auto", "url"),
+        ("mask:url(#m)", "url"),
+        ("background-image:image-set('a.png' 1x)", "image-set"),
+        (
+            "background-image:-webkit-image-set(url(a.png) 1x)",
+            "-webkit-image-set",
+        ),
+        (
+            "background-image:cross-fade(url(a.png), url(b.png))",
+            "cross-fade",
+        ),
+        ("background-image:element(#logo)", "element"),
+        ("background-image:image('a.png')", "image"),
+        ("background-image:src('a.png') !important", "src"),
+        ("color:red;/* x */background:url(a.png)", "url"),
+    ] {
+        refused(
+            &format!("<p style=\"{}\">Logo</p>", style.replace('"', "&quot;")),
+            &format!("shows a picture with {function}(…)"),
+        );
+    }
+    refused(
+        "<table><tr><td style=\"background:url(a.png)\">x</td></tr></table>",
+        "The style background shows a picture",
+    );
+    // Quoted text, a function that only ends in \"url\" and a gradient
+    // aren't pictures of the sender's: they are dropped like other looks.
+    shown("<p style=\"font-family:'url(x)'\">x</p>");
+    shown("<p style=\"font-family:&quot;image(a)&quot;\">x</p>");
+    shown("<p style=\"x:myurl(a)\">x</p>");
+    shown("<p style=\"x:#url(a);y:@url(a)\">x</p>");
+    shown("<p style=\"background:linear-gradient(red, blue)\">x</p>");
 }
 
 #[test]
