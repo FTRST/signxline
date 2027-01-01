@@ -103,6 +103,31 @@ jobs:
         run: |
           make desktop-page
           cd apps/desktop/src-tauri && cargo test --locked --lib
+      - name: Test the Windows password store
+        if: runner.os == 'Windows'
+        run: cd apps/desktop/src-tauri && cargo test --locked --lib -- --ignored --exact server::vault::system_password_store
+      - name: Test the macOS password store
+        if: runner.os == 'macOS'
+        run: |
+          chain="$RUNNER_TEMP/desktop.keychain-db"
+          old=$(security default-keychain -d user | sed -E 's/^[[:space:]]*"(.+)"$/\1/')
+          security create-keychain -p desktop "$chain"
+          trap 'security default-keychain -d user -s "$old"; security delete-keychain "$chain"' EXIT
+          security default-keychain -d user -s "$chain"
+          security unlock-keychain -p desktop "$chain"
+          cd apps/desktop/src-tauri
+          cargo test --locked --lib -- --ignored --exact server::vault::system_password_store
+      - name: Test the Linux password store
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y dbus-daemon gnome-keyring
+          cd apps/desktop/src-tauri
+          dbus-run-session -- bash -ec '
+            export XDG_RUNTIME_DIR="$(mktemp -d)"
+            printf desktop | gnome-keyring-daemon --unlock
+            gnome-keyring-daemon --start --components=secrets
+            cargo test --locked --lib -- --ignored --exact server::vault::system_password_store
+          '
 
   package:
     strategy:

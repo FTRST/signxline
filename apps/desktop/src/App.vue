@@ -29,6 +29,7 @@ import {
   type Notice,
   type OpenOutcome,
 } from "./api";
+import Connection from "./server/Connection.vue";
 import DocumentView from "./document/DocumentView.vue";
 import { updateEnded } from "./document/update";
 import Licences from "./Licences.vue";
@@ -37,7 +38,7 @@ import { openDialogs, waitingNote } from "./parts/Modal.vue";
 import SealKey, { type KeyState } from "./settings/SealKey.vue";
 import { useImages, type Which } from "./sign/images";
 import SignatureEditor from "./sign/SignatureEditor.vue";
-import { strings } from "./strings";
+import { strings, server as serverText } from "./strings";
 import UpdateNotice from "./UpdateNotice.vue";
 
 const version = ref("");
@@ -121,6 +122,7 @@ async function readUntilKnown() {
 // ---------------------------------------------------------------------- the document
 
 const view = shallowRef<View | null>(null);
+const server = useTemplateRef<InstanceType<typeof Connection>>("server");
 const part = useTemplateRef<InstanceType<typeof DocumentView>>("part");
 const openButton = useTemplateRef<HTMLElement>("openButton");
 
@@ -384,7 +386,8 @@ async function show(isNew = false): Promise<boolean> {
 // What the app says about unsaved work. Undefined if it doesn't answer.
 async function readUnsaved(): Promise<boolean | undefined> {
   try {
-    return (await readDocument())?.unsaved ?? false;
+    const found = await readDocument();
+    return !!found && (found.unsaved || found.unsavedEntries);
   } catch (reason) {
     knownError<DocumentError>(reason, "document");
     return undefined;
@@ -394,7 +397,8 @@ async function readUnsaved(): Promise<boolean | undefined> {
 // Whether something would be lost with the document. If nobody knows, it counts as so.
 async function hasWork(): Promise<boolean> {
   await part.value?.settled();
-  if (part.value?.isUnheard()) return true;
+  const delivered = await server.value?.settled();
+  if (delivered === false || server.value?.hasWork() || part.value?.isUnheard()) return true;
   return (await readUnsaved()) ?? true;
 }
 
@@ -428,7 +432,8 @@ async function sayNotClosed(outcome: "unsaved" | "saving" | undefined) {
 async function sayUnsaved() {
   // Else the user would be told to save something that isn't there.
   if (!view.value) await show();
-  await say(view.value ? strings.unsaved : strings.documentFailed);
+  const entries = server.value?.hasWork() ? serverText.unsaved + " " : "";
+  await say(view.value ? entries + strings.unsaved : strings.documentFailed);
 }
 
 function sayWhyNot(kind: DocumentError["kind"] | undefined) {
@@ -451,8 +456,10 @@ async function close() {
 
 async function open() {
   await part.value?.settled();
+  const delivered = await server.value?.settled();
   // The app would put another document in the place of work that it doesn't know of.
-  if (part.value?.isUnheard()) await ask({ kind: "open" });
+  if (delivered === false || server.value?.hasWork() || part.value?.isUnheard())
+    await ask({ kind: "open" });
   else await pickAndOpen();
 }
 
@@ -486,6 +493,7 @@ async function openFile(isAfterYes: boolean) {
     for (;;) {
       // If the document has changes to send again, they go first.
       await part.value?.settled();
+      const delivered = await server.value?.settled();
       if (part.value?.isUnheard()) await part.value.readyToCopy();
       if (waiting !== undefined) {
         opening = waiting;
@@ -493,7 +501,7 @@ async function openFile(isAfterYes: boolean) {
       }
       if (opening === undefined) return;
       const want: Want = { kind: "file", token: opening };
-      if (part.value?.isUnheard()) {
+      if (delivered === false || server.value?.hasWork() || part.value?.isUnheard()) {
         await ask(want);
         return;
       }
@@ -597,6 +605,7 @@ function noteWish() {
 async function dropWish(): Promise<boolean> {
   // Values that are on their way can end it.
   await part.value?.settled();
+  await server.value?.settled();
   if (wishLeft === undefined) return false;
   if ((part.value?.lastAccepted() ?? 0) > wishLeft) {
     wishLeft = undefined;
@@ -620,7 +629,11 @@ const confirmation = computed(() => {
   const texts = strings.questions[want.kind];
   return {
     ...texts,
-    text: isShown ? texts.text : strings.endNotShown,
+    text: !isShown
+      ? strings.endNotShown
+      : server.value?.hasWork()
+        ? serverText.unsaved + " " + texts.text
+        : texts.text,
     reason: reason || undefined,
   };
 });
@@ -755,6 +768,14 @@ function edit(which: Which) {
         {{ strings.autoCheck }}
       </label>
     </p>
+    <Connection
+      ref="server"
+      :view="view"
+      :held="busy || !ready || isInstalling || hasDialog"
+      :prepare="async () => (await part?.readyToCopy()) ?? false"
+      :missing="() => part?.missingRequired() ?? false"
+      @invalid="part?.showInvalid($event)"
+    />
     <SealKey
       :seal-key="sealKey"
       :held="busy || isInstalling || hasDialog || isReadingKey"

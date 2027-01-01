@@ -1,6 +1,14 @@
 // The app's commands, one function for each. Only this file imports
 // @tauri-apps/api. The Rust side is src-tauri/src/commands.rs.
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  ConnectionState,
+  EnvelopeView,
+  SendEntries,
+  SendOutcome,
+  SendView,
+  SentPage,
+} from "./server/types";
 
 export interface AppInfo {
   version: string;
@@ -113,7 +121,10 @@ export interface DocumentView {
   pages: PageSize[];
   fields: DocumentField[];
   values: Values;
+  // Whether a copy would have more than the last one.
   unsaved: boolean;
+  // Whether there are entries for sending that weren't sent.
+  unsavedEntries: boolean;
   hasSignature: boolean;
   hasInitials: boolean;
 }
@@ -416,3 +427,36 @@ function placeOf({ name, message, stack = "" }: Error): string | undefined {
   }
   return frames.match(/\/assets\/([\w-]+\.js:\d+:\d+)/)?.[1];
 }
+
+// ------------------------------------------------------------------ the server
+
+// All of these throw a ServerError.
+
+export const connection = () => invoke<ConnectionState>("connection");
+// Ends when the person has logged in in the browser, or with an error.
+export const connectServer = (server: string, key: string) =>
+  invoke<ConnectionState>("connect", { server, key });
+export const chooseAccount = (id: string) => invoke<ConnectionState>("choose_account", { id });
+export const cancelConnect = () => invoke<void>("cancel_connect");
+export const disconnect = (forgetSent: boolean) =>
+  invoke<ConnectionState>("disconnect", { forgetSent });
+export const openConsole = () => invoke<void>("open_console");
+
+export const sendEntries = (document: number) => invoke<SendView>("send_entries", { document });
+export const setSendEntries = (document: number, revision: number, entries: SendEntries) =>
+  invoke<void>("set_send_entries", { document, revision, entries });
+export const discardSendEntries = (document: number) =>
+  invoke<void>("discard_send_entries", { document });
+// Throws if nothing was sent for sure, or `cancelled`.
+export const sendDocument = (document: number, revision: number, anyway: boolean) =>
+  invoke<SendOutcome>("send_document", { document, revision, anyway });
+export const cancelSend = () => invoke<void>("cancel_send");
+export const checkSend = (id: string) => invoke<SendOutcome>("check_send", { id });
+export const sendDraft = (id: string) => invoke<SendOutcome>("send_draft", { id });
+
+export const sentPage = (start: number) => invoke<SentPage>("sent", { start });
+export const newSentList = () => invoke<void>("new_sent_list");
+export const envelope = (id: string) => invoke<EnvelopeView>("envelope", { id });
+// False if the person cancelled it.
+export const download = (id: string) => invoke<boolean>("download", { id });
+export const cancelDownload = () => invoke<void>("cancel_download");

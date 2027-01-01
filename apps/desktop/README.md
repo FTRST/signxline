@@ -2,27 +2,30 @@
 
 This folder has the desktop app for Linux, macOS and Windows. It opens a PDF
 from the computer, lets you fill it in and sign it, and saves a flattened copy,
-all [without a network](#what-it-does). It can't send anything for signature, and
-it doesn't know the server yet. That comes with the next plans (see
-[docs/paths](../../docs/paths/README.md), track D).
+all [without a network](#what-it-does). If you [connect it to a signxline
+server](#the-server), it can also send the PDF to others for signature. What is
+still to come is in [docs/paths](../../docs/paths/README.md), track D.
 
 There is no release of it. The only way to get it is to build it. Such a
 build doesn't look for updates, and says so in its window.
 
 It is made with [Tauri 2](https://tauri.app). The program is in Rust. The
 window shows a page made with Vue and TypeScript, in the web view that the
-system has. The design and its reasons are in two specs: one for the
+system has. The design and its reasons are in three specs: one for the
 [shell](../../docs/superpowers/specs/2026-12-03-signxline-plan-4.1-desktop-shell-design.md),
-with the updates and packages, and one for
-[filling and signing](../../docs/superpowers/specs/2026-12-27-signxline-plan-4.2-offline-fill-sign-design.md).
+with the updates and packages, one for
+[filling and signing](../../docs/superpowers/specs/2026-12-27-signxline-plan-4.2-offline-fill-sign-design.md),
+and one for the
+[server](../../docs/superpowers/specs/2026-12-31-signxline-plan-4.6-server-connection-design.md).
 
 Releases are made by the maintainer, as
 [docs/desktop-release.md](../../docs/desktop-release.md) describes.
 
 ## What it does
 
-None of this uses the network. The app's only requests are for its updates: the check,
-and the download when you install one. A build of your own makes neither.
+None of this uses the network. As long as you connect no server, the app's only requests
+are for its updates: the check, and the download when you install one. A build of your own
+makes neither.
 
 1. **Open a PDF:** with the button, by dropping it on the window, from the file
    manager, or as the only argument on the command line. The packages offer the
@@ -107,6 +110,47 @@ files.
 **Exporting the key is the backup.** The exported file has the same passphrase. Make one
 before you delete that folder, and before you remove the app on Windows: its
 uninstaller offers to delete the application data, and **the seal key goes with it**.
+
+### The server
+
+**Connecting.** You need the address of the server and an integration key, which is not a
+secret. An operator makes one key for everybody in an account:
+
+```bash
+signxline integration-key create --account <ACCOUNT> --name "Desktop app" --scope signature \
+  --redirect-uri http://127.0.0.1:47811/callback \
+  --redirect-uri http://127.0.0.1:47812/callback \
+  --redirect-uri http://127.0.0.1:47813/callback
+```
+
+Don't give this key a client secret. The app can't keep one, and then couldn't log in. It
+opens your browser for the login and never sees your password. You log in again after 30
+days. The address must begin with `https://`, except for a server on the same computer.
+
+**Sending.** The app sends the copy that it would save, with what you filled in and without
+a seal. The server seals the document once all have signed. You add up to 20 signers and
+place their fields. If an answer of the server is lost, the document is listed as one that
+may have been sent, and the app asks before it sends another. It never deletes a draft on the
+server; you can do that in the server's console.
+
+**Afterwards.** "Sent documents" has what was sent from this app on this computer, up to
+1,000 documents. When a document is completed, you can save the sealed file.
+
+What the app keeps, in the folder of the [seal key](#the-seal-key):
+
+| What | Where |
+|---|---|
+| Server, key, account, your name and email address there | `connection.json` |
+| Which documents were sent: server, account, ID, time, and whether it is known to be sent | `sent.json` |
+| The login | the system's password store: the Credential Manager on Windows, the Keychain on macOS, the Secret Service (GNOME Keyring, KWallet) on Linux |
+
+- Without a password store, or if it is locked, the login lasts until the app ends. It is never
+  written to a file.
+- The password store protects the login from other users of the computer, and from somebody who
+  gets a copy of the folder. It doesn't protect it from other programs that you run.
+- "Disconnect" removes the login from this computer. The server has no way to be told, so
+  there it ends by itself, at the latest 30 days after you logged in.
+- If the app is open twice, only the first one can use the server.
 
 ### How it reads a PDF
 
@@ -206,6 +250,7 @@ All of them are run from the root of the repository.
 | `make desktop-notices` | Collects the licence texts that come with a package |
 | `make desktop-package` | Makes the packages for this platform |
 | `make desktop-start-test` | Starts the built app and checks that its page works, and that it opens a PDF |
+| `make desktop-server-test` | Logs in to a real server, sends, signs and downloads. `SIGNXLINE_BIN` is the path of the `signxline` program |
 | `make desktop-update-test` | Builds two versions and tries updates, see [below](#the-update-test) |
 
 Before a pull request, run the first three checks:
@@ -221,7 +266,8 @@ make desktop-deny
 - To run `cargo` yourself in `src-tauri`, run `make desktop-page` before. The
   page is put into the program when it is compiled.
 
-CI runs all of this in `.github/workflows/desktop.yml`, and the packages, the
+CI runs the test with a server in `.github/workflows/desktop-server.yml`, all the rest in
+`.github/workflows/desktop.yml`, and the packages, the
 start test and the update test on all three platforms. What is in
 `src-tauri/tests` runs on Linux only.
 
@@ -291,8 +337,10 @@ give one to anybody.
 |---|---|
 | `src/` | The page. `App.vue` is the window, `api.ts` calls the Rust side, and `strings.ts` has all texts |
 | `src/document/`, `src/sign/`, `src/save/`, `src/settings/` | The open document with its fields, the signature editor, the dialog for saving, and the seal key |
+| `src/server/` | The connection, sending, and the list of sent documents. `types.ts` has what both sides say to each other |
 | `src-tauri/src/` | The program: `lib.rs` starts it, `commands.rs` has what the page can call, `update.rs` the updates, `settings.rs` and `log.rs` the settings and the log |
 | `src-tauri/src/document.rs`, `save.rs`, `seal_key.rs`, `arrivals.rs` | The open document, the signed copy, the seal key, and files that come from outside |
+| `src-tauri/src/server/` | The login, the requests to the server, and the records of what was sent |
 | `src-tauri/src/worker*.rs` | The worker that reads PDFs, its limits, and how the app talks to it |
 | `src-tauri/installer.nsh` | What the Windows installer does beside Tauri's own steps |
 | `src-tauri/build.rs` | The list of the commands |
@@ -323,8 +371,10 @@ Its test is beside it, as `<name>.test.mjs`.
   found itself, never what the page names.
 - **The content policy in `tauri.conf.json` stays strict.** Nothing is loaded
   from the network, and there is no inline script.
-- **The app makes no request except for its updates,** until Plan 4.6: the check, and
-  the download when the user installs one.
+- **Without a server, the app makes no request except for its updates:** the check, and
+  the download when the user installs one. With one, it asks only that server, and only
+  when the person does something. Every request to it goes through `server/connection.rs`.
+- **No token goes to the page, the log or a file.**
 - **Texts for people are in `src/strings.ts` only.** A test looks for others
   in the `.vue` files.
 - **The log has no path, no file name and nothing from a document.** Name an

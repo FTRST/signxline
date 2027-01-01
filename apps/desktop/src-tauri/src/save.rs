@@ -250,10 +250,7 @@ pub(crate) async fn save_copy_unless(
     let bytes = if let Some(unlock) = unlock {
         unlock_and_seal(workers, &copying, unlock).await?
     } else {
-        // There is one build only, so nothing has to be copied for it.
-        let items = mem::take(&mut copying.items);
-        let images = mem::take(&mut copying.images);
-        build(workers, &copying, items, images, 0).await?.0
+        unsealed(workers, &mut copying).await?
     };
 
     let name = default_name(&copying.name);
@@ -265,31 +262,23 @@ pub(crate) async fn save_copy_unless(
         return Ok(SaveOutcome::Cancelled);
     };
 
-    let path = target.clone();
-    let look = move || {
-        let found = look_at(&path)?;
-        let is_key_file = is_key_file(&path, found.as_ref());
-        Ok::<_, SaveError>((found, is_key_file))
-    };
-    let looked = spawn_blocking(look).await;
-    let (found, is_key_file) = looked.unwrap_or(Err(SaveError::Unwritable))?;
-    // This also closes the file, which Windows may not replace while it is open.
-    if found.is_some_and(|found| copying.is_original(&found)) {
-        return Err(SaveError::IsOriginal);
-    }
-    if is_key_file {
-        return Err(SaveError::IsKeyFile);
-    }
-    let write = move || write_atomically(&target, &bytes, Mode::Normal);
-    let result = spawn_blocking(write).await;
-    // The error isn't kept, because it could name the file.
-    if !matches!(result, Ok(Ok(()))) {
-        return Err(SaveError::Unwritable);
-    }
+    let documents_copy = documents.clone();
+    spawn_blocking(move || write_checked(&documents_copy, &target, &bytes, is_key_file, || false))
+        .await
+        .map_err(|_| SaveError::Unwritable)??;
     copying.mark_saved();
     Ok(SaveOutcome::Saved)
 }
 
+pub(crate) async fn unsealed(
+    workers: &Workers,
+    copying: &mut Copying<'_>,
+) -> Result<Vec<u8>, SaveError> {
+    // There is one build only, so nothing has to be copied for it.
+    let items = mem::take(&mut copying.items);
+    let images = mem::take(&mut copying.images);
+    Ok(build(workers, copying, items, images, 0).await?.0)
+}
 /// Builds a copy with these items and images, which are those of `copying`. `size` is
 /// that of the space for a seal in bytes, and 0 is no seal.
 async fn build(
@@ -503,6 +492,34 @@ pub(crate) fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
 /// group. So with `Mode::Normal` that group can get more than before, and so can
 /// those that a default list of the folder names.
 pub(crate) fn write_atomically(target: &Path, bytes: &[u8], mode: Mode) -> io::Result<()> {
+    stage(target, bytes, mode)?.persist(target)?;
+    Ok(())
+}
+pub(crate) fn write_checked(
+    documents: &Documents,
+    target: &Path,
+    bytes: &[u8],
+    key: impl FnOnce(&Path, Option<&Handle>) -> bool,
+    cancel: impl Fn() -> bool,
+) -> Result<bool, SaveError> {
+    let file = stage(target, bytes, Mode::Normal).map_err(|_| SaveError::Unwritable)?;
+    documents.with_open_files(|original| {
+        let found = look_at(target)?;
+        if found.as_ref().is_some_and(original) {
+            return Err(SaveError::IsOriginal);
+        }
+        if key(target, found.as_ref()) {
+            return Err(SaveError::IsKeyFile);
+        }
+        drop(found);
+        if cancel() {
+            return Ok(false);
+        }
+        file.persist(target).map_err(|_| SaveError::Unwritable)?;
+        Ok(true)
+    })
+}
+fn stage(target: &Path, bytes: &[u8], mode: Mode) -> io::Result<tempfile::NamedTempFile> {
     #[cfg(not(unix))]
     let _ = mode;
     let folder = target.parent().ok_or(ErrorKind::InvalidInput)?;
@@ -537,8 +554,7 @@ pub(crate) fn write_atomically(target: &Path, bytes: &[u8], mode: Mode) -> io::R
         }
     }
     file.as_file().sync_all()?;
-    file.persist(target)?;
-    Ok(())
+    Ok(file)
 }
 
 /// The permission bits of a file, and the group that they are for.
@@ -750,6 +766,28 @@ mod tests {
         let pages = document.text().unwrap();
         let glyphs = pages[0].glyphs.iter();
         glyphs.map(|glyph| glyph.text.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn send_builds_only_the_senders_values_and_keeps_the_mark() {
+        let opened = filled().await;
+        let docs = &opened.documents;
+        let n = id(docs);
+        let entries = serde_json::from_value(serde_json::json!({
+            "subject":"Private", "message":"", "inOrder":true,
+            "signers":[{"name":"Other","email":"a@example.org",
+                "fields":[{"kind":"signature","x":1,"y":1,"page":1}]}]
+        }))
+        .unwrap();
+        docs.edit_entries(n, Some((1, entries))).unwrap();
+        let mut copying = docs.begin_copy(n).unwrap();
+        assert_eq!(copying.items.len(), 1);
+        let bytes = unsealed(&workers(), &mut copying).await.unwrap();
+        drop(copying);
+        let text = text_of(&Document::open(bytes).unwrap());
+        assert!(text.contains("Ada") && !text.contains("Other"));
+        docs.sent((n, 1));
+        opened.assert_not_saved();
     }
 
     fn pixel(image: &PageImage, x: usize, y: usize) -> [u8; 4] {

@@ -557,7 +557,8 @@ pub(crate) async fn export_seal_key<R: Runtime>(app: AppHandle<R>) -> Result<Key
         };
         // As for a copy, and in any spelling of the path.
         let documents = app.state::<Documents>();
-        keys.export_unless(&target, |file| documents.is_open_file(file))?;
+        // Save and download also take the document lock before the key lock.
+        documents.with_open_files(|is_open| keys.export_unless(&target, is_open))?;
         Ok(KeyOutcome::Done)
     })
     .await

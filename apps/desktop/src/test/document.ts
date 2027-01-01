@@ -60,6 +60,7 @@ export function openView(
     fields,
     values: { fields: { ...empty, ...values }, placed },
     unsaved: false,
+    unsavedEntries: false,
     hasSignature: false,
     hasInitials: false,
     ...rest,

@@ -251,6 +251,12 @@ desktop-lint: $(DESKTOP_NPM) $(DESKTOP_PAGE)
 	cd $(DESKTOP)/src-tauri && cargo clippy --all-targets --features update-test -- -D warnings
 	cd $(DESKTOP) && npm run check
 
+# Give the test an absolute path before changing folders.
+.PHONY: desktop-server-test
+desktop-server-test: desktop-page
+	bin="$$SIGNXLINE_BIN"; case "$$bin" in /*|"") ;; *) bin="$$PWD/$$bin" ;; esac; \
+	cd $(DESKTOP)/src-tauri && SIGNXLINE_BIN="$$bin" cargo test --locked --test server -- --ignored
+
 # A test of the licence texts reads the list of the modules. With the feature, the Rust
 # tests show that the log has what `update-test.mjs` looks for.
 desktop-test: $(DESKTOP_NPM) $(DESKTOP_MODULES)

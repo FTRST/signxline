@@ -1,0 +1,74 @@
+name: Desktop and server
+# The desktop app logs in to a real server, sends a document and gets the sealed one. Apart
+# from desktop.yml, so that a change of the server doesn't start its Macs and Windows machines.
+on:
+  pull_request:
+    paths:
+      - apps/desktop/**
+      - apps/signxline/**
+      - apps/signing-ui/**
+      - apps/console/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - Makefile
+      - .github/workflows/desktop-server.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/desktop/**
+      - apps/signxline/**
+      - apps/signing-ui/**
+      - apps/console/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - Makefile
+      - .github/workflows/desktop-server.yml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node apps/desktop/release/check-node.mjs
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+      - run: rustup show
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
+            apps/desktop/src-tauri/target
+          key: desktop-server-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: desktop-server-
+      - run: cd apps/desktop/src-tauri && cargo fetch --locked
+      - run: make signing-ui console
+      - run: cargo build --locked -p signxline --bin signxline
+      - run: xvfb-run -a make desktop-server-test SIGNXLINE_BIN="$PWD/target/debug/signxline"
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
+            apps/desktop/src-tauri/target
+          key: desktop-server-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.lock') }}

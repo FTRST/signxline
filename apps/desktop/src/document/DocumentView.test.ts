@@ -423,6 +423,14 @@ describe("saving", () => {
     expect(commands().slice(3)).toEqual(["save_copy", "document"]);
   });
 
+  test("a copy has everything, also if there are entries for sending", async () => {
+    const view = openView([textField("name")]);
+    answers.document = () => ({ ...view, unsaved: false, unsavedEntries: true });
+    const { message, press } = await mount(view);
+    await press(save);
+    expect(message()).toBe(strings.saved);
+  });
+
   test("what was changed meanwhile stays unsaved", async () => {
     const view = openView([textField("name")]);
     answers.document = () => ({ ...view, unsaved: true });

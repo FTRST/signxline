@@ -12,6 +12,7 @@ mod log;
 mod notice;
 mod save;
 mod seal_key;
+mod server;
 mod settings;
 #[cfg(test)]
 mod test_pdfs;
@@ -49,6 +50,13 @@ pub struct Hooks<R: Runtime> {
     pub worker: WorkerCommand,
     pub deadlines: Deadlines,
     pub dialogs: Arc<dyn Dialogs<R>>,
+}
+
+impl<R: Runtime> Hooks<R> {
+    /// Isolate the test from the system password store and the app's fixed ports.
+    pub fn with_test_server(builder: Builder<R>, callback_port: u16) -> Builder<R> {
+        builder.manage(server::commands::TestServer(callback_port))
+    }
 }
 
 /// Opens the window and returns when the app is closed.
@@ -192,6 +200,24 @@ pub fn configure<R: Runtime>(
             commands::set_signature,
             commands::set_values,
             commands::watch,
+            server::commands::connection,
+            server::commands::connect,
+            server::commands::choose_account,
+            server::commands::cancel_connect,
+            server::commands::disconnect,
+            server::commands::open_console,
+            server::commands::send_entries,
+            server::commands::set_send_entries,
+            server::commands::discard_send_entries,
+            server::commands::send_document,
+            server::commands::cancel_send,
+            server::commands::cancel_download,
+            server::commands::check_send,
+            server::commands::send_draft,
+            server::commands::new_sent_list,
+            server::commands::sent,
+            server::commands::envelope,
+            server::commands::download,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -262,6 +288,7 @@ fn start<R: Runtime>(app: &AppHandle<R>) {
             SettingsStore::without_folder()
         }
     };
+    server::commands::setup(app);
     app.manage(settings);
     app.manage(SealKeys::new(app.path().app_data_dir().ok()));
 }

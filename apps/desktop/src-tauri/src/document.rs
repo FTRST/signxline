@@ -485,6 +485,9 @@ struct Open {
     /// The file's own values.
     first: BTreeMap<String, FieldValue>,
     values: Values,
+    send: crate::server::send::View,
+    /// The highest revision of the entries so far, also of discarded ones.
+    floor: u64,
     unsaved: bool,
     /// How often [`Self::note_change`] was called.
     changes: u64,
@@ -559,6 +562,8 @@ impl Open {
             unclear,
             first,
             values,
+            send: Default::default(),
+            floor: 0,
             unsaved: false,
             changes: 0,
             refused: false,
@@ -620,6 +625,7 @@ struct State {
     initials: Option<Vec<u8>>,
     /// A copy is being written.
     saving: bool,
+    sending: bool,
     /// An update is replacing the app, so no work may begin.
     held: bool,
     /// The person wanted to end the app while there was unsaved work, and the
@@ -642,7 +648,9 @@ impl fmt::Debug for State {
 
 impl State {
     fn is_unsaved(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.unsaved)
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.unsaved || open.send.unsaved)
     }
 
     /// Whether this is the file of the open document, or of one that is being opened.
@@ -652,7 +660,7 @@ impl State {
     }
 
     fn may_close(&self) -> bool {
-        !self.saving && !self.is_unsaved()
+        !self.saving && !self.sending && !self.is_unsaved()
     }
 
     fn check_held(&self) -> Result<(), DocumentError> {
@@ -696,6 +704,7 @@ impl Drop for Opening<'_> {
 impl Copying<'_> {
     /// Whether the copy would replace the original, or a file that is being opened
     /// meanwhile.
+    #[cfg(test)]
     pub(crate) fn is_original(&self, file: &Handle) -> bool {
         let state = self.documents.lock();
         // There is always a document. If not, better no copy than a lost original.
@@ -721,17 +730,120 @@ impl Drop for Copying<'_> {
 }
 
 /// The one document that can be open, and the person's signature and initials.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Documents {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     /// Held while a page is drawn.
-    drawing: tokio::sync::Mutex<()>,
+    drawing: Arc<tokio::sync::Mutex<()>>,
 }
 
+use crate::server::{
+    Error as ServerError,
+    send::{Entries, View as SendView},
+};
+pub(crate) struct Sending<'a>(&'a Documents);
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.lock().sending = false;
+    }
+}
 impl Documents {
+    // A draft can be sent even when there is no open document.
+    pub(crate) fn hold_send(&self) -> Result<Sending<'_>, ServerError> {
+        let mut state = self.lock();
+        if state.held {
+            return Err(ServerError::Updating);
+        }
+        if state.sending {
+            return Err(ServerError::Busy { seconds: None });
+        }
+        state.sending = true;
+        Ok(Sending(self))
+    }
+
+    pub(crate) fn entries(&self, id: u32) -> Result<SendView, ServerError> {
+        self.lock()
+            .open
+            .as_ref()
+            .filter(|o| o.id == id)
+            .map(|o| o.send.clone())
+            .ok_or(ServerError::NoDocument)
+    }
+    pub(crate) fn edit_entries(
+        &self,
+        id: u32,
+        change: Option<(u64, Entries)>,
+    ) -> Result<(), ServerError> {
+        let mut s = self.lock();
+        if s.held {
+            return Err(ServerError::Updating);
+        }
+        if s.sending {
+            return Err(ServerError::Busy { seconds: None });
+        }
+        let o = s
+            .open
+            .as_mut()
+            .filter(|o| o.id == id)
+            .ok_or(ServerError::NoDocument)?;
+        o.send = if let Some((revision, entries)) = change {
+            if revision <= o.floor {
+                return Err(ServerError::Stale);
+            }
+            o.floor = revision;
+            SendView {
+                revision,
+                entries: Some(entries),
+                unsaved: true,
+                sent: false,
+            }
+        } else {
+            // The page goes on from this number, and a lower one is refused.
+            SendView {
+                revision: o.floor,
+                ..SendView::default()
+            }
+        };
+        Ok(())
+    }
+    pub(crate) fn for_send(
+        &self,
+        id: u32,
+        revision: u64,
+    ) -> Result<(Entries, serde_json::Value), ServerError> {
+        let s = self.lock();
+        let o = s
+            .open
+            .as_ref()
+            .filter(|o| o.id == id)
+            .ok_or(ServerError::NoDocument)?;
+        if o.send.revision != revision {
+            return Err(ServerError::Stale);
+        }
+        if o.send.sent {
+            return Err(ServerError::AlreadySent);
+        }
+        let e = o.send.entries.as_ref().ok_or(ServerError::Stale)?;
+        Ok((e.clone(), e.recipients(&o.pages)?))
+    }
+    pub(crate) fn sent(&self, (id, rev): (u32, u64)) {
+        if let Some(o) = self
+            .lock()
+            .open
+            .as_mut()
+            .filter(|o| o.id == id && o.send.revision == rev)
+        {
+            o.send.sent = true;
+            o.send.unsaved = false;
+        }
+    }
+    pub(crate) fn with_open_files<T>(&self, f: impl FnOnce(&dyn Fn(&Handle) -> bool) -> T) -> T {
+        let state = self.lock();
+        f(&|file| state.is_open_file(file))
+    }
+
     /// Each change is made in one step after all checks, so what is in the lock
-    /// is always whole. It is never held while a worker or the disk is waited
-    /// for.
+    /// is always whole. File replacement holds it through the final rename.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -908,6 +1020,7 @@ impl Documents {
     /// Whether this is the file of the open document, or of one that is being opened. For
     /// what is written to a place that the person chose; a copy has
     /// `Copying::is_original`.
+    #[cfg(test)]
     pub(crate) fn is_open_file(&self, file: &Handle) -> bool {
         self.lock().is_open_file(file)
     }
@@ -960,7 +1073,7 @@ impl Documents {
     /// the person doesn't want to end the app after all.
     pub(crate) fn close(&self, force: bool) -> (CloseOutcome, bool) {
         let mut state = self.lock();
-        if state.saving {
+        if state.saving || state.sending {
             state.close_asked &= force;
             return (CloseOutcome::Saving, false);
         }
@@ -1019,6 +1132,7 @@ impl Documents {
             fields: fields.map(|field| ViewField::new(field, open)).collect(),
             values: open.values.clone(),
             unsaved: open.unsaved,
+            unsaved_entries: open.send.unsaved,
             has_signature: state.signature.is_some(),
             has_initials: state.initials.is_some(),
         })
@@ -1083,7 +1197,10 @@ pub(crate) struct View {
     pages: Vec<PageSize>,
     fields: Vec<ViewField>,
     values: Values,
+    /// A copy would have more than the last one.
     unsaved: bool,
+    /// So have the entries for sending, which no copy has.
+    unsaved_entries: bool,
     has_signature: bool,
     has_initials: bool,
 }
@@ -2572,6 +2689,7 @@ pub(crate) mod tests {
                 }],
             },
             "unsaved": true,
+            "unsavedEntries": false,
             "hasSignature": true,
             "hasInitials": false,
         });
@@ -2673,5 +2791,89 @@ pub(crate) mod tests {
         assert!(!shown.contains("115, 101"), "{shown}");
         // It shows the size of the image.
         assert!(shown.contains("signature: Some(14)"), "{shown}");
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::{
+        tests::{form, id, is_unsaved, unsaved},
+        *,
+    };
+    use serde_json::json;
+    fn entries() -> Entries {
+        serde_json::from_value(json!({"signers":[{"name":"A","email":"a@example.org","fields":[{"page":1,"x":1,"y":2,"kind":"signature"}]}],"inOrder":false,"subject":"private","message":""})).unwrap()
+    }
+    #[test]
+    fn marks_and_guard() {
+        let d = unsaved();
+        let n = id(&d);
+        assert_eq!(
+            json!(d.entries(n).unwrap()),
+            json!({"revision":0,"entries":null,"unsaved":false,"sent":false})
+        );
+        d.edit_entries(n, Some((1, entries()))).unwrap();
+        assert!(!format!("{d:?}").contains("private"));
+        let sending = d.hold_send().unwrap();
+        assert!(d.hold_send().is_err());
+        let copy = d.begin_copy(n).unwrap();
+        copy.mark_saved();
+        assert_eq!(d.close(true).0, CloseOutcome::Saving);
+        assert!(d.edit_entries(n, None).is_err());
+        assert!(!d.hold());
+        drop(copy);
+        assert_eq!(d.close(true).0, CloseOutcome::Saving);
+        drop(sending);
+        assert!(is_unsaved(&d) && !d.hold() && !d.may_open().unwrap() && !d.ask_to_close());
+        let view = d.view().unwrap();
+        assert!(!view.unsaved && view.unsaved_entries);
+        assert_eq!(d.close(false).0, CloseOutcome::Unsaved);
+        d.sent((n + 1, 1));
+        d.sent((n, 2));
+        assert!(is_unsaved(&d));
+        d.sent((n, 1));
+        assert!(!is_unsaved(&d));
+        assert!(matches!(d.for_send(n, 1), Err(ServerError::AlreadySent)));
+        assert!(d.edit_entries(n, Some((1, entries()))).is_err());
+        d.edit_entries(n, Some((2, entries()))).unwrap();
+        d.sent((n, 1));
+        assert!(is_unsaved(&d));
+        d.edit_entries(n, None).unwrap();
+        let after = d.entries(n).unwrap();
+        assert!(after.revision == 2 && after.entries.is_none() && !after.unsaved);
+        assert!(d.hold());
+        assert_eq!(
+            d.edit_entries(n, Some((3, entries()))),
+            Err(ServerError::Updating)
+        );
+    }
+    #[test]
+    fn sending_keeps_document_mark() {
+        let d = unsaved();
+        let n = id(&d);
+        d.edit_entries(n, Some((1, entries()))).unwrap();
+        d.sent((n, 1));
+        assert!(is_unsaved(&d) && !d.hold() && !d.may_open().unwrap());
+        assert_eq!(
+            json!(d.entries(n).unwrap()),
+            json!({"revision":1,"entries":entries(),"unsaved":false,"sent":true})
+        );
+    }
+    #[test]
+    fn checked_write_sees_files_opened_during_download() {
+        let d = form();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.pdf");
+        std::fs::write(&target, b"before").unwrap();
+        let write = |key, cancel| save::write_checked(&d, &target, b"after", |_, _| key, || cancel);
+        let opening = d.begin_opening(Handle::from_path(&target).unwrap());
+        assert_eq!(write(false, false), Err(SaveError::IsOriginal));
+        drop(opening);
+        assert_eq!(write(true, false), Err(SaveError::IsKeyFile));
+        assert_eq!(write(false, true), Ok(false));
+        assert_eq!(std::fs::read(&target).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        d.close(true);
+        assert_eq!(write(false, false), Ok(true));
     }
 }

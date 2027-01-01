@@ -77,7 +77,12 @@ fn permission(command: &str) -> String {
 #[test]
 fn capability_is_exactly_the_commands() {
     let commands = commands();
-    let registered = list(&read("src/lib.rs"), "generate_handler![", "commands::", "");
+    let registered = list(
+        &read("src/lib.rs").replace("server::commands::", "commands::"),
+        "generate_handler![",
+        "commands::",
+        "",
+    );
     assert_eq!(registered, commands);
 
     let mut capability = read_json("capabilities/main.json");
@@ -109,22 +114,29 @@ fn there_is_one_capability_file() {
 /// second window, or one without them, could go anywhere.
 #[test]
 fn window_is_built_in_one_place() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut source = String::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        // Left by tools. Without `#[path]`, which is refused below, no module
-        // can be in there.
-        if path.file_name().unwrap().to_string_lossy().starts_with('.') {
-            continue;
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            // Left by tools. Without `#[path]`, which is refused below, no module
+            // can be in there.
+            if path.file_name().unwrap().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            // Not `is_dir`: a link isn't followed, and fails below.
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(path);
+                continue;
+            }
+            assert!(
+                path.extension().is_some_and(|extension| extension == "rs"),
+                "{}",
+                path.display()
+            );
+            source += &fs::read_to_string(path).unwrap();
         }
-        // A folder would have to be searched too.
-        assert!(
-            path.extension().is_some_and(|extension| extension == "rs"),
-            "{}",
-            path.display()
-        );
-        source += &fs::read_to_string(path).unwrap();
     }
 
     // Also finds `WebviewWindowBuilder`.
@@ -420,6 +432,31 @@ impl TestApp {
     fn assert_allowed(&self, command: &str) {
         let result = self.call(command, args(command));
         match command {
+            "connection"
+            | "connect"
+            | "choose_account"
+            | "cancel_connect"
+            | "disconnect"
+            | "open_console"
+            | "send_entries"
+            | "set_send_entries"
+            | "discard_send_entries"
+            | "send_document"
+            | "cancel_send"
+            | "cancel_download"
+            | "check_send"
+            | "send_draft"
+            | "new_sent_list"
+            | "sent"
+            | "envelope"
+            | "download" => {
+                if let Err(e) = result {
+                    assert!(
+                        serde_json::from_str::<Value>(&e).is_ok_and(|v| v["kind"].is_string()),
+                        "{command}: {e}"
+                    )
+                }
+            }
             // Their own answer in a build without an updater.
             "check_for_update" | "install_update" => {
                 assert_eq!(result, Err(r#"{"kind":"other"}"#.to_owned()), "{command}");
@@ -458,6 +495,17 @@ fn call(
 /// list: a document is open once `open_document` was called.
 fn args(command: &str) -> Value {
     match command {
+        "connect" => json!({"server":"invalid","key":"invalid"}),
+        "choose_account" | "check_send" | "send_draft" | "envelope" | "download" => {
+            json!({"id":"../invalid"})
+        }
+        "sent" => json!({"start":0}),
+        "disconnect" => json!({"forgetSent":false}),
+        "send_document" => json!({"document":0,"revision":1,"anyway":false}),
+        "send_entries" | "discard_send_entries" => json!({"document":0}),
+        "set_send_entries" => {
+            json!({"document":0,"revision":1,"entries":{"signers":[],"subject":"","message":"","inOrder":false}})
+        }
         "close_document" => json!({ "force": false }),
         "import_seal_key" => json!({ "filePassword": "", "passphrase": "0123456789" }),
         "make_seal_key" => json!({ "name": "A Test", "email": null, "passphrase": "0123456789" }),
@@ -1192,4 +1240,40 @@ fn there_is_no_updater_without_a_key() {
     app.app.add_capability(capability).unwrap();
     let error = app.call("plugin:updater|check", args).unwrap_err();
     assert_eq!(error, "plugin updater not found");
+}
+
+#[test]
+fn server_commands_keep_the_login_private_and_limit_ids() {
+    let app = TestApp::start();
+    let data = app.config_dir.parent().unwrap().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let id = "fbc84300-17ba-42cb-b148-3c6e40134b25";
+    let login = "fd31a6f5-b7b5-4f30-b910-c06244831c58";
+    let record = json!({"id":login,"account":id,"server":"https://example.org","key":id,"account_name":"Account","name":"Person","email":"private","needs_login_on_restart":true});
+    fs::write(data.join("connection.json"), record.to_string()).unwrap();
+    let answer = app.call("connection", json!({})).unwrap();
+    assert_eq!(answer["current"]["accountId"], id);
+    assert!(!answer.to_string().contains(login));
+    app.call("open_console", json!({"url":"https://other.org"}))
+        .unwrap();
+    assert_eq!(
+        *app.opened.lock().unwrap(),
+        ["https://example.org/console/"]
+    );
+    for command in ["envelope", "download", "check_send", "send_draft"] {
+        for bad in ["../other", id] {
+            assert_eq!(
+                app.call(command, json!({"id":bad})),
+                Err(json!({"kind":"notAllowed"}).to_string())
+            );
+        }
+    }
+    let rows:Vec<_>=["sent","unknown","draft"].into_iter().map(|state|json!({"id":signxline_core::EnvelopeId::new(),"account":id,"server":"https://example.org","at":"2026-12-31T00:00:00Z","state":state})).collect();
+    let path = data.join("sent.json");
+    fs::write(&path, json!(rows).to_string()).unwrap();
+    app.call("disconnect", json!({"forgetSent":true})).unwrap();
+    let kept: Vec<Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0]["state"], "unknown");
+    assert_eq!(kept[1]["state"], "draft");
 }
