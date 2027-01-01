@@ -228,3 +228,24 @@ it.each([[true, "activate"], [false, "Membership opened."]])("says what opening 
   await click("Open again");
   await vi.waitFor(() => expect(root.textContent).toContain(text));
 });
+
+it("gives a group its brands, and says nothing of them without any", async () => {
+  await mount();
+  const withBrands = { ...directory, brands: [{ id: "n", name: "North brand" }, { id: "o", name: "Open brand" }],
+    groups: [{ ...directory.groups[0], brands: ["n"] }] };
+  fetch.mockResolvedValueOnce(Response.json(withBrands));
+  await click("Groups");
+  await vi.waitFor(() => expect(root.textContent).toContain("Edit North"));
+  await click("Edit North");
+  const boxes = Array.from(root.querySelectorAll<HTMLInputElement>("input[type=checkbox]"));
+  expect(boxes.map(b => b.checked)).toEqual([true, false]);
+  boxes[1].click();
+  await nextTick();
+  fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await click("Save group");
+  await vi.waitFor(() => expect(root.textContent).toContain("Group saved."));
+  const saved = fetch.mock.calls.find(([, init]) => init.method === "PATCH")!;
+  expect(JSON.parse(saved[1].body)).toEqual({ name: "North", profile: null, brands: ["n", "o"] });
+  await click("Edit North");
+  expect(root.textContent).not.toContain("Brands");
+});

@@ -25,6 +25,7 @@ const parts = ["People", "Groups", "Shared access"];
 const part = computed(() => settings.value.part ?? "People");
 const groups = ref<Group[]>([]);
 const profiles = ref<Profile[]>([]);
+const brands = ref<{ id: string; name: string }[]>([]);
 const members = ref<Member[]>([]);
 const grants = ref<Grant[]>([]);
 const offset = ref(0);
@@ -67,6 +68,7 @@ async function load() {
     const data = await (await request("groups")).json();
     groups.value = data.groups;
     profiles.value = data.profiles;
+    brands.value = data.brands ?? [];
   }
   if (part.value !== "Groups") {
     const path = part.value === "People" ? "members?" + new URLSearchParams(filter.value) + "&" : "grants?";
@@ -119,7 +121,7 @@ onMounted(async () => {
       <template v-if="version">
         <People v-if="part === 'People'" :key="version" :rows="members" :groups :profiles :save :mail :filter
           @search="show(part, 0, $event)" />
-        <Groups v-else-if="part === 'Groups'" :key="version" :groups :profiles :save />
+        <Groups v-else-if="part === 'Groups'" :key="version" :groups :profiles :brands :save />
         <SharedAccess v-else :rows="grants" :save />
         <template v-if="part !== 'Groups'">
           <p>{{ total }} in total</p>

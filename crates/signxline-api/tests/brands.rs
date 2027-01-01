@@ -18,6 +18,7 @@ on_both_databases! {
     bad_colours_and_addresses,
     resource_files_are_refused_by_name,
     a_sender_reads_only,
+    brands_of_a_group,
     settings_off_refuse_writes,
     ids_of_another_account,
     xml_and_email_content_are_refused,
@@ -204,7 +205,6 @@ async fn resource_files_are_refused_by_name() {
             "/brands/x/resources",
         ),
         ("BrandExport_GetBrandExportFile", "/brands/x/file"),
-        ("Brands_GetGroupBrands", "/groups/1/brands"),
     ] {
         let (_, _, v) = e
             .call(op, Method::GET, &account_path(e.a.id, p), Some(&t), None)
@@ -604,4 +604,162 @@ async fn composite_brand_order() {
         json!([{"sequence":"3","envelope":{"brandId":a,"brandLock":"true"}}]);
     let p = draft(&e, inline).await;
     assert_eq!(read_brand(&e, &p).await, a);
+}
+
+async fn group_id(e: &Env, query: &str) -> String {
+    let path = format!("/groups?group_type={query}");
+    let v = request(e, "Groups_GetGroups", Method::GET, &path, Value::Null, 200).await;
+    v["groups"][0]["groupId"].as_str().unwrap().to_owned()
+}
+async fn brands_of_a_group() {
+    let e = env().await;
+    let open = create(&e, "Open").await;
+    let north = create(&e, "North").await;
+    let new = json!({"groups":[{"groupName":"Team"}]});
+    request(&e, "Groups_PostGroups", Method::POST, "/groups", new, 201).await;
+    let team = group_id(&e, "customGroup").await;
+    let admins = group_id(&e, "adminGroup").await;
+    let change = async |method: Method, group: &str, brands: Value, status: u16| {
+        let op = if method == Method::PUT {
+            "Brands_PutGroupBrands"
+        } else {
+            "Brands_DeleteGroupBrands"
+        };
+        let path = format!("/groups/{group}/brands");
+        request(&e, op, method, &path, json!({"brands":brands}), status).await
+    };
+    let one = |id: &str| json!([{"brandId":id}]);
+    let as_sender = async |op: &str, method: Method, path: &str, body: Value| {
+        let t = e.token_a(&e.sender_a).await;
+        let path = account_path(e.a.id, path);
+        let (status, _, v) = e.call(op, method, &path, Some(&t), Some(&body)).await;
+        (status.as_u16(), v)
+    };
+    let send = async |id: &str| {
+        let body = json!({"status":"created","brandId":id});
+        as_sender("Envelopes_PostEnvelopes", Method::POST, "/envelopes", body).await
+    };
+    // Without a group it is for everybody.
+    assert_eq!(send(&north).await.0, 201);
+
+    // Twice is no error, and the answer has all brands of the group.
+    for _ in 0..2 {
+        let v = change(Method::PUT, &team, one(&north), 200).await;
+        assert_eq!(v["brandOptions"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["brandOptions"][0]["brandId"], north);
+    }
+    let path = format!("/groups/{team}/brands");
+    let v = request(
+        &e,
+        "Brands_GetGroupBrands",
+        Method::GET,
+        &path,
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(v["brandOptions"][0]["brandName"], "North");
+    let (status, _) = as_sender(
+        "Brands_PutGroupBrands",
+        Method::PUT,
+        &path,
+        json!({"brands":one(&open)}),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // The same answer as for a brand that doesn't exist, when created and when changed.
+    let (status, v) = send(&north).await;
+    assert_eq!(
+        (status, &v["errorCode"]),
+        (400, &json!("INVALID_REQUEST_PARAMETER"))
+    );
+    let (_, mine) = send(&open).await;
+    let mine = format!("/envelopes/{}", mine["envelopeId"].as_str().unwrap());
+    let edit = async |body: Value| {
+        as_sender("Envelopes_PutEnvelope", Method::PUT, &mine, body)
+            .await
+            .0
+    };
+    assert_eq!(edit(json!({"brandId":north})).await, 400);
+    // An admin isn't in the group either, until their own group has the brand.
+    let body = json!({"status":"created","brandId":north});
+    request(
+        &e,
+        "Envelopes_PostEnvelopes",
+        Method::POST,
+        "/envelopes",
+        body.clone(),
+        400,
+    )
+    .await;
+    change(Method::PUT, &admins, one(&north), 200).await;
+    request(
+        &e,
+        "Envelopes_PostEnvelopes",
+        Method::POST,
+        "/envelopes",
+        body,
+        201,
+    )
+    .await;
+    assert_eq!(send(&north).await.0, 400);
+
+    // A member may, and a draft keeps the brand when they leave, also when it's locked.
+    let users = json!({"users":[{"userId":e.sender_a.id}]});
+    let members = format!("/groups/{team}/users");
+    request(
+        &e,
+        "Groups_PutGroupUsers",
+        Method::PUT,
+        &members,
+        users.clone(),
+        200,
+    )
+    .await;
+    assert_eq!(edit(json!({"brandId":north})).await, 200);
+    request(
+        &e,
+        "Groups_DeleteGroupUsers",
+        Method::DELETE,
+        &members,
+        users,
+        200,
+    )
+    .await;
+    assert_eq!(edit(json!({"brandId":north,"brandLock":"true"})).await, 200);
+    assert_eq!(read_brand(&e, &mine).await, north);
+
+    // A default brand is for everybody, and so is one that no group has any more.
+    put(&e, &north, json!({"isSigningDefault":"true"})).await;
+    assert_eq!(send(&north).await.0, 201);
+    put(&e, &north, json!({"isSigningDefault":"false"})).await;
+    assert_eq!(send(&north).await.0, 400);
+    for group in [&team, &admins] {
+        let v = change(Method::DELETE, group, one(&north), 200).await;
+        assert_eq!(v["brandOptions"], json!([]));
+    }
+    assert_eq!(send(&north).await.0, 201);
+
+    // All or nothing.
+    let none = "00000000-0000-4000-8000-000000000000";
+    change(
+        Method::PUT,
+        &team,
+        json!([{"brandId":open},{"brandId":none}]),
+        404,
+    )
+    .await;
+    change(Method::PUT, "999999", one(&open), 404).await;
+    change(Method::PUT, "x", one(&open), 400).await;
+    let v = request(
+        &e,
+        "Brands_GetGroupBrands",
+        Method::GET,
+        &path,
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(v["brandOptions"], json!([]));
 }

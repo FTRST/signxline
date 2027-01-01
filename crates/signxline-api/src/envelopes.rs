@@ -1543,7 +1543,13 @@ async fn write_rows(
         }
     }
     if let Some(id) = envelope.brand {
-        crate::brands::validate(tx, account, id).await?;
+        // A template's brand comes along for whoever may use the template.
+        let brought = new.used.as_ref().map_or(&[][..], |u| &u.brands);
+        if brought.iter().any(|t| t.0 == Some(id)) {
+            crate::brands::validate(tx, account, id).await?;
+        } else {
+            crate::brands::may_choose(tx, account, viewer.owner, id).await?;
+        }
     } else if new.template.is_none() {
         envelope.brand = tx
             .brand_defaults(account)

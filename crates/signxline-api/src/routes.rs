@@ -1648,9 +1648,9 @@ fn handler_for(
         Operation::BrandResourcesGetBrandResourcesList => get(unsupported).layer(small),
         Operation::BrandResourcesGetBrandResources => get(unsupported).layer(small),
         Operation::BrandResourcesPutBrandResources => put(unsupported).layer(small),
-        Operation::BrandsGetGroupBrands => get(unsupported).layer(small),
-        Operation::BrandsPutGroupBrands => put(unsupported).layer(small),
-        Operation::BrandsDeleteGroupBrands => delete(unsupported).layer(small),
+        Operation::BrandsGetGroupBrands => get(crate::brands::handle).layer(small),
+        Operation::BrandsPutGroupBrands => put(crate::brands::handle).layer(small),
+        Operation::BrandsDeleteGroupBrands => delete(crate::brands::handle).layer(small),
         Operation::AccountIdentityVerificationGetAccountIdentityVerification => {
             get(crate::phone::list).layer(small)
         }

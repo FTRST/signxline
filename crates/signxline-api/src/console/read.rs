@@ -265,10 +265,13 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let mut brands = Vec::new();
     let mut brand = None;
     if rights.contains(&"messages") {
+        let closed = crate::brands::closed(ctx.tx, row.account_id, writer.viewer.owner).await?;
         for b in ctx.tx.brands(row.account_id).await.map_err(store_error)? {
             let choice = serde_json::json!({"id":b.id,"name":b.name});
             if Some(b.id) == row.brand {
                 brand = Some(choice.clone());
+            } else if closed.contains(&b.id) {
+                continue;
             }
             brands.push(choice);
         }
