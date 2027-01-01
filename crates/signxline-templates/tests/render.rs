@@ -763,6 +763,35 @@ fn a_merged_cell_spans_its_columns() {
 }
 
 #[test]
+fn a_merged_cell_is_tagged_with_its_span() {
+    // A screen reader learns from the tag which columns a merged cell covers.
+    let table = Table {
+        content: vec![
+            TableRow {
+                content: vec![cell(vec![para("A")], true), cell(vec![para("B")], true)],
+            },
+            TableRow {
+                content: vec![spanning(vec![para("x")], 2)],
+            },
+        ],
+    };
+    let done = render(&sized(10., vec![table]), &fonts(), DATE).unwrap();
+    let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+    let spans: Vec<i64> = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter_map(|d| d.get(b"A").ok())
+        .flat_map(|a| match a {
+            lopdf::Object::Array(list) => list.clone(),
+            other => vec![other.clone()],
+        })
+        .filter_map(|a| a.as_dict().ok()?.get(b"ColSpan").ok()?.as_i64().ok())
+        .collect();
+    assert_eq!(spans, vec![2]);
+}
+
+#[test]
 fn merged_cells_must_fill_the_grid() {
     let fonts = fonts();
     let two = TableRow {

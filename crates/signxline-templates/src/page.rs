@@ -505,18 +505,29 @@ impl<'a> Layout<'a> {
             // A merged cell has no rule inside it.
             let row_edges: Vec<f32> = at_columns.iter().map(|&c| edges[c]).collect();
             for (column, (cell, e)) in content.iter().zip(row_edges.windows(2)).enumerate() {
+                // A merged cell tells a screen reader how many columns it takes.
+                let span = |c: &crate::Cell| {
+                    std::num::NonZeroU32::new(u32::from(c.colspan)).filter(|n| n.get() != 1)
+                };
                 let (group, content, header) = match cell {
-                    TableHeader { content, .. } => (
+                    TableHeader { content, attrs } => (
                         // Below the header rows, one at the start names its row.
-                        TagGroup::new(Tag::TH(if head || column > 0 {
-                            TableHeaderScope::Column
-                        } else {
-                            TableHeaderScope::Row
-                        })),
+                        TagGroup::new(
+                            Tag::TH(if head || column > 0 {
+                                TableHeaderScope::Column
+                            } else {
+                                TableHeaderScope::Row
+                            })
+                            .with_col_span(span(attrs)),
+                        ),
                         content,
                         true,
                     ),
-                    TableCell { content, .. } => (TagGroup::new(Tag::TD), content, false),
+                    TableCell { content, attrs } => (
+                        TagGroup::new(Tag::TD.with_col_span(span(attrs))),
+                        content,
+                        false,
+                    ),
                     _ => return Err(Invalid),
                 };
                 let tag = self.node(tr, group);

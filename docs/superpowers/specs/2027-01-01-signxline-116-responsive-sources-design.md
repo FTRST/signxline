@@ -158,6 +158,9 @@ a picture the sender meant to show.
   model, the PDF layout (a merged cell has no rule inside it), `html()`,
   the reflowed tree and the signing app. `rowspan` other than 1 is still
   refused until its layout is built.
+- The PDF's structure tags carry the span too: a merged `TD`/`TH` has the
+  table attribute `ColSpan` (and `RowSpan` once that is built), as PDF/UA
+  asks, so a screen reader doesn't misplace the columns after it.
 - The model: `Cell` gains `colspan` and `rowspan` (default 1, left out of
   the stored JSON when 1, and `null` read as 1 as the template format
   allows), and `colwidth` becomes one width per spanned column, as the
