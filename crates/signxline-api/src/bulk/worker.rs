@@ -3,7 +3,7 @@ use super::*;
 use crate::jobs::JobFailure;
 use crate::write::{Target, WriteError, Writer, audit_effect, audit_rows, write_audit_rows};
 use signxline_core::{BlobId, PageId, RecipientIdGuid, TabId};
-use signxline_store::{BlobMeta, BulkCopy, Held, RightsLock, TabOrigin, Viewer};
+use signxline_store::{BlobMeta, BulkCopy, GroupPlace, Held, RightsLock, TabOrigin, Viewer};
 use std::collections::{BTreeMap, HashMap};
 
 pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(), JobFailure> {
@@ -182,6 +182,9 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         let copy: ListCopy =
             serde_json::from_str(&row.copy).map_err(|e| ApiError::internal("bulk copy", &e))?;
         overlay(&mut rows, child, &copy)?;
+        for person in &mut rows.fresh.recipients {
+            crate::signing_groups::resolve(&mut *tx, state, owner.account, person, true).await?;
+        }
         let q = crate::limits::limits(&mut *tx, state, owner.account).await?;
         if q.envelopes_per_month.is_some() || q.recipients_per_day.is_some() {
             let (sent, recipients) = tx
@@ -253,11 +256,6 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
 
 fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<(), ApiError> {
     crate::phone::reject_bulk(&rows.fresh.recipients)?;
-    if rows.fresh.recipients.iter().any(|r| r.group.is_some()) {
-        return Err(ApiError::NotImplementedInThisRelease {
-            field: "signingGroupId",
-        });
-    }
     let ids = map_copy(rows, copy)?;
     let f = &mut rows.fresh;
     if let Some(s) = &copy.email_subject {
@@ -294,6 +292,10 @@ fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<()
         }
         row.name = person.name.clone();
         row.email = person.email.clone();
+        row.group = person.group().map(|id| GroupPlace {
+            id,
+            ..Default::default()
+        });
         for value in &person.tabs {
             let text = TabKind::Tab(TabType::Text);
             for t in &mut rows.tabs {

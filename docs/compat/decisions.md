@@ -4103,7 +4103,12 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   also in a template and in `templateRoles`. `name` defaults to the group's and
   `email` must be empty. Any one member signs for all.
 - **Refused with a group:** `clientUserId`, signing in person, conditional
-  recipients, bulk copies, and the same group twice in one routing order.
+  recipients, and the same group twice in one routing order.
+- **In bulk:** a copy of a bulk list names either a person or a group for a role
+  (`signingGroupId`, which the contract has there), whichever of them the draft has.
+  For a group, `email` must be empty and `name` defaults to the group's. Test and send
+  refuse a group that is unknown or has no members. If that happens after the send,
+  only the copies with that group fail.
 - An account has at most 50 groups of 50 members. Admins change them, and every
   member can use them. Members need no signxline account. While
   `allowSigningGroups` is off, new uses are refused and envelopes that are out

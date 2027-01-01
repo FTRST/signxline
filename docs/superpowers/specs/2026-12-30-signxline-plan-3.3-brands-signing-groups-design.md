@@ -159,7 +159,7 @@ doc). `email` must be empty or missing.
 
 - With `clientUserId` it is an error (doc). So there is no recipient view for a group.
 - An access code is allowed; all members use the same one.
-- Refused with it: an in-person signer (doc), a conditional recipient, bulk copies, and
+- Refused with it: an in-person signer (doc), a conditional recipient, bulk copies (allowed since #132, see D-0335), and
   naming the same group twice in one routing order.
 - An unknown group, one of another account, and an empty group at sending are errors that
   name the field.
