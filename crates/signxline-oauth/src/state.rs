@@ -48,7 +48,7 @@ impl Default for LimitsConfig {
             login_per_minute: 10,
             token_per_minute: 60,
             access_code_per_minute: 10,
-            login_page_per_minute: 30,
+            login_page_per_minute: 60,
         }
     }
 }

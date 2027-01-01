@@ -701,10 +701,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   §4.1.2.1); RFC 6749 names none for its token endpoint.
   The sign-in pages that store a pending request before anyone has signed
   in, `GET /oauth/auth` and `GET /console/login`, take from one more bucket
-  per client address, `login_page_per_minute` (30), checked before anything
+  per client address, `login_page_per_minute` (60), checked before anything
   is read or stored (#107). It is a setting of its own because a browser
   opens these pages more often than it posts a password: a reload, or a
-  live session that goes straight on, counts as well.
+  live session that goes straight on, counts as well. The default is 60,
+  not the 10 of a sign-in, because a whole office often shares one
+  address; 60 still bounds the rows (maintainer, #107).
 - **Rationale:** No shared store is needed in sub-project 1. Several API
   processes multiply the limit by their number, which the operations guide
   says.
@@ -3169,7 +3171,7 @@ explicit opt-out.
 
 - **Basis:** The published operations give the caller a URL. Lifetime,
   isolation and the following return extensions are signxline choices.
-- **Status:** Built in Plan 2.3.
+- **Status:** Built in Plan 2.3. The frame fallback without a header secret recorded for #107.
 - **Decision:** All four operations issue a one-use ticket valid for ten
   minutes. A link scanner can spend it. Visits last 30 minutes without a
   change and at most two hours. Recheck the issuer and integration key.
@@ -3184,10 +3186,18 @@ explicit opt-out.
   query parts and fragment. Account returns use the supplied address
   unchanged, automatically on leaving a draft or explicitly from list and
   document starts. Revocation stops locally.
+  A framed view whose browser keeps no cookie for the console's site in
+  another site's frame (some Safari versions) explains how to open the
+  view in a tab of its own and offers it. Unlike the signing page
+  (D-0155), the view never gets its secret in a response for the page to
+  send as a header: a signing secret opens one person's signing session,
+  but a sending view's secret can send envelopes, so it stays in an
+  HttpOnly cookie out of reach of scripts (#107, agreed by the maintainer
+  2027-01-01).
 - **Rationale:** Browser history could lead elsewhere. The application must
   authenticate callbacks and verify the actual outcome through REST.
-- **Sources:** D-0236, the published view operations above and sending
-  console design §5.
+- **Sources:** D-0236, D-0155, the published view operations above and
+  sending console design §5.
 
 ## D-0238: One layout for keyboard and touch
 

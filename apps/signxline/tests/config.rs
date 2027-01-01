@@ -1005,7 +1005,7 @@ fn console_retention_and_page_limit_load() {
         assert_eq!(load().unwrap().console.access_retention_days, 90);
         let defaults = Config::default();
         assert_eq!(defaults.console.access_retention_days, 365);
-        assert_eq!(defaults.limits.login_page_per_minute, 30);
+        assert_eq!(defaults.limits.login_page_per_minute, 60);
         Ok(())
     });
     for (days, ok) in [(0, false), (1, true), (3650, true), (3651, false)] {

@@ -510,7 +510,7 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   `limits.token_per_minute` (default 60) limits the token address per
   integration key, per account and per client address;
   `limits.access_code_per_minute` (default 10) limits the access codes of
-  signers per client address; `limits.login_page_per_minute` (default 30)
+  signers per client address; `limits.login_page_per_minute` (default 60)
   limits the sign-in pages that store a pending request (`GET /oauth/auth`
   and `GET /console/login`, in one bucket) per client address. The buckets live in
   each process, so a deployment with several API processes allows that

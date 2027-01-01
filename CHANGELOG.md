@@ -26,6 +26,12 @@ that a key is for an account's members only, or that a brand is for some groups 
   the command line work as before.
 - A brand can be given to user groups, in the API and the console. Then only their members
   can choose it. Brands without a group stay open to everybody.
+- `limits.login_page_per_minute` (default 60) limits how often one client address opens
+  the sign-in pages (`GET /oauth/auth` and `GET /console/login`). Each opening stores a
+  row before anyone has signed in.
+- `console.access_retention_days` (default 365) sets how long the console's record of who
+  did what is kept. **Until now it was kept for ever; the hourly cleanup now deletes rows
+  older than this.** Set a higher value (up to 3650) before upgrading to keep more.
 - The API's envelope list can be limited to one sender (`user_id`, `user_filter=sender`,
   or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
   refused; before, all of these were ignored.
