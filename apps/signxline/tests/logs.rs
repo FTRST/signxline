@@ -341,6 +341,7 @@ async fn full_flow_logs_no_secret() {
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now,
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();

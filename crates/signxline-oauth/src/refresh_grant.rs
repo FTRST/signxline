@@ -163,14 +163,17 @@ async fn rotate(
         .is_some_and(|u| u.status == UserStatus::Active);
     let key = tx.get_integration_key(client).await?;
     let key = key.filter(|k| !k.disabled);
-    let failure = if !active {
-        Some("user not active")
-    } else if key.is_none() {
-        Some("integration key gone")
-    } else if !key.is_some_and(|k| scopes_allowed(&old.scopes, &k.allowed_scopes)) {
-        Some("scope no longer allowed for the integration key")
-    } else {
-        None
+    let mut memberships = Vec::new();
+    let failure = match &key {
+        _ if !active => Some("user not active"),
+        None => Some("integration key gone"),
+        Some(k) if !scopes_allowed(&old.scopes, &k.allowed_scopes) => {
+            Some("scope no longer allowed for the integration key")
+        }
+        Some(k) => {
+            memberships = crate::reach::within(k, tx.memberships_for_user(old.user_id).await?);
+            (k.members_only && memberships.is_empty()).then_some(crate::reach::NOT_A_MEMBER)
+        }
     };
     if let Some(reason) = failure {
         tx.commit().await?;
@@ -182,7 +185,6 @@ async fn rotate(
     } else {
         old.expires_at
     };
-    let memberships = tx.memberships_for_user(old.user_id).await?;
     tx.insert_refresh_token(&RefreshToken {
         token_hash: random::hash(x.next.expose()),
         family_id: old.family_id,

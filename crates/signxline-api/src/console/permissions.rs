@@ -93,7 +93,7 @@ impl Entry {
             self.target(id)?
         }
         self.require(match op {
-            Members(_) | Brands(_) | Desktop => {
+            Members(_) | Brands(_) | Keys(_) | Desktop => {
                 return if self == Self::Normal {
                     Ok(())
                 } else {

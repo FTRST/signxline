@@ -113,7 +113,11 @@ pub async fn with_default_disclosure(
         config,
     });
     let peer: SocketAddr = ([192, 0, 2, 7], 4711).into();
-    let token = env.token_a(&env.admin_a).await;
+    // A schema from before today's has no place for today's keys.
+    let token = match rest::BEFORE_SMS.try_with(|_| ()) {
+        Ok(()) => String::new(),
+        Err(_) => env.token_a(&env.admin_a).await,
+    };
     Signing {
         http: router(state.clone()).layer(MockConnectInfo(peer)),
         env,

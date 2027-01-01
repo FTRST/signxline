@@ -7,7 +7,7 @@ use super::{
 use signxline_store::IntegrationKey;
 
 /// Where the desktop app listens for the end of a login. It tries them in turn.
-const CALLBACKS: [&str; 3] = [
+pub(super) const CALLBACKS: [&str; 3] = [
     "http://127.0.0.1:47811/callback",
     "http://127.0.0.1:47812/callback",
     "http://127.0.0.1:47813/callback",

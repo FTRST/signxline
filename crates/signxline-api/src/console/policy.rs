@@ -40,6 +40,7 @@ impl Entry {
 pub(super) enum Operation {
     Members(super::members::Action),
     Brands(super::brands::Action),
+    Keys(super::keys::Action),
     Upload(Option<EnvelopeId>),
     Create,
     Save(super::read::Id),
@@ -67,7 +68,7 @@ impl Operation {
         use crate::access::Need;
         use signxline_core::rights::Right;
         match self {
-            Self::Members(_) | Self::Brands(_) => Need::Right(Right::Admin),
+            Self::Members(_) | Self::Brands(_) | Self::Keys(_) => Need::Right(Right::Admin),
             Self::Upload(_) => Need::Right(Right::Upload),
             Self::Create
             | Self::Save(_)
@@ -102,6 +103,7 @@ impl Operation {
         match self {
             Self::Members(action) => action.writes(),
             Self::Brands(action) => action.writes(),
+            Self::Keys(action) => action.writes(),
             Self::Upload(_)
             | Self::Create
             | Self::Save(_)
@@ -135,6 +137,7 @@ impl Operation {
         match self {
             Self::Members(_) => "members",
             Self::Brands(_) => "brands",
+            Self::Keys(_) => "keys",
             Self::Upload(_) => "upload",
             Self::Create => "create",
             Self::Save(_) => "save",

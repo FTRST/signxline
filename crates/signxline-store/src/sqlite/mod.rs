@@ -230,6 +230,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "shared_calls",
         sql: include_str!("../../migrations/sqlite/0034_shared_calls.sql"),
     },
+    Migration {
+        version: 35,
+        name: "members_only_keys",
+        sql: include_str!("../../migrations/sqlite/0035_members_only_keys.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -839,7 +844,7 @@ fn blob_row(r: &SqliteRow) -> Result<BlobMeta, StoreError> {
 const USER_COLUMNS: &str = "id, email, name, password_hash, status, created_at";
 
 const INTEGRATION_KEY_COLUMNS: &str =
-    "id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled";
+    "id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled, members_only";
 
 const SIGNING_KEY_COLUMNS: &str =
     "kid, purpose, alg, private_key, public_key, created_at, retired_at";
@@ -888,6 +893,7 @@ fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
         allowed_scopes: json(&r.try_get::<String, _>("allowed_scopes")?)?,
         created_at: from_millis(r.try_get("created_at")?)?,
         disabled: r.try_get("disabled")?,
+        members_only: r.try_get("members_only")?,
     })
 }
 
@@ -2191,8 +2197,8 @@ impl Tx for SqliteTx {
 
     async fn insert_integration_key(&mut self, k: &IntegrationKey) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled, members_only)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(k.id.to_string())
         .bind(k.account_id.to_string())
@@ -2201,6 +2207,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&k.allowed_scopes))
         .bind(millis(k.created_at))
         .bind(k.disabled)
+        .bind(k.members_only)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -2230,6 +2237,22 @@ impl Tx for SqliteTx {
              WHERE account_id = ? AND disabled = 0 AND NOT EXISTS
                  (SELECT 1 FROM integration_key_secret s WHERE s.integration_key_id = k.id)
              ORDER BY created_at, id"
+        )))
+        .bind(account.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(integration_key_row)
+        .collect()
+    }
+
+    async fn account_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTEGRATION_KEY_COLUMNS} FROM integration_key
+             WHERE account_id = ? ORDER BY created_at, id"
         )))
         .bind(account.to_string())
         .fetch_all(&mut *self.tx)
@@ -2311,6 +2334,28 @@ impl Tx for SqliteTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn client_secrets(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Vec<(Uuid, OffsetDateTime)>, StoreError> {
+        sqlx::query(
+            "SELECT id, created_at FROM integration_key_secret
+             WHERE integration_key_id = ?
+             ORDER BY created_at, id",
+        )
+        .bind(key.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                id(&r.try_get::<String, _>("id")?)?,
+                from_millis(r.try_get("created_at")?)?,
+            ))
+        })
+        .collect()
     }
 
     async fn client_secret_hashes(

@@ -4407,6 +4407,24 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   process, an estimate with several. The counts of `/metrics/accounts` stay those of
   each process.
 
+## D-0368: Keys made by an account's admin
+
+- **Basis:** Our choice. With open sign-up anybody can be the admin of an account.
+- **Decision:** Admins make, list and delete keys of their account in the console. Such a
+  key works only for members of that account, and a token from it opens only that
+  account, also for somebody who belongs to several. `/oauth/userinfo` then names only
+  that one, as the default. Keys that the operator makes work for every user, as before.
+- To the JWT grant a user who isn't a member is unknown: `invalid_grant`, as for an ID
+  that doesn't exist. Otherwise a key's owner could ask who has a user here.
+- Until the server knows that the browser belongs to a member, it doesn't send it to an
+  address of such a key: a wrong authorization request and a logout without a member's session
+  end on a page of the server. RFC 6749 would redirect the first. RFC 9700 (4.11.2) warns of
+  such redirects.
+- Deleting a key also ends the access tokens given out, on the next request, and so does
+  leaving the account for that person. Those of a
+  key that the operator disables still run out by themselves.
+- Admins can't change or delete the operator's keys: other accounts may depend on them.
+
 ## D-0440: Original agreements and the sender's notice
 
 - **Basis:** [Plan 4.4](../superpowers/specs/2026-12-30-signxline-plan-4.4-starter-library-design.md)

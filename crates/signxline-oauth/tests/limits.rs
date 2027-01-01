@@ -178,6 +178,7 @@ async fn add_key(e: &Env, account: AccountId) -> IntegrationKeyId {
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();
@@ -201,6 +202,7 @@ async fn add_public_key(e: &Env, account: AccountId) -> IntegrationKeyId {
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();

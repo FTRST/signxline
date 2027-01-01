@@ -315,6 +315,7 @@ async fn create_logs_no_document_or_code() {
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now,
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();
@@ -537,6 +538,7 @@ async fn api() -> Api {
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now,
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();

@@ -25,6 +25,9 @@ pub struct IntegrationKey {
     pub created_at: OffsetDateTime,
     /// Refused everywhere, as if it did not exist.
     pub disabled: bool,
+    /// Only for members of `account_id`, and only for that account: an admin
+    /// of the account made it. One of the operator's works for every user.
+    pub members_only: bool,
 }
 
 /// An RSA public key an integration key signs JWT grant assertions with.

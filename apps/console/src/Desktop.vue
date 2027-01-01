@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { account, desktop, LostSession, type Desktop } from "./api";
+import { desktop, keyRequest, LostSession, type Desktop } from "./api";
 import { visible } from "./switch";
 
 const emit = defineEmits<{ lost: []; close: [] }>();
@@ -24,9 +24,19 @@ async function load() {
     else failed.value = true;
   }
 }
-const command = ({ callbacks, scope }: Desktop) =>
-  [`signxline integration-key create --account ${account()} --name "Desktop app" --scope ${scope}`,
-    ...callbacks.map(c => "  --redirect-uri " + c)].join(" \\\n");
+async function make({ callbacks, scope }: Desktop) {
+  // The list tells whether it was made, also when the answer is lost.
+  info.value = undefined;
+  try {
+    await keyRequest("", "POST", { name: "Desktop app", redirectUris: callbacks, scopes: [scope] });
+  } catch (error) {
+    if (!active) return;
+    if (error instanceof LostSession) return emit("lost");
+    failed.value = true;
+    return heading.value?.focus();
+  }
+  if (active) await load();
+}
 onMounted(load);
 onUnmounted(() => { active = false; });
 </script>
@@ -50,10 +60,8 @@ onUnmounted(() => { active = false; });
       <p>The key isn’t a secret. It only says which app is asking.</p>
     </template>
     <template v-else-if="info.admin">
-      <p>This account has no integration key for the desktop app yet. Ask the server operator to run this command.
-        Then everybody in the account finds the key here.</p>
-      <pre tabindex="0" aria-label="Command for the server operator"><code>{{ command(info) }}</code></pre>
-      <p>Don’t give this key a client secret. The desktop app couldn’t log in with it.</p>
+      <p>This account has no integration key for the desktop app yet. Make one, and everybody in the account finds it here.</p>
+      <button @click="make(info)">Make the key</button>
     </template>
     <p v-else>This account isn’t set up for the desktop app yet. Ask an administrator of the account.</p>
     <button @click="emit('close')">Back to envelopes</button>
@@ -62,8 +70,6 @@ onUnmounted(() => { active = false; });
 
 <style scoped>
 code { user-select: all; overflow-wrap: anywhere; }
-pre { overflow-x: auto; }
-pre code { overflow-wrap: normal; }
 dt { font-weight: 600; }
 dd { margin: 0 0 0.75rem; }
 </style>

@@ -22,8 +22,8 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse, Response};
-use signxline_core::IntegrationKeyId;
 use signxline_core::oauth::redirect_uri_registered;
+use signxline_core::{IntegrationKeyId, UserId};
 use signxline_store::{Store, StoreError};
 
 use crate::authorize::{Param, param, redirect_location};
@@ -59,11 +59,12 @@ async fn answer(
     headers: &HeaderMap,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
-    if let Err(e) = end_session(state, headers).await {
-        return server_error("store", &e).into_response();
-    }
+    let users = match end_session(state, headers).await {
+        Err(e) => return server_error("store", &e).into_response(),
+        Ok(users) => users,
+    };
     let target = match query {
-        Ok(Query(params)) => redirect_target(&*state.store, &params).await,
+        Ok(Query(params)) => redirect_target(&*state.store, &params, &users).await,
         // A query that does not parse names no redirect.
         Err(_) => Ok(None),
     };
@@ -81,11 +82,12 @@ async fn answer(
 }
 
 /// A browser can lose the login cookie while retaining its console grant.
-async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<(), StoreError> {
+/// Returns whose sessions ended, of those who had passed their second factor.
+async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<Vec<UserId>, StoreError> {
     let session = CookieKind::Session.read(headers, state.dev_http);
     let console = crate::console::credential(headers);
     if session.is_none() && console.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut tx = state.store.begin().await?;
     let mut bindings = Vec::new();
@@ -100,20 +102,31 @@ async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<(), Stor
     // Crossed cookie pairs must lock the login rows in the same order.
     bindings.sort_unstable();
     bindings.dedup();
+    let mut users = Vec::new();
     for binding in bindings {
+        let session = tx.get_login_session(binding, state.clock.now()).await?;
+        if let Some(s) = session
+            && (s.totp_passed || tx.get_totp(s.user_id).await?.is_none())
+        {
+            users.push(s.user_id);
+        }
         tx.delete_login_session(binding).await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(users)
 }
 
 /// The registered redirect URI to send the browser to, if the request asks
 /// for a redirect and names one exactly: `response_mode=logout_redirect`,
 /// a `client_id` that names an existing key, and a `redirect_uri` that is
-/// one of its registered URIs, each sent once. The key is read in a
-/// transaction that ends before this returns.
+/// one of its registered URIs, each sent once. A `members_only` key also needs
+/// one of `users`, who just signed out, to be a member: a link from a stranger
+/// leads nowhere. The key is read in a transaction that ends before this
+/// returns.
 async fn redirect_target(
     store: &dyn Store,
     params: &[(String, String)],
+    users: &[UserId],
 ) -> Result<Option<String>, StoreError> {
     if param(params, "response_mode") != Param::One(LOGOUT_REDIRECT) {
         return Ok(None);
@@ -129,10 +142,15 @@ async fn redirect_target(
     };
     let mut tx = store.begin().await?;
     let key = tx.get_integration_key(client_id).await?;
+    let mut allowed = false;
+    if let Some(key) = key.filter(|k| redirect_uri_registered(&k.redirect_uris, redirect_uri)) {
+        allowed = !key.members_only;
+        for user in users {
+            allowed = allowed || crate::reach::admits(&mut *tx, &key, *user).await?;
+        }
+    }
     tx.rollback().await?;
-    Ok(key
-        .filter(|key| redirect_uri_registered(&key.redirect_uris, redirect_uri))
-        .map(|_| redirect_uri.to_owned()))
+    Ok(allowed.then(|| redirect_uri.to_owned()))
 }
 
 /// `302` to `uri` with `error=logout_request` added to its query, after

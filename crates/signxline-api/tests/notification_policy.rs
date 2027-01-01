@@ -126,7 +126,7 @@ async fn token_at(e: &Env, days: i64) -> String {
         scope: "signature".into(),
         iat: now,
         exp: now + Duration::hours(1),
-        client_id: signxline_core::IntegrationKeyId::new(),
+        client_id: e.integration_key().await,
         jti: signxline_oauth::random::token().expose().into(),
         accounts: vec![e.a.id],
     };
