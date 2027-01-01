@@ -1072,6 +1072,51 @@ async fn public_refresh_charges_its_key() {
     assert_token_limited(&res, full_wait(), "the public key's limit");
 }
 
+/// The revocation from `peer` as the public key `key` of `token`: always
+/// `200` past the client authentication.
+async fn public_revoke(e: &Env, peer: SocketAddr, key: IntegrationKeyId, token: &str) -> Res {
+    let form = urlencoded(&[("client_id", &key.to_string()), ("token", token)]);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/revoke")
+        .header(header::HOST, OAUTH_HOST)
+        .header(header::CONTENT_TYPE, FORM)
+        .body(Body::from(form))
+        .unwrap();
+    send(app(e, peer), req).await
+}
+
+#[tokio::test]
+async fn public_revocation_charges_its_key_only_when_it_ends_something() {
+    let e = env().await;
+    let account = add_account(&e).await;
+    let public = add_public_key(&e, account).await;
+    let user = add_user(&e, EMAIL).await;
+    consent(&e, account, user.id, public).await;
+    // Anyone may name a public key, with a token that doesn't exist or one
+    // that has ended already.
+    let ended = add_refresh(&e, public, user.id).await;
+    for i in 0..2 * N {
+        let token = if i % 2 == 0 { "no-such-token" } else { &ended };
+        let res = public_revoke(&e, peer(i), public, token).await;
+        assert_eq!(
+            res.status,
+            StatusCode::OK,
+            "nothing ended {i}: {}",
+            res.body
+        );
+    }
+    // Only the first of `ended` took from the bucket.
+    for i in 1..N {
+        let token = add_refresh(&e, public, user.id).await;
+        let res = public_revoke(&e, peer(2 * N + i), public, &token).await;
+        assert_eq!(res.status, StatusCode::OK, "ended {i}: {}", res.body);
+    }
+    let token = add_refresh(&e, public, user.id).await;
+    let res = public_revoke(&e, peer(3 * N), public, &token).await;
+    assert_token_limited(&res, full_wait(), "the public key's limit");
+}
+
 #[tokio::test]
 async fn token_limit_per_ip() {
     let e = env().await;

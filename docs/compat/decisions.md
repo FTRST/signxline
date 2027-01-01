@@ -4453,8 +4453,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
     access token (three parts joined by dots): `400 unsupported_token_type`.
   - Access tokens are signed, not stored, so none is revoked: one handed out
     before the revocation works until it expires, at most eight hours later.
-  - Each revocation by a public key takes from that key's limit, as a grant
-    does.
+  - A request by a public key takes from that key's limit only when it revoked
+    something, as only a grant that succeeded does. Its ID is no secret, so
+    anybody could use up the limit with tokens that don't exist.
 - **Rationale:** RFC 7009 is what OAuth clients and libraries already call.
   Revoking the family, not one token, matches the reuse rule of D-0123 and
   ends what the client meant to end. Answering `200` for another key's token

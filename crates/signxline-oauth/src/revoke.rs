@@ -44,6 +44,8 @@ use crate::state::OAuthState;
 enum Outcome {
     /// The family of the client's token was revoked.
     Revoked,
+    /// It is the client's, but nothing of its family was left to revoke.
+    AlreadyRevoked,
     /// The token is another integration key's: nothing changed.
     OtherKey,
     /// No refresh token has this value.
@@ -61,14 +63,14 @@ pub(crate) async fn revoke(
     // Read only to refuse it sent twice (RFC 6749 §3.1); its value doesn't
     // change the lookup.
     optional(params, "token_type_hint")?;
-    if client.public {
-        // A public key has no secret: every revocation takes from its
-        // bucket, as a grant that succeeded does.
-        limits::charge_public_key(state, &client.key);
-    }
     let outcome = revoke_family(&*state.store, client.key.id, token, state.clock.now())
         .await
         .map_err(|e| server_error("store", &e))?;
+    if client.public && outcome == Outcome::Revoked {
+        // As after a grant. A public key has no secret, so a request that
+        // ended nothing must not drain its bucket: anybody can send one.
+        limits::charge_public_key(state, &client.key);
+    }
     tracing::info!(client_id = %client.key.id, outcome = ?outcome, "refresh token revocation");
     if outcome == Outcome::Unknown && looks_like_access_token(token) {
         return Err(OAuthError::UnsupportedTokenType);
@@ -89,9 +91,13 @@ async fn revoke_family(
         None => Outcome::Unknown,
         Some(found) if found.integration_key_id != client => Outcome::OtherKey,
         Some(found) => {
-            tx.revoke_refresh_family(found.family_id, now).await?;
+            let revoked = tx.revoke_refresh_family(found.family_id, now).await?;
             tx.commit().await?;
-            return Ok(Outcome::Revoked);
+            return Ok(if revoked > 0 {
+                Outcome::Revoked
+            } else {
+                Outcome::AlreadyRevoked
+            });
         }
     };
     tx.rollback().await?;

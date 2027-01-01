@@ -331,19 +331,20 @@ impl Connection {
                 None if remove => vault::get(&self.store, old.id, &old.server, old.key).await,
                 None => None,
             };
-            if remove {
-                self.remove(old.id).await
-            }
+            // First, since the password store can keep the person waiting.
             if let Some(refresh) = refresh {
                 self.revoke(old.server, old.key, refresh);
+            }
+            if remove {
+                self.remove(old.id).await
             }
         }
         self.state().await
     }
 
     /// Tells the server that the refresh token is no longer wanted, so that a
-    /// copy of it stops working too. Nothing waits for the answer: the login is
-    /// already gone from this computer, and a server that is away or older
+    /// copy of it stops working too. Nothing waits for the answer: the app
+    /// has already forgotten the login, and a server that is away or older
     /// than the revocation address (404) changes nothing here.
     fn revoke(&self, server: Address, key: IntegrationKeyId, refresh: Secret) {
         if !self.settings.revoke {
