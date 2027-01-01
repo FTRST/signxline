@@ -102,8 +102,9 @@ async fn respond(
     filter: &EnvelopeFilter,
     includes: Includes,
 ) -> Result<EnvelopesInformation, ApiError> {
-    // Read first without the write lock (#118); only a hold that may change
-    // needs it, and then the list is read again after each was observed.
+    // Read first without the write lock (#118). Only a hold that may change
+    // needs it: then the list is read again under the lock, and each open
+    // envelope of that list is observed, as a list read that way always was.
     let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let (mut rows, mut total) = tx
         .list_envelopes(caller.account.id, &caller.viewer, filter)
@@ -111,26 +112,27 @@ async fn respond(
         .map_err(store_error)?;
     if includes.recipients {
         let writer = caller.writer();
-        let mut ids: Vec<_> = rows
-            .iter()
-            .filter(|r| r.status.is_open())
-            .map(|r| r.id)
-            .collect();
-        ids.sort_unstable();
-        let targets: Vec<_> = ids
-            .into_iter()
-            .map(|id| crate::write::Target::new(state, &writer, id, None))
-            .collect();
-        if crate::signing_groups::any_observe_due(&mut *tx, &targets).await? {
+        let targets = |rows: &[signxline_store::EnvelopeRow]| {
+            let mut ids: Vec<_> = rows
+                .iter()
+                .filter(|r| r.status.is_open())
+                .map(|r| r.id)
+                .collect();
+            ids.sort_unstable();
+            ids.into_iter()
+                .map(|id| crate::write::Target::new(state, &writer, id, None))
+                .collect::<Vec<_>>()
+        };
+        if crate::signing_groups::any_observe_due(&mut *tx, &targets(&rows)).await? {
             tx.rollback().await.map_err(store_error)?;
             tx = state.store.begin().await.map_err(store_error)?;
-            for target in &targets {
-                crate::signing_groups::observe(&mut *tx, target).await?;
-            }
             (rows, total) = tx
                 .list_envelopes(caller.account.id, &caller.viewer, filter)
                 .await
                 .map_err(store_error)?;
+            for target in &targets(&rows) {
+                crate::signing_groups::observe(&mut *tx, target).await?;
+            }
         }
     }
     let mut envelopes = Vec::with_capacity(rows.len());
