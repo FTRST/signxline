@@ -75,6 +75,9 @@ pub(crate) enum PageError {
     /// The authorization request names no known integration key or no
     /// registered redirect URI, or cannot be read: `400`, never a redirect.
     BadRequest,
+    /// The integration key is for members of its account only: `403`, never a
+    /// redirect.
+    MembersOnly,
     /// The form's CSRF token or its cookie is missing or wrong, or the
     /// session may not post this form yet: `403`.
     Forbidden,
@@ -101,9 +104,10 @@ impl PageError {
             PageError::BadRequest | PageError::Expired | PageError::TooManyCodes => {
                 StatusCode::BAD_REQUEST
             }
-            PageError::AccountUnavailable | PageError::NoIdentity | PageError::Forbidden => {
-                StatusCode::FORBIDDEN
-            }
+            PageError::AccountUnavailable
+            | PageError::NoIdentity
+            | PageError::MembersOnly
+            | PageError::Forbidden => StatusCode::FORBIDDEN,
             PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
             PageError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
@@ -113,7 +117,9 @@ impl PageError {
     fn title(self) -> &'static str {
         match self {
             PageError::BadRequest => "Request not valid",
-            PageError::AccountUnavailable | PageError::NoIdentity => "Sign-in refused",
+            PageError::AccountUnavailable | PageError::NoIdentity | PageError::MembersOnly => {
+                "Sign-in refused"
+            }
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
@@ -130,6 +136,9 @@ impl PageError {
             }
             PageError::AccountUnavailable => {
                 "This account cannot be used. Contact the server operator."
+            }
+            PageError::MembersOnly => {
+                "This application is only for members of the account it belongs to."
             }
             PageError::NoIdentity => "This login has no user here. Ask an administrator for help.",
             PageError::Forbidden => {

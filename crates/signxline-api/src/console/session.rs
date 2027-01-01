@@ -98,6 +98,14 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         rights.push("members");
     }
     if step.is_none()
+        && selected.is_some()
+        && Operation::Keys(super::keys::Action::List)
+            .check()
+            .allows(ctx.rights)
+    {
+        rights.push("keys");
+    }
+    if step.is_none()
         && let Some(a) = selected
         && Operation::Brands(super::brands::Action::List)
             .check()

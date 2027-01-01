@@ -98,6 +98,7 @@ pub struct Principal {
     /// The token's `scope`, split on spaces.
     pub scopes: BTreeSet<String>,
     /// The user's memberships now: the default first, then by account name.
+    /// Only the key's own account if the key is for its members only.
     pub accounts: Vec<Membership>,
     /// The integration key the token was issued to.
     pub client_id: IntegrationKeyId,
@@ -205,9 +206,10 @@ async fn authenticate(state: &OAuthState, token: &str) -> Result<Principal, Auth
             TokenError::Keys(e) => server_error("signing keys", &e),
             _ => AuthError::InvalidToken,
         })?;
-    let (user, accounts) = read_user(&*state.store, claims.sub)
+    let (user, accounts) = read_user(&*state.store, claims.sub, claims.client_id)
         .await
-        .map_err(|e| server_error("store", &e))?;
+        .map_err(|e| server_error("store", &e))?
+        .ok_or(AuthError::InvalidToken)?;
     let user = user
         .filter(|u| u.status == UserStatus::Active)
         .ok_or(AuthError::InvalidToken)?;
@@ -225,21 +227,27 @@ async fn authenticate(state: &OAuthState, token: &str) -> Result<Principal, Auth
     })
 }
 
-/// The user `id` and the user's memberships, in one transaction that ends
-/// before this returns.
+/// The user `id` and the user's memberships that the token's `key` may be used
+/// in, in one transaction that ends before this returns. `None` when the key has
+/// been deleted: its tokens end with it. Those of a disabled key run out.
 async fn read_user(
     store: &dyn Store,
     id: UserId,
-) -> Result<(Option<User>, Vec<Membership>), StoreError> {
+    key: IntegrationKeyId,
+) -> Result<Option<(Option<User>, Vec<Membership>)>, StoreError> {
     let mut tx = store.begin_read().await?;
+    let Some(key) = tx.get_integration_key(key).await? else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
     let user = tx.get_user(id).await?;
     let accounts = if user.is_some() {
-        tx.memberships_for_user(id).await?
+        crate::reach::within(&key, tx.memberships_for_user(id).await?)
     } else {
         Vec::new()
     };
     tx.rollback().await?;
-    Ok((user, accounts))
+    Ok(Some((user, accounts)))
 }
 
 /// Logs why a check could not be made, then refuses with `500`. The

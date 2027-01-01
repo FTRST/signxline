@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_desktop,
+    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_desktop, console_keys, console_keys_limits,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
@@ -7167,6 +7167,7 @@ async fn console_desktop() {
             allowed_scopes: vec![scope.into()],
             created_at: e.clock.now(),
             disabled: false,
+            members_only: false,
         })
         .await
         .unwrap();
@@ -7886,4 +7887,183 @@ async fn console_members_grants() {
             assert!(row["end"].is_string());
         }
     }
+}
+
+/// An account's admin makes, lists and removes its keys. The operator's are
+/// only shown, and other accounts' aren't there.
+async fn console_keys() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let call = async |method: &str, path: &str, v: Value| {
+        write(&app, &c, &s, method, path, None, &v).await
+    };
+    let read = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
+    let list = async || read(send(&app, "/console/api/keys", &c, None, Some(&s)).await).await;
+    let uris = ["https://app.example.test/cb"];
+    let new = json!({"name":" Shop ","redirectUris":uris,"scopes":["impersonation","signature"]});
+    for role in [Builtin::Viewer, Builtin::Sender] {
+        e.add_member(e.sender_a.id, e.a.id, role).await;
+        let session = read(send(&app, "/console/api/session", &c, None, None).await).await;
+        assert!(
+            !session["rights"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("keys"))
+        );
+        let r = send(&app, "/console/api/keys", &c, None, Some(&s)).await;
+        assert_eq!(r.status(), 403);
+        assert_eq!(call("POST", "keys", new.clone()).await.status(), 403);
+    }
+    let operator = e.integration_key().await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let session = read(send(&app, "/console/api/session", &c, None, None).await).await;
+    assert!(
+        session["rights"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("keys"))
+    );
+
+    let made = read(call("POST", "keys", new).await).await;
+    let id = made["id"].as_str().unwrap().to_owned();
+    let of = |rest: &str| format!("keys/{id}{rest}");
+    let secret = read(call("POST", &of("/secrets"), json!({})).await).await;
+    let pem = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+    use aws_lc_rs::{encoding::AsDer, signature::KeyPair};
+    use base64::Engine;
+    let der = pem.public_key().as_der().unwrap();
+    let der = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+    let pem = format!("-----BEGIN PUBLIC KEY-----\n{der}\n-----END PUBLIC KEY-----\n");
+    let rsa = read(call("POST", &of("/rsa"), json!({"pem":pem})).await).await;
+
+    let got = list().await;
+    let keys = got["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let find = |id: &str| keys.iter().find(|k| k["id"] == id).unwrap();
+    assert_eq!(find(&operator.to_string())["operator"], true);
+    let own = find(&id);
+    assert_eq!(own["operator"], false);
+    assert_eq!(own["name"], "Shop");
+    assert_eq!(own["redirectUris"], json!(uris));
+    assert_eq!(own["scopes"], json!(["signature", "impersonation"]));
+    assert_eq!(own["secrets"][0]["id"], secret["id"]);
+    assert_eq!(own["rsa"][0]["id"], rsa["id"]);
+    let value = secret["secret"].as_str().unwrap();
+    assert!(!got.to_string().contains(value));
+
+    let mut tx = e.store.begin().await.unwrap();
+    let row = tx
+        .get_integration_key(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.members_only && row.account_id == e.a.id);
+    let hashes = tx.client_secret_hashes(row.id).await.unwrap();
+    assert_eq!(hashes[0].1, random::hash(value));
+    // A key of another account.
+    let foreign = signxline_core::IntegrationKeyId::new();
+    tx.insert_integration_key(&signxline_store::IntegrationKey {
+        id: foreign,
+        account_id: e.b.id,
+        ..row
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    for (key, status) in [(operator, 403), (foreign, 404)] {
+        for (method, rest) in [("DELETE", ""), ("POST", "/secrets"), ("POST", "/rsa")] {
+            let r = call(method, &format!("keys/{key}{rest}"), json!({"pem":pem})).await;
+            assert_eq!(r.status(), status, "{method} {rest}");
+        }
+    }
+    for (kind, made) in [("secrets", &secret), ("rsa", &rsa)] {
+        let path = of(&format!("/{kind}/{}", made["id"].as_str().unwrap()));
+        assert_eq!(call("DELETE", &path, json!({})).await.status(), 200);
+        assert_eq!(call("DELETE", &path, json!({})).await.status(), 404);
+    }
+    assert_eq!(call("DELETE", &of(""), json!({})).await.status(), 200);
+    assert_eq!(call("DELETE", &of(""), json!({})).await.status(), 404);
+    assert_eq!(list().await["keys"].as_array().unwrap().len(), 1);
+
+    let mut tx = e.store.begin().await.unwrap();
+    let changes = tx.account_changes(e.a.id).await.unwrap();
+    let mut log: Vec<_> = changes
+        .iter()
+        .filter_map(|(_, c)| c.action.strip_prefix("integration_key."))
+        .collect();
+    log.sort_unstable();
+    let all = [
+        "add",
+        "remove",
+        "rsa_add",
+        "rsa_remove",
+        "secret_add",
+        "secret_remove",
+    ];
+    assert_eq!(log, all);
+    for (_, c) in changes
+        .iter()
+        .filter(|(_, c)| c.action.starts_with("integration_key."))
+    {
+        assert_eq!(c.actor.as_ref().unwrap().0, e.sender_a.id);
+        assert!(!c.details.to_string().contains(value));
+    }
+}
+
+async fn console_keys_limits() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let call = async |path: &str, v: Value| -> (u16, Value) {
+        let r = write(&app, &c, &s, "POST", path, None, &v).await;
+        let status = r.status().as_u16();
+        let bytes = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    };
+    let new = |name: &str, uris: Value, scopes: Value| json!({"name":name,"redirectUris":uris,"scopes":scopes});
+    let ok = json!(["signature"]);
+    for (what, v) in [
+        ("name", new(" ", json!([]), ok.clone())),
+        ("name", new(&"x".repeat(101), json!([]), ok.clone())),
+        ("name", new("a\u{202e}b", json!([]), ok.clone())),
+        (
+            "uri",
+            new("a", json!(["http://app.example.test/"]), ok.clone()),
+        ),
+        (
+            "uri",
+            new("a", json!(["https://app.example.test/#x"]), ok.clone()),
+        ),
+        ("scope", new("a", json!([]), json!([]))),
+        ("scope", new("a", json!([]), json!(["admin"]))),
+    ] {
+        let (status, answer) = call("keys", v).await;
+        assert_eq!(
+            (status, answer["reason"].as_str()),
+            (400, Some(what)),
+            "{answer}"
+        );
+        assert_eq!(what == "uri", answer["detail"] != "", "{answer}");
+    }
+    let mut id = String::new();
+    for n in 0..51 {
+        let (status, answer) = call("keys", new(&format!("k{n}"), json!([]), ok.clone())).await;
+        if n < 50 {
+            assert_eq!(status, 200, "{answer}");
+            id = answer["id"].as_str().unwrap().into();
+        } else {
+            assert_eq!((status, answer["reason"].as_str()), (400, Some("limit")));
+        }
+    }
+    for n in 0..6 {
+        let (status, answer) = call(&format!("keys/{id}/secrets"), json!({})).await;
+        assert_eq!(status, if n < 5 { 200 } else { 400 }, "{answer}");
+    }
+    let pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----";
+    let (status, answer) = call(&format!("keys/{id}/rsa"), json!({"pem":pem})).await;
+    assert_eq!((status, answer["reason"].as_str()), (400, Some("rsa")));
+    assert!(answer["detail"].as_str().unwrap().contains("private key"));
 }

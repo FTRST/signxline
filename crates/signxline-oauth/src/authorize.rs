@@ -148,7 +148,8 @@ pub(crate) async fn authorize(
 ///    the answer is `Expired` with the session cookie deleted;
 /// 3. the request must be bound to that session and live, else `Expired`;
 /// 4. its integration key must exist and still hold its redirect URI, else
-///    an error page, never a redirect;
+///    an error page, never a redirect; and the user must be one that the key
+///    is for, else the same;
 /// 5. a user with TOTP whose session has not passed it gets the TOTP page
 ///    only: such a session never reaches consent or a code;
 /// 6. consent that does not cover every scope of the request: the consent
@@ -241,6 +242,8 @@ pub(crate) enum FlowError {
     /// The request's integration key is gone or no longer holds its
     /// redirect URI.
     BadKey,
+    /// The key is for the members of its account, and the user isn't one.
+    Stranger,
 }
 
 impl FlowError {
@@ -252,6 +255,7 @@ impl FlowError {
             FlowError::Inactive => (PageError::Expired, "user not active"),
             FlowError::NoRequest => (PageError::Expired, "no pending request"),
             FlowError::BadKey => (PageError::BadRequest, "integration key"),
+            FlowError::Stranger => (PageError::MembersOnly, "not a member of the key's account"),
         };
         let error = refused(error, reason);
         if self == FlowError::Inactive {
@@ -304,6 +308,10 @@ pub(crate) async fn load_flow(
             tx.rollback().await?;
             return Ok(Err(FlowError::BadKey));
         };
+        if !crate::reach::admits(&mut *tx, &key, session.user_id).await? {
+            tx.rollback().await?;
+            return Ok(Err(FlowError::Stranger));
+        }
         let consent = tx.get_consent(session.user_id, key.id).await?;
         Some(ClientFlow {
             request,
@@ -441,13 +449,19 @@ async fn check(
         return Err(PageError::BadRequest.into());
     }
 
-    // From here every refusal redirects to the registered URI.
+    // From here every refusal redirects to the registered URI. But anybody with
+    // an account can register one for a `members_only` key, and who asks isn't
+    // known yet: an error page then, so that no link here leads strangers away.
     let (client_state, state_too_long) = match param(params, "state") {
         Param::One(s) if s.len() > MAX_STATE_LEN => (None, true),
         Param::One(s) => (Some(s), false),
         _ => (None, false),
     };
     let redirect = |error: &'static str| {
+        if key.members_only {
+            tracing::info!(error, "authorization request refused");
+            return Refused::Page(PageError::BadRequest);
+        }
         Refused::Redirect(ErrorRedirect {
             redirect_uri: redirect_uri.to_owned(),
             error,

@@ -162,6 +162,7 @@ async fn add_client(app: &App, account: AccountId, redirect: &'static str) -> Cl
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();

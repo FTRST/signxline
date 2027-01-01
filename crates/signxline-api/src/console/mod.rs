@@ -8,6 +8,7 @@ mod dependencies;
 mod desktop;
 mod edit;
 mod fields;
+mod keys;
 mod members;
 mod pages;
 mod people;
@@ -47,6 +48,7 @@ use time::OffsetDateTime;
 pub fn console_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .merge(brands::routes())
+        .merge(keys::routes())
         .merge(members::routes())
         .route(
             "/console/api/desktop",
@@ -310,6 +312,9 @@ async fn dispatch(
                     Operation::Brands(a) if a.writes() && !before_body => {
                         Some(console::AccountLock::Change)
                     }
+                    Operation::Keys(a) if a.writes() && !before_body => {
+                        Some(console::AccountLock::Change)
+                    }
                     _ => None,
                 },
             )
@@ -476,6 +481,9 @@ async fn dispatch(
                 }
                 Operation::Members(action) => {
                     members::handle(&mut ctx, action, destination, &bytes, ip.clone()).await?
+                }
+                Operation::Keys(action) => {
+                    keys::handle(&mut ctx, action, destination, &bytes, ip.clone()).await?
                 }
                 Operation::Brands(action) => {
                     match brands::handle(&mut ctx, action, destination, &bytes, staged_logo.clone())

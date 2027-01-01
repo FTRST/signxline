@@ -153,6 +153,7 @@ async fn add_client(e: &Env, allowed: &[&str], n_keys: usize) -> Client {
         allowed_scopes: allowed.iter().map(|s| (*s).to_owned()).collect(),
         created_at: t0(),
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();
@@ -1143,4 +1144,37 @@ async fn jwt_disabled_key_refused() {
     assert!(done.unwrap());
     tx.commit().await.unwrap();
     refused(&r.e, &a, OAuthError::InvalidGrant, "disabled").await;
+}
+
+/// Makes `key` one of an account's admin: only for the account's members. The
+/// store has no call for that, so this writes the test's own SQLite file.
+async fn members_only(e: &Env, key: IntegrationKeyId) {
+    let url = format!("sqlite://{}", e._dir.path().join("db.sqlite").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let done = sqlx::query("UPDATE integration_key SET members_only = 1 WHERE id = ?")
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "the key's row");
+    pool.close().await;
+}
+
+/// For a key that an account's admin made, other people of the server are
+/// unknown, whatever they consented to. Members get their token.
+#[tokio::test]
+async fn jwt_members_only_key() {
+    let r = ready().await;
+    members_only(&r.e, r.client.id).await;
+    let claims = granted(&r.e, &r.sign(&r.claims()), "a member").await;
+    assert_eq!(claims.accounts, [r.client.account]);
+
+    let other = add_client(&r.e, &ALL_SCOPES, 0).await;
+    let stranger = add_user(&r.e, other.account, UserStatus::Active).await;
+    let assertion = r.sign(&with(r.claims(), "sub", json!(stranger.id.to_string())));
+    for what in ["without consent", "with consent"] {
+        refused(&r.e, &assertion, OAuthError::InvalidGrant, what).await;
+        let scopes = ["signature", "impersonation"];
+        consent(&r.e, stranger.id, r.client.id, &scopes).await;
+    }
 }

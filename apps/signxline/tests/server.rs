@@ -187,6 +187,19 @@ async fn serve_merges_restapi() {
     })
     .await
     .unwrap();
+    let client_id = IntegrationKeyId::new();
+    tx.insert_integration_key(&signxline_store::IntegrationKey {
+        id: client_id,
+        account_id: account,
+        name: "App".to_owned(),
+        redirect_uris: vec![],
+        allowed_scopes: vec!["signature".to_owned()],
+        created_at: now,
+        disabled: false,
+        members_only: false,
+    })
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     let keys = TokenKeys::new(app.store.clone(), app.keys.clone(), Arc::new(SystemClock));
     let signer = keys.signer().await.unwrap();
@@ -196,7 +209,7 @@ async fn serve_merges_restapi() {
         scope: "signature".to_owned(),
         iat: now,
         exp: now + Duration::hours(1),
-        client_id: IntegrationKeyId::new(),
+        client_id,
         jti: random::token().expose().to_owned(),
         accounts: vec![account],
     };

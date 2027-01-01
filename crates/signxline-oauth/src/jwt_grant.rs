@@ -119,7 +119,7 @@ pub(crate) async fn grant(state: &OAuthState, assertion: &str) -> Result<Respons
 
     // The user, the memberships and the consent, in one transaction.
     let sub: UserId = claims.sub.parse().map_err(|_| OAuthError::InvalidGrant)?;
-    let (user, memberships, consent) = read_user(&*state.store, sub, key.id)
+    let (user, memberships, consent) = read_user(&*state.store, sub, &key)
         .await
         .map_err(|e| server_error("store", &e))?;
     let user = user
@@ -362,19 +362,22 @@ async fn read_key(
 async fn read_user(
     store: &dyn Store,
     id: UserId,
-    key: IntegrationKeyId,
+    key: &IntegrationKey,
 ) -> Result<(Option<User>, Vec<Membership>, Option<Consent>), StoreError> {
     let mut tx = store.begin().await?;
     let user = tx.get_user(id).await?;
     let (memberships, consent) = if user.is_some() {
         (
-            tx.memberships_for_user(id).await?,
-            tx.get_consent(id, key).await?,
+            crate::reach::within(key, tx.memberships_for_user(id).await?),
+            tx.get_consent(id, key.id).await?,
         )
     } else {
         (Vec::new(), None)
     };
     tx.rollback().await?;
+    // The same answer as for an unknown user: the key's owner could otherwise
+    // ask who else has one on this server.
+    let user = user.filter(|_| !key.members_only || !memberships.is_empty());
     Ok((user, memberships, consent))
 }
 
