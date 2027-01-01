@@ -2450,6 +2450,9 @@ brand(account:AccountId,id:BrandId)->Result<Option<Brand>,StoreError>;
 save_brand(lock:&RightsLock,b:&Brand)->Result<(),StoreError>;
 delete_brand(lock:&RightsLock,id:BrandId)->Result<(),StoreError>;
 brand_defaults(account:AccountId)->Result<BrandDefaults,StoreError>;
+group_brands(account:AccountId)->Result<Vec<(i64,BrandId)>,StoreError>;
+change_group_brands(lock:&RightsLock,group:i64,add:&[BrandId],remove:&[BrandId])->Result<(),StoreError>;
+closed_brands(account:AccountId,user:UserId,admin:bool)->Result<Vec<BrandId>,StoreError>;
 set_brand_default(lock:&RightsLock,kind:BrandKind,id:Option<BrandId>)->Result<(),StoreError>;
 }
 use signxline_store::{Member, MemberId, SigningGroup, SigningGroupId};

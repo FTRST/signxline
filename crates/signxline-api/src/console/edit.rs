@@ -245,8 +245,8 @@ pub(super) async fn apply_batch(
     }
     let mut change = crate::envelopes::draft_text(fresh, brand, subject, message, target.now)?;
     if let Some((id, _)) = change.brand {
-        // The page offered a brand that is gone: its copy of the draft is old.
-        crate::brands::validate(ctx.tx, fresh.envelope.account_id, id)
+        // The page offered a brand that is gone, or no longer for this person: its copy of the draft is old.
+        crate::brands::may_choose(ctx.tx, fresh.envelope.account_id, writer.viewer.owner, id)
             .await
             .map_err(|e| match e {
                 ApiError::InvalidParameterAt { .. } => ApiError::RevisionChanged,

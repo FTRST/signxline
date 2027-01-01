@@ -1,7 +1,7 @@
 //! Account brands. A logo has its own blob and is never shared.
 use crate::{RightsLock, StoreError};
 use serde::{Deserialize, Serialize};
-use signxline_core::{AccountId, BlobId};
+use signxline_core::{AccountId, BlobId, UserId};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -104,12 +104,12 @@ pub enum BrandKind {
     Sending,
 }
 pub(crate) fn parse(id: Option<String>) -> Result<Option<BrandId>, StoreError> {
-    id.map(|s| {
-        s.parse()
-            .map(BrandId)
-            .map_err(|_| StoreError::Db("invalid brand id".into()))
-    })
-    .transpose()
+    id.map(|s| read(&s)).transpose()
+}
+pub(crate) fn read(id: &str) -> Result<BrandId, StoreError> {
+    id.parse()
+        .map(BrandId)
+        .map_err(|_| StoreError::Db("invalid brand id".into()))
 }
 #[async_trait::async_trait]
 pub trait BrandTx: Send {
@@ -119,6 +119,27 @@ pub trait BrandTx: Send {
     async fn save_brand(&mut self, lock: &RightsLock, b: &Brand) -> Result<(), StoreError>;
     async fn delete_brand(&mut self, lock: &RightsLock, id: BrandId) -> Result<(), StoreError>;
     async fn brand_defaults(&mut self, account: AccountId) -> Result<BrandDefaults, StoreError>;
+    /// The brands of each group that has some, by group and then by name.
+    async fn group_brands(&mut self, account: AccountId)
+    -> Result<Vec<(i64, BrandId)>, StoreError>;
+    /// Gives `group` the brands of `add` and takes those of `remove` away. One that it has,
+    /// or doesn't have, is no error. `NotFound` if the account has no such group or brand.
+    async fn change_group_brands(
+        &mut self,
+        lock: &RightsLock,
+        group: i64,
+        add: &[BrandId],
+        remove: &[BrandId],
+    ) -> Result<(), StoreError>;
+    /// The brands that `user` may not choose: those of groups, none of which they are in.
+    /// `admin` tells whether they belong to the built-in group of administrators. The
+    /// account's defaults are open to everybody.
+    async fn closed_brands(
+        &mut self,
+        account: AccountId,
+        user: UserId,
+        admin: bool,
+    ) -> Result<Vec<BrandId>, StoreError>;
     async fn set_brand_default(
         &mut self,
         lock: &RightsLock,
@@ -230,6 +251,90 @@ macro_rules! brand_tx {
                     signing: crate::brands::parse(a)?,
                     sending: crate::brands::parse(b)?,
                 })
+            }
+            async fn group_brands(
+                &mut self,
+                account: AccountId,
+            ) -> Result<Vec<(i64, crate::BrandId)>, StoreError> {
+                let rows: Vec<(i64, String)> = sqlx::query_as(
+                    "SELECT g.group_id, g.brand_id FROM group_brand g JOIN brand b ON b.id=g.brand_id
+                     WHERE g.account_id=$1 ORDER BY g.group_id, b.name_key",
+                )
+                .bind(account.to_string())
+                .fetch_all(&mut *self.tx)
+                .await?;
+                rows.into_iter()
+                    .map(|(group, id)| Ok((group, crate::brands::read(&id)?)))
+                    .collect()
+            }
+            async fn change_group_brands(
+                &mut self,
+                lock: &crate::RightsLock,
+                group: i64,
+                add: &[crate::BrandId],
+                remove: &[crate::BrandId],
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                let account = lock.account();
+                let found: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM user_group WHERE account_id=$1 AND id=$2")
+                        .bind(account.to_string())
+                        .bind(group)
+                        .fetch_optional(&mut *self.tx)
+                        .await?;
+                found.ok_or(StoreError::NotFound)?;
+                for (ids, sql) in [
+                    (
+                        add,
+                        "INSERT INTO group_brand(account_id,group_id,brand_id) VALUES ($1,$2,$3)
+                         ON CONFLICT DO NOTHING",
+                    ),
+                    (
+                        remove,
+                        "DELETE FROM group_brand WHERE account_id=$1 AND group_id=$2 AND brand_id=$3",
+                    ),
+                ] {
+                    for id in ids {
+                        if self.brand(account, *id).await?.is_none() {
+                            return Err(StoreError::NotFound);
+                        }
+                        sqlx::query(sql)
+                            .bind(account.to_string())
+                            .bind(group)
+                            .bind(id.0.to_string())
+                            .execute(&mut *self.tx)
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+            async fn closed_brands(
+                &mut self,
+                account: AccountId,
+                user: signxline_core::UserId,
+                admin: bool,
+            ) -> Result<Vec<crate::BrandId>, StoreError> {
+                let rows: Vec<String> = sqlx::query_scalar(
+                    "SELECT b.id FROM brand b JOIN account a ON a.id=b.account_id
+                     WHERE b.account_id=$1
+                       AND (a.signing_brand IS NULL OR a.signing_brand<>b.id)
+                       AND (a.sending_brand IS NULL OR a.sending_brand<>b.id)
+                       AND EXISTS (SELECT 1 FROM group_brand x WHERE x.brand_id=b.id)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM group_brand x
+                           JOIN user_group g ON g.account_id=x.account_id AND g.id=x.group_id
+                           WHERE x.brand_id=b.id
+                             AND (g.builtin='everyone' OR (g.builtin='administrators' AND $3)
+                                  OR EXISTS (SELECT 1 FROM group_member m
+                                             WHERE m.account_id=x.account_id AND m.group_id=x.group_id
+                                               AND m.user_id=$2)))",
+                )
+                .bind(account.to_string())
+                .bind(user.to_string())
+                .bind(admin)
+                .fetch_all(&mut *self.tx)
+                .await?;
+                rows.iter().map(|id| crate::brands::read(id)).collect()
             }
             async fn set_brand_default(
                 &mut self,

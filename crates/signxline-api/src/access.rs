@@ -71,8 +71,6 @@ pub(crate) fn least(op: Operation) -> Need {
         | BrandResourcesGetBrandResourcesList
         | BrandResourcesGetBrandResources
         | BrandResourcesPutBrandResources
-        | BrandsPutGroupBrands
-        | BrandsDeleteGroupBrands
         | BrandsGetGroupBrands
         | SigningGroupsGetSigningGroups
         | SigningGroupsGetSigningGroup
@@ -161,6 +159,8 @@ pub(crate) fn least(op: Operation) -> Need {
         | UsersDeleteUsers
         | BrandsPostBrands
         | BrandsDeleteBrands
+        | BrandsPutGroupBrands
+        | BrandsDeleteGroupBrands
         | BrandPutBrand
         | BrandDeleteBrand
         | BrandLogoPutBrandLogo
@@ -269,8 +269,6 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | BrandResourcesGetBrandResourcesList
         | BrandResourcesGetBrandResources
         | BrandResourcesPutBrandResources
-        | BrandsPutGroupBrands
-        | BrandsDeleteGroupBrands
         | BrandsGetGroupBrands
         | AccountIdentityVerificationGetAccountIdentityVerification
         | SigningGroupsGetSigningGroups
@@ -310,6 +308,8 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | UsersDeleteUsers
         | BrandsPostBrands
         | BrandsDeleteBrands
+        | BrandsPutGroupBrands
+        | BrandsDeleteGroupBrands
         | BrandPutBrand
         | BrandDeleteBrand
         | BrandLogoPutBrandLogo

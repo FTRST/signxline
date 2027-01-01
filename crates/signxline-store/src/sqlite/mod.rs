@@ -235,6 +235,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "members_only_keys",
         sql: include_str!("../../migrations/sqlite/0035_members_only_keys.sql"),
     },
+    Migration {
+        version: 36,
+        name: "group_brands",
+        sql: include_str!("../../migrations/sqlite/0036_group_brands.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers

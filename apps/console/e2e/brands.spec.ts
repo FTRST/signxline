@@ -29,6 +29,18 @@ test("an admin adds a brand and a sender can choose it in a visit", async ({ pag
   page.once("dialog", dialog => dialog.accept());
   await button(page, "Back to brands").click();
   await expect(button(page, "Edit Harbour")).toBeVisible();
+  await page.goto(server.origin + "/console/");
+  await page.getByRole("link", { name: "Manage people" }).click();
+  // A click while the list is read does nothing.
+  await expect(page.getByRole("button", { name: /^Edit / }).first()).toBeVisible();
+  await page.getByRole("link", { name: "Groups", exact: true }).click();
+  await button(page, "Edit Everyone").click();
+  await page.getByLabel("Harbour", { exact: true }).check();
+  await audit(page);
+  await button(page, "Save group").click();
+  await expect(page.getByText("Group saved.")).toBeVisible();
+  await button(page, "Edit Everyone").click();
+  await expect(page.getByLabel("Harbour", { exact: true })).toBeChecked();
   const draft = await server.draft();
   await page.goto(await server.visit("console", draft));
   const choice = page.getByRole("combobox", { name: "Brand", exact: true });

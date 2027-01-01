@@ -9,6 +9,11 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Upgrade
+
+Stop **all** servers and workers before `signxline migrate`. An older one doesn't know
+that a key is for an account's members only, or that a brand is for some groups only.
+
 ### Added
 
 - In the console, admins can manage brands and senders can choose a draft’s brand.
@@ -19,6 +24,8 @@ The desktop app has versions and releases of its own.
 - Admins can make, list and delete integration keys of their account in the console.
   These keys work only for the account’s members and only in that account. Keys made on
   the command line work as before.
+- A brand can be given to user groups, in the API and the console. Then only their members
+  can choose it. Brands without a group stay open to everybody.
 - The API's envelope list can be limited to one sender (`user_id`, `user_filter=sender`,
   or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
   refused; before, all of these were ignored.

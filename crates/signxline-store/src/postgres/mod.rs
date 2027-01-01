@@ -232,6 +232,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "members_only_keys",
         sql: include_str!("../../migrations/postgres/0035_members_only_keys.sql"),
     },
+    Migration {
+        version: 36,
+        name: "group_brands",
+        sql: include_str!("../../migrations/postgres/0036_group_brands.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never

@@ -9712,11 +9712,61 @@ pub async fn brand_scope(store: Arc<dyn Store>) {
     tx.set_brand_default(&lock, crate::BrandKind::Signing, Some(brand.id))
         .await
         .unwrap();
+    let all = crate::DirectoryQuery {
+        page: Some((0, 9)),
+        kinds: vec!["everyone".into(), "administrators".into()],
+        ..Default::default()
+    };
+    let groups = tx.directory_groups(a.id, &all).await.unwrap().rows;
+    let of = |kind: &str| {
+        let found = groups
+            .iter()
+            .find(|(g, _)| g.builtin.as_deref() == Some(kind));
+        found.unwrap().0.id
+    };
+    let (everyone, admins) = (of("everyone"), of("administrators"));
+    let user = UserId::new();
+    let brands = [brand.id];
+    tx.change_group_brands(&lock, admins, &brands, &[])
+        .await
+        .unwrap();
+    assert_eq!(tx.group_brands(a.id).await.unwrap(), [(admins, brand.id)]);
+    // The default is open, whatever groups it has.
+    assert!(
+        tx.closed_brands(a.id, user, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.set_brand_default(&lock, crate::BrandKind::Signing, None)
+        .await
+        .unwrap();
+    assert_eq!(tx.closed_brands(a.id, user, false).await.unwrap(), brands);
+    assert!(tx.closed_brands(a.id, user, true).await.unwrap().is_empty());
+    tx.change_group_brands(&lock, everyone, &brands, &[])
+        .await
+        .unwrap();
+    assert!(
+        tx.closed_brands(a.id, user, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tx.set_brand_default(&lock, crate::BrandKind::Signing, Some(brand.id))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     let lock = tx.change_rights(b.id).await.unwrap();
     assert!(tx.brands(b.id).await.unwrap().is_empty());
+    assert!(tx.group_brands(b.id).await.unwrap().is_empty());
+    for (group, brands) in [(everyone, &[][..]), (everyone, &brands[..])] {
+        assert!(matches!(
+            tx.change_group_brands(&lock, group, brands, &[]).await,
+            Err(StoreError::NotFound)
+        ));
+    }
     assert!(matches!(
         tx.set_brand_default(&lock, crate::BrandKind::Sending, Some(brand.id))
             .await,
@@ -9740,5 +9790,6 @@ pub async fn brand_scope(store: Arc<dyn Store>) {
     );
     tx.delete_brand(&lock, brand.id).await.unwrap();
     assert!(tx.brand_defaults(a.id).await.unwrap().signing.is_none());
+    assert!(tx.group_brands(a.id).await.unwrap().is_empty());
     tx.commit().await.unwrap();
 }
