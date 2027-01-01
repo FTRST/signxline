@@ -377,6 +377,18 @@ pub struct ListQuery {
     pub start_position: Option<String>,
     #[serde(default)]
     pub include: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub user_filter: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub user_name: Option<String>,
+    #[serde(default)]
+    pub order: Option<String>,
+    #[serde(default)]
+    pub order_by: Option<String>,
 }
 
 /// The query of `PUT /envelopes/status`. The contract gives this operation no

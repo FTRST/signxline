@@ -541,6 +541,9 @@ async fn cancelled_commit_keeps_blobs() {
             &EnvelopeFilter {
                 kind: signxline_store::EnvelopeKind::Envelope,
                 newest_first: false,
+                senders: Vec::new(),
+                order: Default::default(),
+                descending: false,
                 from: None,
                 to: None,
                 statuses: None,
@@ -2617,8 +2620,157 @@ async fn list_needs_a_filter() {
         assert_code(&got, "INVALID_REQUEST_PARAMETER");
     }
     // Parameters that are not read do no harm.
-    let got = list(&e, &token, &format!("{ALL}&order=desc&order=asc")).await;
+    let got = list(&e, &token, &format!("{ALL}&query_budget=1&query_budget=2")).await;
     assert_eq!(ids_of(&got), texts(&[id]));
+}
+
+#[tokio::test]
+async fn list_by_sender() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let (other_user, _) = other_sender(&e).await;
+    let admin = e.token_a(&e.admin_a).await;
+    let mine = sent_row(&e, e.sender_a.id, t0());
+    let theirs = sent_row(&e, other_user.id, t0() + Duration::hours(1));
+    let own = sent_row(&e, e.admin_a.id, t0() + Duration::hours(2));
+    insert_rows(&e, &[mine.clone(), theirs.clone(), own.clone()]).await;
+    let by_id = format!("user_id={}", other_user.id);
+    for (token, query, expected) in [
+        (&admin, by_id.as_str(), vec![theirs.id]),
+        (&admin, "user_filter=Sender", vec![own.id]),
+        (
+            &admin,
+            "email=OTHER%40example.test&user_name=Other",
+            vec![theirs.id],
+        ),
+        (&admin, "email=other%40example.test&user_name=X", vec![]),
+        (
+            &admin,
+            "email=other%40example.test&user_name=+Other+",
+            vec![],
+        ),
+        (&token, "user_filter=sender", vec![mine.id]),
+        // Another member's envelopes stay hidden, without a trace.
+        (&token, by_id.as_str(), vec![]),
+        (&token, "email=other%40example.test&user_name=Other", vec![]),
+    ] {
+        let got = list(&e, token, &format!("{ALL}&{query}")).await;
+        assert_eq!(ids_of(&got), texts(&expected), "{query}");
+        assert_eq!(positions(&got)[1], expected.len().to_string(), "{query}");
+    }
+    for query in [
+        "user_id=x",
+        "user_id=",
+        "user_filter=nobody",
+        "user_filter=sender,recipient",
+        "email=other%40example.test",
+        "user_name=Other",
+        "email=a%00&user_name=Other",
+        "email=%FF&user_name=Other",
+    ] {
+        let got = list(&e, &admin, &format!("{ALL}&{query}")).await;
+        assert_code(&got, "INVALID_REQUEST_PARAMETER");
+    }
+    for query in ["user_filter=recipient", "user_filter=recipient_only"] {
+        let got = list(&e, &admin, &format!("{ALL}&{query}")).await;
+        assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    }
+    // A sender alone is no filter to start from.
+    let got = list(&e, &admin, &format!("?{by_id}")).await;
+    assert_code(&got, "INVALID_REQUEST_PARAMETER");
+}
+
+#[tokio::test]
+async fn list_in_order() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let row = |subject: &str, created, changed| EnvelopeRow {
+        email_subject: subject.to_owned(),
+        created_at: t0() + Duration::hours(created),
+        last_status_at: t0() + Duration::hours(changed),
+        ..sent_row(&e, e.sender_a.id, t0())
+    };
+    let (a, b, c) = (row("B", 1, 8), row("C", 3, 7), row("A", 2, 9));
+    insert_rows(&e, &[a.clone(), b.clone(), c.clone()]).await;
+    for (query, expected) in [
+        ("", [&b, &a, &c]),
+        ("&order=asc", [&b, &a, &c]),
+        ("&order=DESC", [&c, &a, &b]),
+        ("&order_by=status_changed&order=desc", [&c, &a, &b]),
+        ("&order_by=last_modified&order=desc", [&c, &a, &b]),
+        ("&order_by=created", [&a, &c, &b]),
+        ("&order_by=Created&order=desc", [&b, &c, &a]),
+        ("&order_by=subject", [&c, &a, &b]),
+    ] {
+        let got = list(&e, &token, &format!("{ALL}{query}")).await;
+        assert_eq!(ids_of(&got), texts(&expected.map(|r| r.id)), "{query}");
+    }
+    for word in ["sent", "completed", "status", "user_name"] {
+        let got = list(&e, &token, &format!("{ALL}&order_by={word}")).await;
+        assert_eq!(ids_of(&got).len(), 3, "{word}");
+    }
+    for query in [
+        "order=up",
+        "order=",
+        "order_by=name",
+        "order_by=subject,expire",
+        "order=asc&order=asc",
+    ] {
+        let got = list(&e, &token, &format!("{ALL}&{query}")).await;
+        assert_code(&got, "INVALID_REQUEST_PARAMETER");
+    }
+    for word in ["action_required", "envelope_name", "signer_list", "expire"] {
+        let got = list(&e, &token, &format!("{ALL}&order_by={word}")).await;
+        assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+        assert!(got.1["message"].as_str().unwrap().contains(word));
+    }
+}
+
+#[tokio::test]
+async fn recipients_answer_the_decline_reason() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "sent").await;
+    let viewer = Viewer::new(e.sender_a.id, false);
+    let mut tx = e.store.begin().await.unwrap();
+    let mut row = tx
+        .recipients(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap()
+        .remove(0);
+    row.status = RecipientStatus::Declined;
+    row.declined_at = Some(t0());
+    row.decline_reason = Some("Wrong “price”".to_owned());
+    assert!(
+        tx.update_recipient(
+            e.a.id,
+            &viewer,
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/recipients"));
+    let (status, _, got) = e
+        .call(
+            "Recipients_GetRecipients",
+            Method::GET,
+            &path,
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["signers"][0]["declinedReason"], "Wrong “price”");
+    assert!(got["signers"][1].get("declinedReason").is_none());
+    let got = list(&e, &token, &format!("{ALL}&include=recipients")).await;
+    assert_eq!(
+        got.1["envelopes"][0]["recipients"]["signers"][0]["declinedReason"],
+        "Wrong “price”"
+    );
 }
 
 #[tokio::test]

@@ -158,6 +158,7 @@ const CASES: &[(&str, Case)] = cases![
     list_filters_by_viewer_in_sql,
     list_orders_and_pages,
     list_filters_dates_status_ids_folders,
+    list_by_sender_and_order,
     list_hides_bin_unless_named,
     blob_ids_present_scoped,
     envelope_version_cas_once_concurrently,
@@ -4378,6 +4379,9 @@ fn all() -> EnvelopeFilter {
     EnvelopeFilter {
         kind: crate::EnvelopeKind::Envelope,
         newest_first: false,
+        senders: Vec::new(),
+        order: Default::default(),
+        descending: false,
         from: None,
         to: None,
         statuses: None,
@@ -4630,6 +4634,127 @@ async fn list_filters_dates_status_ids_folders(store: Arc<dyn Store>) {
             expected,
             "{what}"
         );
+    }
+}
+
+async fn list_by_sender_and_order(store: Arc<dyn Store>) {
+    use crate::{EnvelopeOrder as O, SenderFilter as S};
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let named = |name: &str| User {
+        name: name.to_owned(),
+        ..user(&format!("{}@Example.test", Uuid::new_v4()))
+    };
+    // Byte by byte, "Zoe" comes before "ann", and both before "Éva".
+    let (zoe, ann, mut eva) = (named("Zoe"), named("ann"), named("Éva"));
+    // Only ASCII letters are the same in both cases, on both databases.
+    eva.email.insert(0, 'É');
+    for u in [&zoe, &ann, &eva] {
+        put_user(&store, u).await;
+    }
+    let base = now();
+    let at = |n| base + ms(n);
+    let row = |u: &User, subject: &str, created, sent: Option<i64>, done: Option<i64>, last| {
+        EnvelopeRow {
+            sender_user_id: u.id,
+            email_subject: subject.to_owned(),
+            status: match (sent, done) {
+                (None, _) => EnvelopeStatus::Created,
+                (_, None) => EnvelopeStatus::Sent,
+                _ => EnvelopeStatus::Completed,
+            },
+            created_at: at(created),
+            sent_at: sent.map(at),
+            completed_at: done.map(at),
+            last_status_at: at(last),
+            ..envelope(&t, at(created))
+        }
+    };
+    let a = row(&ann, "b", 300, None, None, 300);
+    let b = row(&zoe, "É", 200, Some(700), None, 700);
+    let c = row(&eva, "B", 100, Some(600), Some(900), 900);
+    let d = row(&ann, "a", 400, Some(500), Some(1_000), 1_000);
+    for e in [&a, &b, &c, &d] {
+        put_envelope(&store, e).await;
+    }
+    // An edit moves the draft in the order of `Modified` only.
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_versioned(t.account.id, &t.admin(), &a, 1, None, Some(at(800)))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    for (order, up, down) in [
+        (O::StatusChanged, [&a, &b, &c, &d], [&d, &c, &b, &a]),
+        (O::Modified, [&b, &a, &c, &d], [&d, &c, &a, &b]),
+        (O::Created, [&c, &b, &a, &d], [&d, &a, &b, &c]),
+        // The draft has no such time and stays last.
+        (O::Sent, [&d, &c, &b, &a], [&b, &c, &d, &a]),
+        (O::Subject, [&c, &d, &a, &b], [&b, &a, &d, &c]),
+    ] {
+        for (descending, expected) in [(false, up), (true, down)] {
+            let filter = EnvelopeFilter {
+                order,
+                descending,
+                ..all()
+            };
+            let (got, total) = list_ids(&store, t.account.id, &t.admin(), &filter).await;
+            assert_eq!(got, expected.map(|e| e.id), "{order:?} {descending}");
+            assert_eq!(total, 4);
+        }
+    }
+    // Equal values go by ID, and pages neither repeat nor lose one.
+    let by_id = |list: &[&EnvelopeRow]| {
+        let mut ids: Vec<_> = list.iter().map(|e| e.id).collect();
+        ids.sort_by_key(ToString::to_string);
+        ids
+    };
+    let completed = [vec![c.id, d.id], by_id(&[&a, &b])].concat();
+    let status = [by_id(&[&c, &d]), vec![a.id, b.id]].concat();
+    let sender = [vec![b.id], by_id(&[&a, &d]), vec![c.id]].concat();
+    for (order, expected) in [
+        (O::Completed, completed),
+        (O::Status, status),
+        (O::Sender, sender),
+    ] {
+        let mut got = Vec::new();
+        for start in 0..4 {
+            let filter = EnvelopeFilter {
+                order,
+                start,
+                count: 1,
+                ..all()
+            };
+            got.extend(list_ids(&store, t.account.id, &t.admin(), &filter).await.0);
+        }
+        assert_eq!(got, expected, "{order:?}");
+    }
+
+    let address = |u: &User, name: &str| S::Named {
+        email: u.email.to_ascii_uppercase(),
+        name: name.to_owned(),
+    };
+    for (senders, expected) in [
+        (vec![S::User(ann.id)], vec![a.id, d.id]),
+        (vec![address(&ann, "ann")], vec![a.id, d.id]),
+        (vec![address(&eva, "Éva")], vec![c.id]),
+        (vec![address(&ann, "Ann")], vec![]),
+        (vec![address(&ann, "Zoe")], vec![]),
+        (vec![S::User(UserId::new())], vec![]),
+        (vec![S::User(zoe.id), address(&zoe, "Zoe")], vec![b.id]),
+        (vec![S::User(zoe.id), address(&ann, "ann")], vec![]),
+    ] {
+        let filter = EnvelopeFilter { senders, ..all() };
+        let n = expected.len() as u64;
+        assert_eq!(
+            list_ids(&store, t.account.id, &t.admin(), &filter).await,
+            (expected, n),
+            "{filter:?}"
+        );
+        // It never shows a viewer more than they may see.
+        let (got, total) = list_ids(&store, t.account.id, &t.other(), &filter).await;
+        assert_eq!((got.len(), total), (0, 0), "{filter:?}");
     }
 }
 

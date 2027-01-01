@@ -748,6 +748,9 @@ impl Env {
                 &EnvelopeFilter {
                     kind: EnvelopeKind::Envelope,
                     newest_first: false,
+                    senders: Vec::new(),
+                    order: Default::default(),
+                    descending: false,
                     from: None,
                     to: None,
                     statuses: None,

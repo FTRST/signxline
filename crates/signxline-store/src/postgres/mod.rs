@@ -50,8 +50,8 @@ use crate::{
     DocumentRow, Driver, EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages,
     InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
     NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse,
-    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
-    TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
+    RsaPublicKey, SchemaState, SenderFilter, SigningKey, SourceState, Store, StoreError, TabFilter,
+    TabKind, TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -1356,6 +1356,23 @@ fn push_list_where(
     }
     if let Some(ids) = &f.ids {
         push_in(q, "id", ids.iter().map(|e| e.to_string()));
+    }
+    for sender in &f.senders {
+        match sender {
+            SenderFilter::User(id) => {
+                q.push(" AND sender_user_id = ").push_bind(id.to_string());
+            }
+            SenderFilter::Named { email, name } => {
+                q.push(
+                    // ASCII letters only, as on SQLite.
+                    r#" AND sender_user_id IN (SELECT u.id FROM app_user u WHERE lower(u.email COLLATE "C") = "#,
+                )
+                .push_bind(email.to_ascii_lowercase())
+                .push(" AND u.name = ")
+                .push_bind(name.clone())
+                .push(")");
+            }
+        }
     }
     match &f.folders {
         // The recycle bin only when it is named (D-0004).
@@ -4401,11 +4418,8 @@ impl Tx for PgTx {
         ));
         push_list_where(&mut q, account, viewer, filter);
         // IDs compare byte by byte, as on SQLite, whatever the collation.
-        if filter.newest_first {
-            q.push(" ORDER BY changed_at DESC");
-        } else {
-            q.push(" ORDER BY last_status_at");
-        }
+        q.push(" ORDER BY ")
+            .push(filter.order_sql(r#" COLLATE "C""#));
         q.push(r#", id COLLATE "C" LIMIT "#)
             .push_bind(i64::from(filter.count))
             .push(" OFFSET ")

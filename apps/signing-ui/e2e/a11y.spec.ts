@@ -171,3 +171,19 @@ for (const width of [320, 390, 768, 1280]) {
     });
   }
 }
+
+test("Help stays where it is while the disclosure loads", async ({ page, server }) => {
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/disclosure$/, async route => {
+    await held;
+    await route.fallback();
+  }, { times: 1 });
+  await page.goto(await (await server.send()).mail());
+  const place = () => button(page, "Help").boundingBox();
+  await expect(button(page, "Help")).toBeVisible();
+  const before = await place();
+  release();
+  await expect(button(page, "I agree")).toBeVisible();
+  expect(await place()).toEqual(before);
+});
