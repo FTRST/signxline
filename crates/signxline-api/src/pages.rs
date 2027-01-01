@@ -345,11 +345,6 @@ struct DocumentState {
     pages: Vec<PageRow>,
 }
 
-/// Reads, in `tx`, the envelope as the caller may see it (else
-/// `ENVELOPE_DOES_NOT_EXIST`, D-0130), then the document `raw` names.
-// READING: a `documentId` that is not a caller ID names no document,
-// `INVALID_REQUEST_PARAMETER`, and one the envelope does not have is
-// `DOCUMENT_DOES_NOT_EXIST`, as for `GET …/documents/{documentId}/tabs`.
 /// The transaction of a page read. A signer's read checks their session,
 /// which counts as activity and may settle a deadline, so it writes; any
 /// other read only reads and takes no write lock (#118).
@@ -364,6 +359,11 @@ async fn begin_for(
     }
 }
 
+/// Reads, in `tx`, the envelope as the caller may see it (else
+/// `ENVELOPE_DOES_NOT_EXIST`, D-0130), then the document `raw` names.
+// READING: a `documentId` that is not a caller ID names no document,
+// `INVALID_REQUEST_PARAMETER`, and one the envelope does not have is
+// `DOCUMENT_DOES_NOT_EXIST`, as for `GET …/documents/{documentId}/tabs`.
 async fn read_document(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,

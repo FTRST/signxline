@@ -335,10 +335,13 @@ pub(crate) const BUSY_RETRY: RetryAfter = RetryAfter(5);
 ///
 /// [`StoreError::Busy`]: signxline_store::StoreError::Busy
 pub(crate) fn is_busy(error: &(dyn std::error::Error + 'static)) -> bool {
-    matches!(
-        error.downcast_ref::<signxline_store::StoreError>(),
-        Some(signxline_store::StoreError::Busy(_))
-    )
+    use crate::signing::KeyError;
+    use signxline_store::StoreError;
+    matches!(error.downcast_ref(), Some(StoreError::Busy(_)))
+        || matches!(
+            error.downcast_ref(),
+            Some(KeyError::Store(StoreError::Busy(_)))
+        )
 }
 
 #[cfg(test)]
@@ -611,6 +614,8 @@ mod tests {
         let other = StoreError::Db("disk I/O error".into());
         assert!(super::is_busy(&busy));
         assert!(!super::is_busy(&other));
+        let keys = crate::signing::KeyError::Store(StoreError::Busy("database is locked".into()));
+        assert!(super::is_busy(&keys));
         let answers = [
             (
                 crate::bearer::server_error("t", &busy).into_response(),

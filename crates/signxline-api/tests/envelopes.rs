@@ -4089,6 +4089,8 @@ async fn reads_pass_another_process_writing() {
         .execute(&mut other)
         .await
         .unwrap();
+    // The keys that check the token have to be read again by now.
+    e.clock.set(t0() + Duration::minutes(1));
     let (status, body) = get(&e, &token, &id.to_string(), "?include=recipients").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = list(&e, &token, &format!("{ALL}&include=recipients")).await;
