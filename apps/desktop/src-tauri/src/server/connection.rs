@@ -114,7 +114,7 @@ pub struct Connection {
     pub(super) dir: PathBuf,
     store: Store,
     pub(super) settings: Settings,
-    http: Http,
+    http: std::sync::Arc<Http>,
     inner: Mutex<Inner>,
     browser: Mutex<()>,
     refresh: Mutex<()>,
@@ -132,7 +132,7 @@ impl Connection {
             dir,
             store,
             settings,
-            http,
+            http: std::sync::Arc::new(http),
             inner: Mutex::default(),
             browser: Mutex::default(),
             refresh: Mutex::default(),
@@ -320,15 +320,45 @@ impl Connection {
             return Err(Error::File);
         }
         let old = i.record.take();
-        i.tokens = None;
+        let refresh = i.tokens.take().map(|t| t.refresh);
         i.rest = None;
         i.kept = false;
         let remove = std::mem::take(&mut i.stored);
         drop(i);
-        if remove && let Some(old) = old {
-            self.remove(old.id).await
+        if let Some(old) = old {
+            let refresh = match refresh {
+                Some(t) => Some(t),
+                None if remove => vault::get(&self.store, old.id, &old.server, old.key).await,
+                None => None,
+            };
+            if remove {
+                self.remove(old.id).await
+            }
+            if let Some(refresh) = refresh {
+                self.revoke(old.server, old.key, refresh);
+            }
         }
         self.state().await
+    }
+
+    /// Tells the server that the refresh token is no longer wanted, so that a
+    /// copy of it stops working too. Nothing waits for the answer: the login is
+    /// already gone from this computer, and a server that is away or older
+    /// than the revocation address (404) changes nothing here.
+    fn revoke(&self, server: Address, key: IntegrationKeyId, refresh: Secret) {
+        if !self.settings.revoke {
+            return;
+        }
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            let key = key.to_string();
+            let fields = [
+                ("token", refresh.as_str()),
+                ("token_type_hint", "refresh_token"),
+                ("client_id", key.as_str()),
+            ];
+            let _ = http.revoke(&server, &fields).await;
+        });
     }
 
     pub async fn begin_send(&self) -> Result<Sending, Error> {

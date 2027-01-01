@@ -200,8 +200,46 @@ async fn login_account_choice_restart_and_disconnect() {
     let target = tokio::join!(c.target(), flow).0.unwrap();
     assert_eq!(target.account, ids[1]);
     assert_eq!(target.rest.as_str(), format!("{}/", origin(&server)));
+    let key = c.state().await.unwrap().current.unwrap().key;
+    let mut c = c;
+    c.settings.revoke = true;
     assert!(c.disconnect().await.unwrap().current.is_none());
     assert!(store.entries.lock().unwrap().is_empty());
+    // The server is told, after the login is gone here.
+    let (s, r) = receive(&server).await;
+    assert!(r.starts_with("POST /oauth/revoke "), "{r}");
+    let f: HashMap<_, _> =
+        url::form_urlencoded::parse(r.split_once("\r\n\r\n").unwrap().1.as_bytes())
+            .into_owned()
+            .collect();
+    assert_eq!(f["token"], "rotated");
+    assert_eq!(f["token_type_hint"], "refresh_token");
+    assert_eq!(f["client_id"], key.to_string());
+    assert_eq!(f.len(), 3);
+    reply(s, 200, "").await;
+}
+
+#[tokio::test]
+async fn disconnect_revokes_the_stored_token_and_ignores_an_old_server() {
+    let server = bind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    let mut c = app(&dir, store.clone());
+    let ids = [AccountId::new()];
+    login(&mut c, &server, &ids, 3600).await.unwrap();
+    assert_eq!(store.entries.lock().unwrap().len(), 1);
+    drop(c);
+    // After a restart the token is only in the store.
+    let mut c = app(&dir, store.clone());
+    c.settings.revoke = true;
+    assert!(c.disconnect().await.unwrap().current.is_none());
+    assert!(store.entries.lock().unwrap().is_empty());
+    let (s, r) = receive(&server).await;
+    assert!(r.starts_with("POST /oauth/revoke "), "{r}");
+    assert!(r.contains("token=private-refresh&"), "{r}");
+    // A server without the address: the disconnect has already finished.
+    reply(s, 404, "").await;
+    assert!(c.state().await.unwrap().current.is_none());
 }
 
 #[tokio::test]
