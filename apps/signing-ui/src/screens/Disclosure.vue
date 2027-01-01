@@ -47,18 +47,40 @@ load();
 
 <template>
   <h1 ref="heading" tabindex="-1">{{ t("disclosure.title") }}</h1>
+  <!-- Of the same height before and after the text comes. Otherwise the buttons below
+       move when it comes, and a press on one at that moment is lost (#123). A long text
+       scrolls inside it. -->
+  <div class="reserved" tabindex="0" role="region" :aria-label="t('disclosure.title')">
+    <template v-if="shown">
+      <p v-if="changed" class="error" role="alert">{{ t("disclosure.changed") }}</p>
+      <p>{{ t("disclosure.text", { company: shown.company }) }}</p>
+      <div class="given" :lang="shown.language" dir="auto">{{ shown.text }}</div>
+    </template>
+    <p v-else-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-else>{{ t("wait") }}</p>
+  </div>
   <template v-if="shown">
-    <p v-if="changed" class="error" role="alert">{{ t("disclosure.changed") }}</p>
-    <p>{{ t("disclosure.text", { company: shown.company }) }}</p>
-    <div class="given" :lang="shown.language" dir="auto">{{ shown.text }}</div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <button type="button" class="main" :aria-disabled="busy" @click="agree(shown)">
       {{ t("disclosure.accept") }}
     </button>
   </template>
-  <template v-else-if="error">
-    <p class="error" role="alert">{{ error }}</p>
-    <button type="button" class="main" :aria-disabled="busy" @click="load">{{ t("retry") }}</button>
-  </template>
-  <p v-else>{{ t("wait") }}</p>
+  <button v-else-if="error" type="button" class="main" :aria-disabled="busy" @click="load">{{ t("retry") }}</button>
+  <!-- Keeps the place of the button that comes with the text. -->
+  <button v-else type="button" class="main waiting" tabindex="-1" aria-hidden="true">&nbsp;</button>
 </template>
+
+<style scoped>
+.reserved {
+  height: min(24rem, 60vh);
+  max-width: 40rem;
+  /* Phones hide the scroll bar: the frame shows that the text may go on. */
+  padding: 0 0.75rem;
+  border: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.waiting {
+  visibility: hidden;
+}
+</style>
