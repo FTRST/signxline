@@ -40,6 +40,26 @@ pub struct AccountMetrics {
     pub limits: BTreeMap<String, Option<u32>>,
 }
 
+/// A window of API calls that a process takes calls from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallWindow {
+    pub seconds: u32,
+    /// Unix seconds at which this process's clock ends the window.
+    pub end: i64,
+    pub limit: u32,
+    /// Calls taken earlier in this same window that the process gives back.
+    pub returned: u32,
+}
+
+/// The window as the database counts it, after the take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallCount {
+    pub end: i64,
+    pub taken: i64,
+    /// The window had no room for the take.
+    pub full: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspensionLevel {
     Sending,
@@ -176,6 +196,16 @@ pub trait HostedTx: Send {
         limit: u32,
     ) -> Result<bool, StoreError>;
     async fn cleanup_signups(&mut self, now: OffsetDateTime) -> Result<(), StoreError>;
+    /// Takes up to `want` calls that fit in every window and returns how many,
+    /// with each window's count in the order given. A take that gets nothing
+    /// still counts one call in each window with room: a refused call is a call. Pass the windows in the
+    /// same order everywhere: each row is locked in turn.
+    async fn take_calls(
+        &mut self,
+        account: AccountId,
+        windows: &[CallWindow],
+        want: u32,
+    ) -> Result<(u32, Vec<CallCount>), StoreError>;
 }
 
 macro_rules! hosted_tx {
@@ -581,6 +611,74 @@ macro_rules! hosted_tx {
                         ON CONFLICT(day,kind,key) DO UPDATE SET count=signup_day.count+1 WHERE signup_day.count<$4")
                         .bind(day.to_string()).bind(kind).bind(key).bind(i64::from(limit))
                         .execute(&mut *self.tx).await?.rows_affected()==1)
+                }
+
+                async fn take_calls(
+                    &mut self,
+                    account: AccountId,
+                    windows: &[CallWindow],
+                    want: u32,
+                ) -> Result<(u32, Vec<CallCount>), StoreError> {
+                    let a = account.to_string();
+                    let mut counts = Vec::with_capacity(windows.len());
+                    let mut before = Vec::with_capacity(windows.len());
+                    let mut granted = i64::from(want);
+                    for w in windows {
+                        sqlx::query(
+                            "INSERT INTO account_calls(account_id,seconds,window_end,taken)
+                            VALUES($1,$2,$3,0) ON CONFLICT(account_id,seconds) DO NOTHING",
+                        )
+                        .bind(&a)
+                        .bind(i64::from(w.seconds))
+                        .bind(w.end)
+                        .execute(&mut *self.tx)
+                        .await?;
+                        let r = sqlx::query(concat!(
+                            "SELECT window_end,taken FROM account_calls WHERE account_id=$1 AND seconds=$2",
+                            $lock
+                        ))
+                        .bind(&a)
+                        .bind(i64::from(w.seconds))
+                        .fetch_one(&mut *self.tx)
+                        .await?;
+                        let (end, taken): (i64, i64) = (r.try_get(0)?, r.try_get(1)?);
+                        // A process whose clock is behind counts in the window already open.
+                        let count = match w.end.cmp(&end) {
+                            std::cmp::Ordering::Greater => (w.end, 0),
+                            std::cmp::Ordering::Equal => (end, (taken - i64::from(w.returned)).max(0)),
+                            std::cmp::Ordering::Less => (end, taken),
+                        };
+                        let count = CallCount {
+                            end: count.0,
+                            taken: count.1,
+                            full: count.1 >= i64::from(w.limit),
+                        };
+                        before.push((end, taken));
+                        granted = granted.min((i64::from(w.limit) - count.taken).max(0));
+                        counts.push(count);
+                    }
+                    for ((w, c), before) in windows.iter().zip(&mut counts).zip(before) {
+                        // A refused call still counts where it fits (D-0362).
+                        c.taken += if granted == 0 && want > 0 && c.taken < i64::from(w.limit) {
+                            1
+                        } else {
+                            granted
+                        };
+                        // A refused take that changes nothing writes nothing.
+                        if (c.end, c.taken) == before {
+                            continue;
+                        }
+                        sqlx::query(
+                            "UPDATE account_calls SET window_end=$3,taken=$4 WHERE account_id=$1 AND seconds=$2",
+                        )
+                        .bind(&a)
+                        .bind(i64::from(w.seconds))
+                        .bind(c.end)
+                        .bind(c.taken)
+                        .execute(&mut *self.tx)
+                        .await?;
+                    }
+                    Ok((granted as u32, counts))
                 }
 
                 async fn cleanup_signups(&mut self, now: OffsetDateTime) -> Result<(), StoreError> {

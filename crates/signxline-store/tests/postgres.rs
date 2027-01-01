@@ -1111,3 +1111,21 @@ async fn no_job_during_a_migration_that_outdates_the_worker() {
     assert!(jobs.is_empty(), "{jobs:?}");
     drop_schema(&base, &schema).await;
 }
+
+#[tokio::test]
+async fn hosted_calls() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::hosted_calls(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
+
+#[tokio::test]
+async fn hosted_calls_race() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::hosted_calls_race(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
