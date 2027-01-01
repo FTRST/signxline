@@ -1515,7 +1515,7 @@ impl SigningTx for SqliteTx {
 
     async fn mail_place(&mut self, mail: Uuid) -> Result<Option<MailPlace>, StoreError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {MAIL_COLUMNS}, m.address_hash, m.in_doubt,
+            "SELECT {MAIL_COLUMNS}, m.address_hash, m.in_doubt, m.undelivered,
                     CASE WHEN m.channel='sms' AND m.contact_version<>r.link_version THEN NULL
                          WHEN m.channel='sms' THEN COALESCE(r.primary_number, r.additional_phone ->> 'e164')
                          WHEN r.primary_number IS NOT NULL AND m.kind<>'reminder' THEN NULL
@@ -1554,6 +1554,7 @@ impl SigningTx for SqliteTx {
             envelope: id(&row.try_get::<String, _>("at_envelope")?)?,
             same_address,
             in_doubt: row.try_get::<i64, _>("in_doubt")? > 0,
+            undelivered: row.try_get("undelivered")?,
         }))
     }
 

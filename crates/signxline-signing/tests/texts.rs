@@ -143,21 +143,36 @@ async fn reported() {
 }
 async fn reported_before_the_answer() {
     let (s, p) = setup().await;
-    let e = s.sent(vec![sms(1)]).await;
-    let job = s.jobs().await.remove(0);
+    let e = s.sent(vec![both(1)]).await;
+    let mut text = None;
+    for job in s.jobs().await {
+        let id = job.payload["mail"].as_str().unwrap().parse().unwrap();
+        let mut tx = s.env.store.begin().await.unwrap();
+        let mail = tx.mail(id).await.unwrap().unwrap();
+        tx.rollback().await.unwrap();
+        if mail.channel == signxline_store::Channel::Sms {
+            text = Some(job)
+        }
+    }
+    let job = text.unwrap();
     let barrier = p.pause();
     let early = async {
         barrier.wait().await;
         let id = job.payload["mail"].as_str().unwrap();
-        assert_eq!(report(&s, id, "gone").await, 204);
-        assert_eq!(report(&s, id, "gone").await, 204);
+        assert_eq!(report(&s, id, "stop").await, 204);
+        assert_eq!(report(&s, id, "stop").await, 204);
         barrier.wait().await;
     };
     let (done, ()) = tokio::join!(s.deliver(&job), early);
     done.unwrap();
     assert_eq!(s.count(e, "text_undelivered").await, 1);
     assert_eq!(s.count(e, "mail_sent").await, 1);
-    assert_eq!(s.mails().await.len(), 1);
+    let path = format!("/envelopes/{e}/recipients");
+    let r = s.rest(Method::GET, &path, &json!({})).await;
+    assert_eq!(
+        r["signers"][0]["additionalNotifications"][0]["secondaryDeliveryStatus"],
+        "optedout"
+    );
     assert_eq!(p.take().len(), 1);
 }
 async fn setup() -> (Signing, Arc<Provider>) {

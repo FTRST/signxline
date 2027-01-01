@@ -820,7 +820,11 @@ async fn text_result(
             return tx.commit().await;
         }
         Outcome::Taken => {
-            tx.report_opt_out(envelope, address.e164(), false).await?;
+            // A report that they opted out can come before this answer.
+            let told = tx.mail_place(id).await?.is_some_and(|m| m.undelivered);
+            if !told {
+                tx.report_opt_out(envelope, address.e164(), false).await?;
+            }
             (MailStatus::Sent, MailEnd::Sent)
         }
         Outcome::InDoubt => (MailStatus::Sent, MailEnd::Unconfirmed),

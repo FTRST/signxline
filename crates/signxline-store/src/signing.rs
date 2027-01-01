@@ -362,6 +362,8 @@ pub struct MailPlace {
     /// The result of an attempt isn't known: the mail may have arrived. So it
     /// is from [`SigningTx::begin_mail`] on, until [`SigningTx::refuse_mail`].
     pub in_doubt: bool,
+    /// The provider said that the text did not arrive.
+    pub undelivered: bool,
 }
 
 /// Never updated. The newest one is offered for further fields.

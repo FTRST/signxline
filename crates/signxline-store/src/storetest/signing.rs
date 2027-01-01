@@ -2557,6 +2557,7 @@ pub(super) async fn a_mail_knows_its_place(store: Arc<dyn Store>) {
         envelope: s.envelope.id,
         same_address,
         in_doubt,
+        undelivered: false,
     };
     for mail in [&old, &sender] {
         let found = tx!(s, tx => tx.mail_place(mail.id));
@@ -2571,6 +2572,8 @@ pub(super) async fn a_mail_knows_its_place(store: Arc<dyn Store>) {
         assert_eq!(found, Some(place(mail, same, mail.id == old.id)));
     }
     assert_eq!(tx!(s, tx => tx.mail_place(Uuid::new_v4())), None);
+    // Only a text has a report of the provider.
+    assert!(!tx!(s, tx => tx.text_undelivered(old.id)));
     // One that has ended isn't begun.
     assert!(tx!(s, tx => tx.finish_mail(new.id, MailStatus::Dropped)));
     for id in [new.id, Uuid::new_v4()] {

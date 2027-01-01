@@ -108,7 +108,8 @@ fn reason(bytes: &[u8]) -> (Refusal, Option<String>) {
     #[derive(serde::Deserialize)]
     struct Error {
         reason: Option<String>,
-        code: Option<String>,
+        // Some send a number.
+        code: Option<serde_json::Value>,
     }
     let Ok(error) = serde_json::from_slice::<Error>(bytes) else {
         return (Refusal::Other, None);
@@ -120,6 +121,11 @@ fn reason(bytes: &[u8]) -> (Refusal, Option<String>) {
     };
     let code = error
         .code
+        .and_then(|code| match code {
+            serde_json::Value::String(text) => Some(text),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
         .map(|s| {
             s.chars()
                 .filter(char::is_ascii_alphanumeric)
@@ -270,6 +276,16 @@ mod tests {
             Ok(Report::Undelivered {
                 why: Refusal::OptedOut,
                 code: Some("Z1".into())
+            })
+        );
+        assert_eq!(
+            read(
+                &["Bearer private"],
+                r#"{"status":"undelivered","reason":"opted_out","code":21610}"#
+            ),
+            Ok(Report::Undelivered {
+                why: Refusal::OptedOut,
+                code: Some("21610".into())
             })
         );
         assert_eq!(

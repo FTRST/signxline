@@ -4272,7 +4272,8 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - If a text did not arrive, put that in the trail with the provider's code and
   send the sender the same mail as for a refusal, once for each text. Ignore
   reports of progress and repeats. Take a report that comes before the answer
-  to our own request. Report `optedout` if that was the reason.
+  to our own request. Report `optedout` if that was the reason, also if
+  another text was taken meanwhile: the report is the newer news.
 - The text still counts as sent, for the limit and for reminders, since the
   provider charged for it. Nothing is sent again by itself.
 - Texts with codes have no report: the person waits for it and can ask again.
