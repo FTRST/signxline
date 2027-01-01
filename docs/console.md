@@ -33,6 +33,13 @@ delete a key.
 
 Each change goes to the account's audit log.
 
+## All accounts
+
+Only the operators of the server see **All accounts**. It lists every account with its use.
+Choose one to change its limits, to suspend it or to lift a suspension. The page shows no
+envelopes. [Running signxline for others](hosting.md#the-operators-page) says how to
+become an operator.
+
 ## Manage people
 
 Only account administrators see **Manage people**. It is available when you sign in

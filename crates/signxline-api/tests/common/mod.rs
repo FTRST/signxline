@@ -1954,6 +1954,10 @@ forward_tx! { HostedTx,
     users_in_use(account: AccountId) -> Result<i64, StoreError>;
     usage(account: AccountId, day: time::Date) -> Result<signxline_store::AccountUsage, StoreError>;
     suspension(account: AccountId) -> Result<Option<signxline_store::Suspension>, StoreError>;
+    search_accounts(query: &signxline_store::AccountSearch) -> Result<(Vec<signxline_store::HostedAccount>, i64), StoreError>;
+    operators() -> Result<Vec<(UserId, OffsetDateTime)>, StoreError>;
+    is_operator(user: UserId) -> Result<bool, StoreError>;
+    set_operator(user: UserId, since: Option<OffsetDateTime>) -> Result<bool, StoreError>;
     account_metrics() -> Result<std::collections::BTreeMap<AccountId, signxline_store::AccountMetrics>, StoreError>;
     set_suspension(lock: &RightsLock, value: Option<&signxline_store::Suspension>) -> Result<(), StoreError>;
     insert_signup(row: &signxline_store::Signup) -> Result<(), StoreError>;

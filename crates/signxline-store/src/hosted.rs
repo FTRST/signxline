@@ -1,6 +1,6 @@
 //! Account quotas and sign-up. Calendar days and months are UTC.
 use crate::{RightsLock, StoreError};
-use signxline_core::{AccountId, EnvelopeId};
+use signxline_core::{AccountId, EnvelopeId, UserId};
 use std::collections::BTreeMap;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
@@ -38,6 +38,29 @@ pub struct AccountMetrics {
     pub storage: i64,
     pub level: Option<String>,
     pub limits: BTreeMap<String, Option<u32>>,
+}
+
+/// What the operator's list shows of an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedAccount {
+    pub id: AccountId,
+    pub name: String,
+    pub suspended: Option<SuspensionLevel>,
+    /// In the month of the query.
+    pub envelopes: i64,
+    /// Active and invited.
+    pub users: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountSearch {
+    /// Part of the name, or a whole ID.
+    pub text: Option<String>,
+    pub suspended: bool,
+    /// The month that holds it.
+    pub day: Date,
+    pub offset: i64,
+    pub limit: i64,
 }
 
 /// A window of API calls that a process takes calls from.
@@ -117,6 +140,20 @@ pub trait HostedTx: Send {
     async fn hosted_accounts(&mut self) -> Result<Vec<AccountId>, StoreError> {
         Err(StoreError::Db("Account listing unavailable".into()))
     }
+    /// The accounts by name, and how many match.
+    async fn search_accounts(
+        &mut self,
+        query: &AccountSearch,
+    ) -> Result<(Vec<HostedAccount>, i64), StoreError>;
+    /// Who may open the operator's page, and since when.
+    async fn operators(&mut self) -> Result<Vec<(UserId, OffsetDateTime)>, StoreError>;
+    async fn is_operator(&mut self, user: UserId) -> Result<bool, StoreError>;
+    /// `None` removes the user. False if nothing changed.
+    async fn set_operator(
+        &mut self,
+        user: UserId,
+        since: Option<OffsetDateTime>,
+    ) -> Result<bool, StoreError>;
     /// Missing fields inherit the default. A null value means unlimited.
     async fn account_limits(
         &mut self,
@@ -308,6 +345,101 @@ macro_rules! hosted_tx {
                         .fetch_all(&mut *self.tx)
                         .await?;
                     ids.iter().map(|s| crate::time_text::id(s)).collect()
+                }
+
+                async fn search_accounts(
+                    &mut self,
+                    query: &AccountSearch,
+                ) -> Result<(Vec<HostedAccount>, i64), StoreError> {
+                    let text = query.text.as_ref().map(|t| t.to_lowercase());
+                    let contains = crate::directory::Dialect($lock.is_empty()).contains("a.name", "$1");
+                    let matches = format!(
+                        "FROM account a LEFT JOIN account_suspension s ON s.account_id=a.id
+                         WHERE (CAST($1 AS TEXT) IS NULL OR a.id=$1 OR {contains})
+                         AND (NOT $2 OR s.level IS NOT NULL)"
+                    );
+                    let count = format!("SELECT count(*) {matches}");
+                    let total = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
+                        .bind(&text)
+                        .bind(query.suspended)
+                        .fetch_one(&mut *self.tx)
+                        .await?;
+                    // The counts are made for the rows of the page only.
+                    let page = format!(
+                        "SELECT p.*,
+                         coalesce((SELECT envelopes FROM account_month m
+                            WHERE m.account_id=p.id AND m.month=$3),0) AS envelopes,
+                         (SELECT count(*) FROM membership u WHERE u.account_id=p.id AND u.status='active') +
+                         (SELECT count(*) FROM invitation i
+                            WHERE i.account_id=p.id AND i.user_id IS NULL AND i.closed_at IS NULL) AS users
+                         FROM (SELECT a.id,a.name,s.level {matches}
+                            ORDER BY lower(a.name),a.id LIMIT $4 OFFSET $5) p
+                         ORDER BY lower(p.name),p.id"
+                    );
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(page))
+                        .bind(&text)
+                        .bind(query.suspended)
+                        .bind(month(query.day))
+                        .bind(query.limit)
+                        .bind(query.offset)
+                        .fetch_all(&mut *self.tx)
+                        .await?;
+                    let rows = rows.into_iter().map(|r| {
+                        let level: Option<&str> = r.try_get("level")?;
+                        Ok(HostedAccount {
+                            id: crate::time_text::id(r.try_get("id")?)?,
+                            name: r.try_get("name")?,
+                            suspended: level.map(SuspensionLevel::read).transpose()?,
+                            envelopes: r.try_get("envelopes")?,
+                            users: r.try_get("users")?,
+                        })
+                    });
+                    Ok((rows.collect::<Result<_, StoreError>>()?, total))
+                }
+
+                async fn operators(&mut self) -> Result<Vec<(UserId, OffsetDateTime)>, StoreError> {
+                    sqlx::query("SELECT user_id,added_at FROM operator ORDER BY added_at,user_id")
+                        .fetch_all(&mut *self.tx)
+                        .await?
+                        .into_iter()
+                        .map(|r| {
+                            let id = crate::time_text::id(r.try_get("user_id")?)?;
+                            Ok((id, ($read)(r.try_get("added_at")?)?))
+                        })
+                        .collect()
+                }
+
+                async fn is_operator(&mut self, user: UserId) -> Result<bool, StoreError> {
+                    Ok(
+                        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM operator WHERE user_id=$1)")
+                            .bind(user.to_string())
+                            .fetch_one(&mut *self.tx)
+                            .await?,
+                    )
+                }
+
+                async fn set_operator(
+                    &mut self,
+                    user: UserId,
+                    since: Option<OffsetDateTime>,
+                ) -> Result<bool, StoreError> {
+                    let done = match since {
+                        Some(at) => {
+                            sqlx::query("INSERT INTO operator(user_id,added_at) VALUES ($1,$2)
+                                ON CONFLICT(user_id) DO NOTHING")
+                                .bind(user.to_string())
+                                .bind($stamp(at))
+                                .execute(&mut *self.tx)
+                                .await?
+                        }
+                        None => {
+                            sqlx::query("DELETE FROM operator WHERE user_id=$1")
+                                .bind(user.to_string())
+                                .execute(&mut *self.tx)
+                                .await?
+                        }
+                    };
+                    Ok(done.rows_affected() == 1)
                 }
 
                 async fn send_usage(&mut self, account: AccountId, day: Date) -> Result<(i64, i64), StoreError> {

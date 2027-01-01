@@ -32,6 +32,9 @@ that a key is for an account's members only, or that a brand is for some groups 
 - The API and webhooks give the reason of a recipient who declined (`declinedReason`).
 - If a text turns out not to have arrived, the sender gets a mail and the history says so.
   Twilio and your own adapter can report it.
+- The console has a page for the operator of the server: all accounts with their use, limits
+  and suspension. `signxline operator add` says who may open it. A change of limits is now in
+  the account's audit log, also when it is made on the command line.
 
 ### Fixed
 

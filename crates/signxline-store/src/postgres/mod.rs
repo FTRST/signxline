@@ -242,6 +242,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "text_reports",
         sql: include_str!("../../migrations/postgres/0037_text_reports.sql"),
     },
+    Migration {
+        version: 38,
+        name: "operator",
+        sql: include_str!("../../migrations/postgres/0038_operator.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never

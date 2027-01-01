@@ -4453,6 +4453,15 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   key that the operator disables still run out by themselves.
 - Admins can't change or delete the operator's keys: other accounts may depend on them.
 
+## D-0369: The operator's page
+
+signxline's own choice (#150). An operator is a user that the command line
+names. No API and no admin can make one. Someone with a password needs a second factor, asked again
+on each request; someone who only signs in at a provider has the provider's. The role gives no rights in an
+account and shows no envelopes. The page can do what `signxline account quota`, `suspend`, `resume` and
+`usage` do. Every request is recorded, reading too, and each change names the person in the
+account's audit log.
+
 ## D-0440: Original agreements and the sender's notice
 
 - **Basis:** [Plan 4.4](../superpowers/specs/2026-12-30-signxline-plan-4.4-starter-library-design.md)

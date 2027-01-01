@@ -140,6 +140,8 @@ pub fn deleted_cookies(dev_http: bool) -> [HeaderValue; 2] {
 pub enum AccountLock {
     Switch(signxline_core::AccountId),
     Change,
+    /// Any account, to change it. Only an operator gets its lock.
+    Operate(signxline_core::AccountId),
 }
 
 pub async fn checked_grant(
@@ -168,11 +170,20 @@ pub async fn checked_grant(
     {
         accounts.push(id);
     }
+    let operated = match requested {
+        Some(AccountLock::Operate(id))
+            if tx.is_operator(candidate.user_id).await? && tx.get_account(id).await?.is_some() =>
+        {
+            accounts.push(id);
+            Some(id)
+        }
+        _ => None,
+    };
     accounts.sort_unstable();
     accounts.dedup();
     let mut destination = None;
     for id in accounts {
-        let change = matches!(requested, Some(AccountLock::Change));
+        let change = matches!(requested, Some(AccountLock::Change)) || Some(id) == operated;
         let lock = if change {
             tx.change_rights(id).await?
         } else {

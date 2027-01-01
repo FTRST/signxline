@@ -253,7 +253,8 @@ impl Dialect {
             "p.settings->>'allowAccountManagement'='true'"
         }
     }
-    fn contains(&self, column: &str, param: &str) -> String {
+    /// For a `param` in lower case.
+    pub fn contains(&self, column: &str, param: &str) -> String {
         if self.0 {
             format!(
                 "({param} || char(0) || {column}) COLLATE directory_search = ({param} || char(0) || {param})"
