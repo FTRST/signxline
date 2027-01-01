@@ -1,0 +1,285 @@
+# Responsive signing: images, merged cells, and list, radioGroup and note fields in HTML sources (#116)
+
+Status: draft of 2027-01-01. The decisions in §9 are the builder's. The
+maintainer hasn't seen them yet, and the claim on #116 is confirmed (label
+`claimed`, 2026-12-31). §10 lists what the maintainer should look at
+first.
+
+Sources: main at 6060eb75; the Plan 2.4 design
+(`2026-12-27-signxline-plan-2.4-responsive-signing-design.md`, §4, §4.1, §6,
+§8), D-0241, D-0244, D-0246, D-0249; the public pages
+[Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive.md)
+and [Setting tabs in HTML documents](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/setting-tabs.md);
+the pinned v2.1 spec (`listTabs`, `radioGroupTabs`, `noteTabs`); the pinned
+node example 038 (`demo_documents/order_form.html` at 079c5eb2).
+
+## 1. Purpose
+
+Plan 2.4 refuses five things in `documents[].htmlDefinition.source` with a
+400 that names them, because dropping any of them would change what the signer
+sees. This item makes each of them work in both views that come from the one
+layout (D-0240): the PDF of record, with its tabs at the spots, and the
+reflowed view of the signing page.
+
+### 1.1 Done when
+
+- `<img src="data:image/png|jpeg|gif;base64,…">` is shown in the PDF and in
+  the reflowed view, at the same size ratio, from bytes the server decoded
+  and wrote again itself.
+- `colspan` and `rowspan` (2 to 12) lay out as merged cells in the PDF and in
+  the reflowed view. Example 038's `colspan="3"` no longer stops it (its
+  formula tabs still do, as the matrix says).
+- `data-ds-type="list"`, `data-ds-type="radioGroup"` and `data-ds-type="note"`
+  tags, and JSON markers for `listTabs`, `radioGroupTabs` (`{{"groupName": …,
+  "value": …}}`, as the public page shows) and `noteTabs`, become the same
+  tabs a JSON request would make. Each passes the tab rules those types
+  already have.
+- The matrix row, D-0241, D-0244, D-0246 and D-0249 say what changed. The
+  refusal messages that named these five are gone, and tests pin every new
+  refusal.
+
+### 1.2 Out of scope
+
+- Formula tabs (refused everywhere), smart sections, and image links of any
+  kind (`http:`, `https:`, `cid:`, relative URLs): the public page says HTML
+  sent directly takes images as base64 only, and the server makes no outside
+  requests.
+- `map` and `area` (clickable regions) stay refused: a link in the reflowed
+  view isn't clickable (D-0241), so they would mean nothing.
+- `background-image` and other CSS images: styles other than the checked ones
+  are dropped, and a picture dropped without a word would change the page, so
+  a style naming an image is refused by name (new, §3.4).
+- Template sources (Plan 2.2 format). These are additions to the resolved
+  document only, like `number` today; a native template still refuses them.
+
+### 1.3 What would make this a failure
+
+- A picture, a merged cell or a choice that the PDF and the phone view show
+  differently.
+- Sender image bytes sent to a signer's browser or into the PDF as they came,
+  so that a crafted file reaches a decoder other than ours.
+- A stored document that an older server reads as an error in the middle of a
+  rolling upgrade.
+- A list or radio value that a signer can choose on the phone but the PDF
+  doesn't show, or the other way round.
+
+## 2. Approaches
+
+1. **Extend the resolved document (chosen).** An `image` block, `colspan` and
+   `rowspan` on cells, and three spot kinds (`list`, `radio`, `note`) join
+   the model of `signxline-templates`, marked as the resolved document's only.
+   The page layout, `reflow_tree`, `html(&Filled)` and the signing app learn
+   them. One layout keeps both views equal, as D-0240 asks.
+2. Keep refusing images and merged cells, and add only the three fields. Less
+   work, but example 038 keeps failing on its `colspan`, and images are the
+   most asked-for part of an HTML document (logos).
+3. Pass images through to the signing page as `data:` URLs. Rejected: it
+   sends sender bytes to every signer's browser unchecked (§7).
+
+## 3. Images
+
+### 3.1 What is read
+
+- `<img>` with `src` `data:image/png;base64,…`, `data:image/jpeg;base64,…`
+  or `data:image/gif;base64,…`. Any other scheme or media type is refused by
+  name (`img src must be a data: URL of a PNG, JPEG or GIF image`). Only the
+  first frame of a GIF is shown. Our choice: an animated picture can't be
+  part of a PDF of record.
+- `alt` becomes the image's text in the PDF's tags and in the reflowed view
+  (at most 200 characters, no control or direction characters, like
+  `title`). Without `alt` the image is decorative (tagged as an artifact,
+  `alt=""` in the view).
+- `width` and `height` (whole CSS pixels, read as points: 1 to 10000) size
+  it. With one of them the other keeps the picture's ratio. With neither,
+  the picture's own pixel size is used, at 72 per inch. In every case it is
+  made smaller, keeping its ratio, to fit the width of its column and the
+  height of one page.
+- The `style` attributes `width`/`height` are treated as above when they are
+  plain `px` or `pt`; anything else that sizes an image is refused by name,
+  as for text (D-0241).
+- An image inside a paragraph or a cell starts a block of its own at that
+  place (our choice: the layout has no inline images, and a logo next to
+  text still shows, one line lower). An image inside a heading, a list item's
+  text or a table header is allowed the same way.
+- An image with a field attribute (`data-ds-type`) stays refused, like every
+  other refused-then-allowed tag (D-0246 rule).
+
+### 3.2 Decoding and limits
+
+- The bytes are decoded in the render worker child (D-0247) with the `image`
+  crate, already in Cargo.lock, with limits set before decoding: at most
+  4096 × 4096 pixels and 16 million pixels each, 64 MiB of decoded pixels for
+  the whole source, and at most 100 images. The base64 counts toward the
+  2 MiB source limit already (D-0248), so no separate byte limit is needed.
+- Each picture is written again by the worker as an 8-bit PNG (with alpha
+  when it has any) or, when it was a JPEG, as a baseline JPEG at quality 90.
+  Only these rewritten bytes are stored and used. A file that fails to
+  decode is a 400 naming the image's place (`documents[0].htmlDefinition.source:
+  image 2 can't be read`).
+
+### 3.3 Where the bytes are kept and how they are shown
+
+- In the stored resolved document (`reflow_document`), as base64 of the
+  rewritten bytes, with the picture's pixel size and its layout box. No new
+  table: the document row already holds the source, which is at most 2 MiB.
+- PDF: drawn by krilla (already in the tree) at the laid box, as part of the
+  same layout, tagged as a `Figure` with `alt`.
+- Reflowed view: the tree has `{"type": "image", "ref": <n>, "width": …,
+  "height": …, "alt": …}`. The signing app fetches the picture from a new
+  route, `GET /signing/api/sessions/{id}/documents/{doc}/reflow/images/{n}`,
+  with the same access as the reflow fetch, and gets the rewritten bytes
+  with a fixed `Content-Type` (`image/png` or `image/jpeg`),
+  `X-Content-Type-Options: nosniff`, `Content-Disposition: inline` and the
+  signing page's CSP (`img-src 'self'` already allows it). The previews of
+  `ResponsiveHtml_Post…Preview` write `<img alt="…" width height>` with a
+  `data:` URL of the rewritten bytes, since they are one HTML string
+  returned to the sender.
+
+### 3.4 CSS images
+
+`background-image`, `list-style-image`, `border-image`, `content` with
+`url(…)` and any other declaration with `url(…)` in an inline style are refused
+by name. Today the other declarations are dropped; dropping these would hide
+a picture the sender meant to show.
+
+## 4. Merged cells
+
+- `colspan` and `rowspan` take a whole number 1 to 12. `0`, blank, or a
+  value that isn't a number is refused by name. The table's grid (the sum of
+  the spans of the first row, 1 to 12 columns, D-0248) must be filled
+  exactly by every row once the spans coming down from the rows above are
+  counted. A table that leaves a hole or overlaps is refused by name,
+  naming the row (our choice: a browser fills holes with nothing and moves
+  cells, and the signer would see a different table than the sender).
+- The model: `Cell` gains `colspan` and `rowspan` (default 1), and
+  `colwidth` becomes one width per spanned column, as the template format's
+  editor has it. A native template still refuses spans other than 1.
+- PDF: a cell spans the widths of its columns. Rows joined by a `rowspan`
+  are one unit on a page: they move to the next page together, and a group
+  taller than one page is `UNABLE_TO_LOAD_DOCUMENT` naming the document
+  (our choice; a cell split between pages would break its text in two
+  places).
+- Reflowed view: a `tableCell`/`tableHeader` node carries `colspan` and
+  `rowspan` when they aren't 1, and the app renders them as such. `html()`
+  writes them as attributes.
+- A field inside a merged cell is placed as in any cell.
+
+## 5. Fields: list, radioGroup and note
+
+Each is a new spot kind of the resolved document. A spot becomes the tab of
+its type with the same rules as a JSON tab of that type (D-0145, D-0354
+account switches included): an account that turned list, radio or note
+fields off is refused as for JSON.
+
+### 5.1 `list` (a drop-down)
+
+- Tag: `<select data-ds-type="list" name="…">` with `<option>` children.
+  `value` of each option is the item's `value`, its text the item's `text`
+  (both required, at most 100 characters; our choice, as `listItems` has no
+  documented limit on the page — see §9), `selected` pre-selects it (at most
+  one). 1 to 100 options; `optgroup` is refused by name. The `select`'s
+  `required`, `title` and `width` work as for other tags (D-0246).
+- Marker: `{{"tabLabel": "X"}}` naming a `listTabs` item of the request,
+  whose `listItems` it keeps.
+- PDF and view: drawn as a box with the chosen text (empty until chosen).
+  The view offers the list as a `select`, the same control the pages use.
+
+### 5.2 `radioGroup` (one choice of several)
+
+- Marker, as the public page documents: `{{"groupName": "G", "value":
+  "V"}}` places the radio `V` of the request's `radioGroupTabs` item `G`.
+  Every radio of the group needs exactly one marker, and every marker must
+  name a radio that exists; otherwise 400 naming the group and value.
+- Tag (our choice, the page shows none): `<input type="radio"
+  data-ds-type="radioGroup" name="G" value="V">`, `checked` on at most one
+  per group. The radios of one `name` form one group for one recipient; a
+  group whose radios name different recipients is refused by name.
+- The group keeps the rules of JSON radio groups (one value, `selected` on at
+  most one, the group's `required`).
+- Model: spot kind `radio` with `group` and `value`. Each radio is laid as a
+  small square spot in the text where it stands (the same size as a
+  checkbox); the group is one `radioGroupTabs` item whose radios sit at
+  those spots.
+
+### 5.3 `note`
+
+- Tag: `<span data-ds-type="note" value="…">` (or the element's text when it
+  has no `value`), with a role or recipient like any field. Marker: a
+  `noteTabs` item by `tabLabel`.
+- A note is read-only and shows its text to its own recipient, as a note
+  tab on pages does in signxline today. In the reflowed view another
+  recipient sees `{"other": "note"}`, as for every other field of someone
+  else (D-0244), so a note's text stays with its recipient.
+- `required`, `readonly` and `maxlength` on a note are refused by name (they
+  mean nothing for it).
+
+## 6. Storage and upgrade
+
+- The stored resolved document gets `REFLOW_VERSION` 2 only when it uses one
+  of the new parts; every other document is still written as version 1, byte
+  for byte as today.
+- A server older than this change answers 500 for a version-2 document on the
+  reflow fetch and the previews (`stored_reflow`), and its layout code would
+  never have made one. To keep a rolling upgrade from mixing them, one
+  migration with no table change (`SELECT 1;`) carries `-- oldest-server:
+  this` (number taken at merge). Question 2 in §10 asks whether the
+  maintainer prefers that, or a version-2 document that an older server
+  falls back from (it can't: old code is fixed), or no fence at all.
+- No new column or table.
+
+## 7. Security
+
+- Picture bytes go through one decoder, in the render worker child with its
+  CPU, memory and time limits, and only bytes the worker wrote reach the PDF,
+  the store and the browser. The image route has a fixed content type and
+  `nosniff`, and the signing page's CSP stays as it is.
+- Pixel and count limits are set on the decoder before decoding, so a
+  decompression bomb stops at the header.
+- `alt`, option texts, values, group names and note texts are escaped
+  wherever written and pass the control-character checks of `title`.
+
+## 8. Tests
+
+- `signxline-templates`: reader tests for each new tag, attribute and
+  refusal; layout tests (merged columns widths, a rowspan group moving to
+  the next page, a group taller than a page refused, an image shrunk to its
+  column, the ratio kept with one of `width`/`height`); `reflow_tree` and
+  `html()` output for each new node; decoding limits (a 5000 × 5000 PNG
+  header refused before decoding, a corrupt JPEG refused); GIF first frame.
+- API: envelope create with each new field kind as a tag and as a marker,
+  the tabs answered by `GET …/tabs`, account switches refusing them; the
+  image route (access, content type, `nosniff`, 404 for another recipient's
+  document they can't see); the previews with an image.
+- Signing: a list chosen and a radio selected through the reflowed view end
+  as the same values in the completed PDF as through the pages.
+- Signing UI (vitest and e2e): the new nodes render; radios and lists work by
+  keyboard.
+- Example 038: its source reads without the `colspan` error and stops only
+  at its formula tabs.
+
+## 9. Decisions
+
+No new IDs: Plan 2.4's block (D-0240 to D-0249) is full, so these amend its
+entries in place (question 1 in §10).
+
+| Amends | Choice |
+|---|---|
+| D-0241 | `img` with `data:` PNG, JPEG or GIF; decoded and rewritten by the worker; limits 4096 px a side, 16 Mpx each, 64 MiB decoded in all, 100 images; first GIF frame; an image starts its own block; `alt` 200 characters; CSS `url(…)` refused by name; `map`/`area` still refused. |
+| D-0241 | `colspan`/`rowspan` 1 to 12; the grid must be filled exactly; rows joined by a rowspan stay on one page, a group taller than a page is `UNABLE_TO_LOAD_DOCUMENT`. |
+| D-0246 | `list` from `select`/`option` (1 to 100 options, 100 characters each, one `selected`, no `optgroup`); `radioGroup` by the documented marker and by `input type=radio` tags; `note` with `value` or its text, read-only, no `required`/`readonly`/`maxlength`. |
+| D-0244 | The reflowed tree gains `image` (with a fetch route) and cell spans; another recipient's note shows as `{"other": "note"}`. |
+| D-0249 | Images kept inside the stored resolved document; version 2 only for documents that use the new parts; a fence migration with `oldest-server: this`. |
+
+## 10. For the maintainer first
+
+1. **Decision IDs.** Plan 2.4's block is full. Is amending D-0241, D-0244,
+   D-0246 and D-0249 in place right, or do you want a new block for #116?
+2. **Rolling upgrade.** An old server answers 500 for a version-2 resolved
+   document. Is an empty migration with `oldest-server: this` the right
+   fence, or do you accept that, during an upgrade, an old process can fail
+   the reflow fetch of a new document (the app then shows the pages)?
+3. **Images inline.** An image inside a paragraph starts its own block (one
+   line lower than the text beside it). Is that acceptable, or should small
+   inline images (icons) stay refused until the layout has inline pictures?
+4. **One PR.** The five parts touch the same reader, layout and view. Is one
+   PR for all five right, as AGENTS.md says, even though it will be large?
