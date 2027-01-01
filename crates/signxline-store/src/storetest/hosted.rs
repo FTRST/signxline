@@ -1,5 +1,8 @@
 use super::*;
-use crate::{SendLimits, SendReservation::*, Signup, SignupProvider, Suspension, SuspensionLevel};
+use crate::{
+    CallCount, CallWindow, SendLimits, SendReservation::*, Signup, SignupProvider, Suspension,
+    SuspensionLevel,
+};
 
 pub async fn hosted_upgrade(store: Arc<dyn Store>) {
     let all = store.migrations();
@@ -366,4 +369,107 @@ pub async fn hosted_races(store: Arc<dyn Store>) {
         .expect("deadlock");
         assert_ne!(x, y);
     }
+}
+
+fn window(seconds: u32, end: i64, limit: u32, returned: u32) -> CallWindow {
+    CallWindow {
+        seconds,
+        end,
+        limit,
+        returned,
+    }
+}
+
+pub async fn hosted_calls(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let a = team(&store, "A").await.account.id;
+    let b = team(&store, "B").await.account.id;
+    let take = async |account, windows: &[CallWindow], want| {
+        let mut tx = store.begin().await.unwrap();
+        let r = tx.take_calls(account, windows, want).await.unwrap();
+        tx.commit().await.unwrap();
+        r
+    };
+    let count = |end, taken, full| CallCount { end, taken, full };
+    // The smallest room of the windows bounds what is granted.
+    let (hour, burst) = (window(3600, 3600, 10, 0), window(30, 30, 4, 0));
+    assert_eq!(
+        take(a, &[hour, burst], 3).await,
+        (3, vec![count(3600, 3, false), count(30, 3, false)])
+    );
+    assert_eq!(
+        take(a, &[hour, burst], 3).await,
+        (1, vec![count(3600, 4, false), count(30, 4, false)])
+    );
+    // A refused call counts in the windows that have room.
+    assert_eq!(
+        take(a, &[hour, burst], 3).await,
+        (0, vec![count(3600, 5, false), count(30, 4, true)])
+    );
+    // Another account has its own count.
+    assert_eq!(take(b, &[burst], 1).await, (1, vec![count(30, 1, false)]));
+    // A new burst window starts at zero; unused calls go back to the hour.
+    let burst = window(30, 60, 4, 0);
+    let hour_back = window(3600, 3600, 10, 2);
+    assert_eq!(
+        take(a, &[hour_back, burst], 8).await,
+        (4, vec![count(3600, 7, false), count(60, 4, false)])
+    );
+    // A process whose clock is behind counts in the open window and gives nothing back.
+    let late = window(30, 30, 4, 4);
+    assert_eq!(take(a, &[late], 1).await, (0, vec![count(60, 4, true)]));
+    // More given back than taken stops at zero; a limit of 0 grants nothing.
+    assert_eq!(
+        take(a, &[window(3600, 3600, 10, 99)], 0).await,
+        (0, vec![count(3600, 0, false)])
+    );
+    assert_eq!(
+        take(a, &[window(3600, 3600, 0, 0)], 5).await,
+        (0, vec![count(3600, 0, true)])
+    );
+    // A new hour starts at zero even with calls given back.
+    assert_eq!(
+        take(a, &[window(3600, 7200, 10, 3)], 10).await,
+        (10, vec![count(7200, 10, false)])
+    );
+}
+
+/// Two processes at once never take more calls than the limit, also when
+/// the account's row doesn't exist yet.
+pub async fn hosted_calls_race(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let a = team(&store, "A").await.account.id;
+    for end in [30, 60] {
+        let gate = overlap_gate(&store);
+        let compete = async || {
+            let mut tx = store.begin().await.unwrap();
+            if let Some(g) = &gate {
+                g.wait().await;
+            }
+            let (n, _) = tx
+                .take_calls(a, &[window(3600, 3600, 100, 0), window(30, end, 3, 0)], 2)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            n
+        };
+        let (x, y) = timeout(RACE_WAIT, async { tokio::join!(compete(), compete()) })
+            .await
+            .expect("deadlock");
+        assert_eq!((x.min(y), x.max(y)), (1, 2));
+    }
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.take_calls(a, &[window(3600, 3600, 100, 0)], 0)
+            .await
+            .unwrap(),
+        (
+            0,
+            vec![CallCount {
+                end: 3600,
+                taken: 6,
+                full: false
+            }]
+        )
+    );
 }

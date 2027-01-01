@@ -4341,7 +4341,7 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Basis:** The published headers `X-RateLimit-*` and `X-BurstLimit-*` and the two
   `APIINVOCATION_LIMIT_EXCEEDED` codes. The status `429` follows RFC 6585.
 - **Decision:** Count the calls of members in fixed windows of a clock hour and of 30 seconds,
-  in each process (as D-0128). Send the headers only to accounts with such a limit, on
+  for all processes together (D-0367; until then in each process, as D-0128). Send the headers only to accounts with such a limit, on
   every answer. A refusal adds `Retry-After`. Calls of other people don't count.
 
 ## D-0363: Suspended accounts
@@ -4378,6 +4378,34 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Decision:** `USER_LIMIT_EXCEEDED` and `STORAGE_LIMIT_EXCEEDED` with `400`, and
   `ACCOUNT_SUSPENDED` with `403`. In a list of users, each refused one gets its code
   in `errorDetails`, and the answer as a whole is a success.
+
+## D-0367: API calls counted for all processes
+
+- **Basis:** Issue #153, a follow-up to Plan 3.6 (§11 of its design): the limit
+  must hold for the account, not for each process, without a write to the database
+  for each call. The published pages say nothing about how servers share a count.
+- **Decision:** The table `account_calls` keeps, per account and window, the end of
+  the window and the calls taken in it. A process takes a block of calls in one
+  short transaction and serves calls from it in memory: an eighth of the room left
+  in the fullest window, at least 1 and at most 50. A process takes for an account
+  one block at a time: requests that arrive together wait for that take and are
+  served from its block. A take that ends after the block moved on to later windows
+  leaves it as it is; its calls are left unused. The database never grants more than
+  the limit in a window. Calls left in a block when a 30-second window ends go back
+  to the hour at the next take; those of a process that stops or goes idle are lost
+  until the window ends, so another process can be refused early by at most one
+  block per process. A take that gets nothing still counts the call in the windows
+  with room, as before (a refused call is a call); the refusal then holds in that
+  process for the rest of that second without asking the database again. Windows end
+  by the clock of the process that opens them; a process whose clock is behind
+  counts in the window already open. With clocks that differ, a process can still
+  serve the rest of its block after another one has opened the next window, so a
+  window can see up to one block per process more than its limit.
+  `x-ratelimit-reset` and `Retry-After` both use the end the database holds.
+  `x-ratelimit-remaining` and `x-burstlimit-remaining` are the room the database had
+  at the process's last take plus the process's own unused calls: exact with one
+  process, an estimate with several. The counts of `/metrics/accounts` stay those of
+  each process.
 
 ## D-0440: Original agreements and the sender's notice
 

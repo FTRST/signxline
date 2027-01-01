@@ -225,6 +225,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "hosted",
         sql: include_str!("../../migrations/sqlite/0033_hosted.sql"),
     },
+    Migration {
+        version: 34,
+        name: "shared_calls",
+        sql: include_str!("../../migrations/sqlite/0034_shared_calls.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
