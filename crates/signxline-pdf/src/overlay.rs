@@ -26,6 +26,7 @@ use lopdf::{Dictionary, Object, ObjectId, Stream, dictionary};
 use signxline_core::layout::{Area, FontId, Laid, Metrics};
 use signxline_fonts::Fonts;
 
+use crate::draws::Draws;
 use crate::flatten::{is_kept_link, new_metadata, plain_metadata};
 use crate::geometry::Frame;
 use crate::rewrite::{
@@ -716,6 +717,7 @@ struct Watcher<'t> {
     /// Whether the values began once, and nothing of the page was left then.
     is_clear: bool,
     has_begun: bool,
+    draws: Draws,
 }
 
 impl<'t> Watcher<'t> {
@@ -741,6 +743,7 @@ impl<'t> Watcher<'t> {
             glyph_depth: 0,
             open: usize::from(tag.is_none()),
             is_clear: tag.is_none(),
+            draws: Draws::of_page(),
         };
         interpret_page(page, &mut context, &mut watcher);
         watcher
@@ -810,6 +813,7 @@ impl<'a> Device<'a> for Watcher<'_> {
     }
 
     fn push_clip_path(&mut self, _: &ClipPath) {
+        self.draws.start();
         self.clips += 1;
     }
 

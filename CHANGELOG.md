@@ -13,6 +13,11 @@ The desktop app has versions and releases of its own.
 
 - In the console, admins can manage brands and senders can choose a draft’s brand.
 
+### Fixed
+
+- A small PDF that draws the same content an enormous number of times is refused
+  within seconds. It kept a worker busy until its time limit.
+
 ## [0.2.0-rc.1]
 
 The third preview. **Senders have a web page of their own now**, and the API has

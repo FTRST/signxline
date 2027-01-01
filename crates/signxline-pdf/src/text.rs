@@ -11,6 +11,7 @@ use hayro_interpret::{
 use hayro_syntax::Pdf;
 
 use crate::ascent::{DrawnWith, FontIndex};
+use crate::draws::{Draws, MAX_FORMS};
 use crate::{PdfError, Point, Rect};
 
 /// Stands for a glyph that has no known text or no usable position.
@@ -125,6 +126,8 @@ pub(crate) struct Limits {
     pub(crate) glyphs: usize,
     /// The text of all glyphs in UTF-8.
     pub(crate) text_bytes: usize,
+    /// The forms that are drawn, see `Draws::of_text`.
+    pub(crate) forms: u64,
 }
 
 impl Default for Limits {
@@ -132,6 +135,7 @@ impl Default for Limits {
         Limits {
             glyphs: 2_000_000,
             text_bytes: 16 * 1024 * 1024,
+            forms: MAX_FORMS,
         }
     }
 }
@@ -145,7 +149,7 @@ pub(crate) fn settings() -> InterpreterSettings {
 }
 
 /// Returns the glyphs of each page, or `TooComplex` when the document has more
-/// than the limits allow. The result is never cut short. The ascents aren't
+/// than the limits allow, or draws too many forms. The result is never cut short. The ascents aren't
 /// looked up.
 pub(crate) fn extract(pdf: &Pdf, limits: Limits) -> Result<Vec<Vec<RawGlyph>>, PdfError> {
     extract_with(pdf, limits, None)
@@ -165,6 +169,7 @@ pub(crate) fn extract_with(
         last_fill: None,
         left: limits,
         limit_reached: false,
+        draws: Draws::of_text(limits.forms),
     };
     let mut pages = Vec::new();
     for page in pdf.pages().iter() {
@@ -177,6 +182,7 @@ pub(crate) fn extract_with(
             settings.clone(),
         );
         collector.last_fill = None;
+        collector.draws.add_text_of(page);
         interpret_page(page, &mut context, &mut collector);
         if collector.limit_reached {
             return Err(PdfError::TooComplex);
@@ -206,6 +212,7 @@ struct Collector<'f> {
     /// What is left of the document's limits.
     left: Limits,
     limit_reached: bool,
+    draws: Draws,
 }
 
 impl Collector<'_> {
@@ -224,6 +231,7 @@ impl Collector<'_> {
         self.left = Limits {
             glyphs: self.left.glyphs.checked_sub(1)?,
             text_bytes: self.left.text_bytes.checked_sub(text.len())?,
+            ..self.left
         };
         let glyph_box = glyph_box(glyph);
         let raw = match displayed(glyph_box, transform) {
@@ -341,7 +349,9 @@ impl<'a> Device<'a> for Collector<'_> {
     }
 
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {
+        self.draws.start();
+    }
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
     fn pop_clip(&mut self) {}
@@ -350,6 +360,8 @@ impl<'a> Device<'a> for Collector<'_> {
 
 #[cfg(test)]
 mod tests {
+    use lopdf::dictionary;
+
     use super::*;
     use crate::common;
 
@@ -453,6 +465,25 @@ mod tests {
         ]));
         assert_eq!(count(&two_pages, limits(10)), Err(PdfError::TooComplex));
         assert_eq!(count(&two_pages, limits(11)), Ok(vec![6, 5]));
+    }
+
+    /// The form has no resources, so it finds itself in those of the page.
+    #[test]
+    fn a_form_that_draws_itself_ends() {
+        let mut doc = common::document(&[page("/Own Do")]);
+        let form = dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![lopdf::Object::from(0), 0.into(), 9.into(), 9.into()],
+        };
+        let form = doc.add_object(lopdf::Stream::new(form, b"/Own Do /Own Do".to_vec()));
+        common::add_resource(&mut doc, 1, "XObject", "Own", form);
+        let pdf = open(doc);
+        let limits = Limits {
+            forms: 0,
+            ..Default::default()
+        };
+        let result = crate::document::guarded(|| count(&pdf, limits));
+        assert_eq!(result, Err(PdfError::TooComplex));
     }
 
     #[test]
