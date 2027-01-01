@@ -39,6 +39,118 @@ fn legacy(v: &Value, field: &str) -> Result<String, ApiError> {
     parsed.map(|n| n.e164().into()).ok_or_else(|| bad(field))
 }
 
+/// What a request says about the check of a recipient's phone.
+pub(crate) struct CheckInput<'a> {
+    pub required: bool,
+    pub configuration: Option<&'a str>,
+    pub sms: Option<&'a Value>,
+    pub phone: Option<&'a Value>,
+    pub identity: Option<&'a Value>,
+    /// From the console, whose errors name the number.
+    pub console: bool,
+}
+
+/// Why it can't be read, and the field to name.
+pub(crate) enum CheckError {
+    Configuration(String),
+    NoNumber(String),
+    Number(String),
+}
+impl From<CheckError> for ApiError {
+    fn from(e: CheckError) -> Self {
+        let (CheckError::Configuration(path)
+        | CheckError::NoNumber(path)
+        | CheckError::Number(path)) = e;
+        Self::InvalidParameterAt { path }
+    }
+}
+
+/// One to five.
+fn numbers<'a>(list: &'a Value, path: &str) -> Result<&'a [Value], CheckError> {
+    match list.as_array().map(Vec::as_slice) {
+        None | Some([]) => Err(CheckError::NoNumber(path.into())),
+        Some(list) if list.len() > 5 => Err(CheckError::Configuration(path.into())),
+        Some(list) => Ok(list),
+    }
+}
+
+impl CheckInput<'_> {
+    pub fn read(&self) -> Result<Option<PhoneCheck>, CheckError> {
+        let wrong = |path: &str| CheckError::Configuration(path.into());
+        let old = self.sms.is_some() || self.phone.is_some() || self.configuration.is_some();
+        if let Some(v) = self.identity {
+            if old || self.required {
+                return Err(wrong("identityVerification"));
+            }
+            if v["workflowId"] != ID {
+                return Err(wrong("identityVerification.workflowId"));
+            }
+            let options = &v["inputOptions"];
+            let o = &options[0];
+            if options.as_array().map(Vec::len) != Some(1)
+                || o["name"] != "phone_number_list"
+                || o["valueType"] != "PhoneNumberList"
+            {
+                return Err(wrong("identityVerification.inputOptions"));
+            }
+            let path = "identityVerification.inputOptions.phoneNumberList";
+            let numbers = numbers(&o["phoneNumberList"], path)?
+                .iter()
+                .map(|n| number(n, path).map(|p| p.e164))
+                .collect::<Result<_, _>>()
+                .map_err(|_| CheckError::Number(path.into()))?;
+            return Ok(Some(PhoneCheck {
+                numbers,
+                given: json!({"identityVerification":v}),
+            }));
+        }
+        if !old && !self.required {
+            return Ok(None);
+        }
+        let (key, value) = match self.configuration {
+            Some("SMS Auth $") if self.phone.is_none() => ("smsAuthentication", self.sms),
+            Some("Phone Auth $") if self.sms.is_none() => ("phoneAuthentication", self.phone),
+            _ => {
+                return Err(wrong(if self.configuration.is_some() {
+                    "idCheckConfigurationName"
+                } else if self.sms.is_some() {
+                    "smsAuthentication"
+                } else if self.phone.is_some() {
+                    "phoneAuthentication"
+                } else {
+                    "requireIdLookup"
+                }));
+            }
+        };
+        if !self.required {
+            return Err(wrong("requireIdLookup"));
+        }
+        let value = value.ok_or_else(|| CheckError::NoNumber(key.into()))?;
+        for k in ["recipMayProvideNumber", "recordVoicePrint"] {
+            if !matches!(value.get(k), None | Some(Value::Bool(false))) && value[k] != "false" {
+                return Err(wrong(k));
+            }
+        }
+        let numbers = numbers(&value["senderProvidedNumbers"], key)?
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                legacy(n, key).map_err(|_| {
+                    CheckError::Number(if self.console {
+                        format!("check.numbers[{i}]")
+                    } else {
+                        key.into()
+                    })
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(PhoneCheck {
+            numbers,
+            given: json!({"requireIdLookup":"true","idCheckConfigurationName":self.configuration,(key):value}),
+        }))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Contact {
     pub phone: Option<Phone>,
@@ -84,86 +196,15 @@ impl Contact {
                 "additionalNotifications.phoneNumber",
             )?);
         }
-        let old = r.sms_authentication.is_some()
-            || r.phone_authentication.is_some()
-            || r.id_check_configuration_name.is_some();
-        if let Some(v) = &r.identity_verification {
-            if old || r.require_id_lookup == Some(true) {
-                return Err(bad("identityVerification"));
-            }
-            if v["workflowId"] != ID {
-                return Err(bad("identityVerification.workflowId"));
-            }
-            let options = &v["inputOptions"];
-            let o = &options[0];
-            if options.as_array().map(Vec::len) != Some(1)
-                || o["name"] != "phone_number_list"
-                || o["valueType"] != "PhoneNumberList"
-            {
-                return Err(bad("identityVerification.inputOptions"));
-            }
-            let path = "identityVerification.inputOptions.phoneNumberList";
-            let list = o["phoneNumberList"]
-                .as_array()
-                .filter(|a| (1..=5).contains(&a.len()))
-                .ok_or_else(|| bad(path))?;
-            let numbers = list
-                .iter()
-                .map(|n| number(n, path).map(|p| p.e164))
-                .collect::<Result<_, _>>()?;
-            c.check = Some(PhoneCheck {
-                numbers,
-                given: json!({"identityVerification":v}),
-            });
-        } else if old || r.require_id_lookup == Some(true) {
-            let (key, value) = match r.id_check_configuration_name.as_deref() {
-                Some("SMS Auth $") if r.phone_authentication.is_none() => {
-                    ("smsAuthentication", &r.sms_authentication)
-                }
-                Some("Phone Auth $") if r.sms_authentication.is_none() => {
-                    ("phoneAuthentication", &r.phone_authentication)
-                }
-                _ => {
-                    return Err(bad(if r.id_check_configuration_name.is_some() {
-                        "idCheckConfigurationName"
-                    } else if r.sms_authentication.is_some() {
-                        "smsAuthentication"
-                    } else if r.phone_authentication.is_some() {
-                        "phoneAuthentication"
-                    } else {
-                        "requireIdLookup"
-                    }));
-                }
-            };
-            if r.require_id_lookup != Some(true) {
-                return Err(bad("requireIdLookup"));
-            }
-            let value = value.as_ref().ok_or_else(|| bad(key))?;
-            for k in ["recipMayProvideNumber", "recordVoicePrint"] {
-                if !matches!(value.get(k), None | Some(Value::Bool(false))) && value[k] != "false" {
-                    return Err(bad(k));
-                }
-            }
-            let list = value["senderProvidedNumbers"]
-                .as_array()
-                .filter(|a| (1..=5).contains(&a.len()))
-                .ok_or_else(|| bad(key))?;
-            let numbers = list
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    if r.console_person {
-                        legacy(n, &format!("check.numbers[{i}]"))
-                    } else {
-                        legacy(n, key)
-                    }
-                })
-                .collect::<Result<_, _>>()?;
-            c.check = Some(PhoneCheck {
-                numbers,
-                given: json!({"requireIdLookup":"true","idCheckConfigurationName":r.id_check_configuration_name,(key):value}),
-            });
+        c.check = CheckInput {
+            required: r.require_id_lookup == Some(true),
+            configuration: r.id_check_configuration_name.as_deref(),
+            sms: r.sms_authentication.as_ref(),
+            phone: r.phone_authentication.as_ref(),
+            identity: r.identity_verification.as_ref(),
+            console: r.console_person,
         }
+        .read()?;
         Ok(c)
     }
     pub fn apply(&self, r: &mut RecipientRow) {
@@ -223,18 +264,13 @@ pub fn show(r: &RecipientRow) -> Value {
     }
     v
 }
+/// Each copy brings the numbers of its own checks, but the contract has no number for texts.
 pub fn reject_bulk(rows: &[RecipientRow]) -> Result<(), ApiError> {
     for r in rows {
         let field = if r.phone.is_some() {
             "deliveryMethod"
         } else if r.also.is_some() {
             "additionalNotifications"
-        } else if let Some(c) = &r.check {
-            if c.given.get("identityVerification").is_some() {
-                "identityVerification"
-            } else {
-                "requireIdLookup"
-            }
         } else {
             continue;
         };

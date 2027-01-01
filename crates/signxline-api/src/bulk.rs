@@ -15,8 +15,8 @@ use signxline_core::{
     tabs::{TabType, value_check},
 };
 use signxline_store::{
-    BulkBatch, BulkCopy, BulkList, BulkListSummary, NewJob, Owner, SigningGroupId, SourceState,
-    StoreError, TabKind, Tx,
+    BulkBatch, BulkCopy, BulkList, BulkListSummary, NewJob, Owner, PhoneCheck, SigningGroupId,
+    SourceState, StoreError, TabKind, Tx,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -28,6 +28,7 @@ use crate::guard::Caller;
 use crate::json::ApiJson;
 use crate::model::{date_time, opt_str_or_num};
 use crate::names::{BulkSendRequest, ContractType, RequestBody};
+use crate::phone::{CheckError, CheckInput};
 use crate::recipients::email_is_valid;
 use crate::signing_groups::bad_group;
 use crate::state::ApiState;
@@ -103,11 +104,7 @@ refused! {
     host_name "hostName" "asks",
     host_email "hostEmail" "asks",
     signer_name "signerName" "asks",
-    id_check "idCheckConfigurationName" "asks",
     id_check_input "idCheckInformationInput" "asks",
-    identity "identityVerification" "asks",
-    phone "phoneAuthentication" "asks",
-    sms "smsAuthentication" "asks",
     social "socialAuthentications" "asks",
     providers "recipientSignatureProviders" "asks",
 }
@@ -128,7 +125,63 @@ struct RecipientInput {
     #[serde(default)]
     tabs: Option<Vec<TabValue>>,
     #[serde(flatten)]
+    check: CheckFields,
+    #[serde(flatten)]
     refused: Refused,
+}
+
+/// The check of the recipient's phone, as the list gave it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_check_configuration_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sms_authentication: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_authentication: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_verification: Option<Value>,
+}
+
+impl CheckFields {
+    /// Without what says nothing.
+    fn given(mut self) -> Self {
+        self.id_check_configuration_name = self
+            .id_check_configuration_name
+            .filter(|name| !name.trim().is_empty());
+        for field in [
+            &mut self.sms_authentication,
+            &mut self.phone_authentication,
+            &mut self.identity_verification,
+        ] {
+            if field
+                .as_ref()
+                .is_some_and(|v| v.is_null() || *v == json!({}))
+            {
+                *field = None;
+            }
+        }
+        self
+    }
+
+    /// The contract has no `requireIdLookup` here: naming a check asks for it.
+    fn read(&self) -> Result<Option<PhoneCheck>, ApiError> {
+        CheckInput {
+            required: self.id_check_configuration_name.is_some(),
+            configuration: self.id_check_configuration_name.as_deref(),
+            sms: self.sms_authentication.as_ref(),
+            phone: self.phone_authentication.as_ref(),
+            identity: self.identity_verification.as_ref(),
+            console: false,
+        }
+        .read()
+        .map_err(|e| match e {
+            CheckError::Configuration(_) => ApiError::BulkSendInvalidIdCheck,
+            CheckError::NoNumber(_) => ApiError::BulkSendPhoneNumberRequired,
+            CheckError::Number(_) => ApiError::BulkSendPhoneNumberInvalid,
+        })
+    }
 }
 
 fn text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -182,6 +235,8 @@ pub(crate) struct CopyRecipient {
     pub email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_group_id: Option<String>,
+    #[serde(flatten)]
+    pub check: CheckFields,
     pub tabs: Vec<TabValue>,
 }
 
@@ -246,6 +301,10 @@ fn check_recipient(
         _ if signing_group_id.is_some() || (name.is_some() && email.is_some()) => {}
         _ => return invalid(),
     }
+    let check = input.check.given();
+    if check.read()?.is_some() && signing_group_id.is_some() {
+        return Err(bad_group("A group can't have a phone check."));
+    }
     let tabs = input.tabs.unwrap_or_default();
     if tabs.iter().any(|t| t.tab_label.trim().is_empty())
         || repeats(tabs.iter().map(|t| &*t.tab_label))
@@ -260,6 +319,7 @@ fn check_recipient(
         name: name.unwrap_or_default(),
         email: email.unwrap_or_default(),
         signing_group_id,
+        check,
         tabs,
     })
 }
@@ -546,6 +606,12 @@ fn map_copy(source: &Gathered, copy: &ListCopy) -> Result<Vec<u32>, ApiError> {
         {
             return Err(crate::signing_groups::twice());
         }
+        // Never without the check that the draft asks for, nor with the draft's number.
+        match person.check.read()? {
+            None if row.check.is_some() => return Err(ApiError::BulkSendPhoneNumberRequired),
+            Some(_) if !row.kind.can_act() => return Err(ApiError::BulkSendInvalidIdCheck),
+            _ => {}
+        }
         ids.push(id);
         for tab in &person.tabs {
             let text = TabKind::Tab(TabType::Text);
@@ -763,9 +829,19 @@ async fn submit(
             return Err(ApiError::BulkSendEnvelopeNotInSendableState);
         }
         let groups = groups_for(&mut *tx, state, owner.account, &copies).await?;
+        let phones = crate::account_settings::phones(&mut *tx, state, owner.account).await?;
+        let checks = |copy: &ListCopy| {
+            for person in &copy.recipients {
+                if person.check.read()?.is_some() && !phones.1 {
+                    return Err(ApiError::BulkSendInvalidIdCheck);
+                }
+            }
+            Ok(())
+        };
         for (i, copy) in copies.iter().enumerate() {
             if let Err(e) = map_copy(&source, copy)
                 .and_then(|_| groups.check(copy))
+                .and_then(|_| checks(copy))
                 .and_then(|_| can_be_sent(&source, copy))
             {
                 if send {

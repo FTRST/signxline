@@ -6,6 +6,7 @@ on_both_databases! {
     name_change, primary_change, additional_change, additional_removed, check_change, format_change,
     disabled, absent, restored, forms, planned, limit, refusals, two_writers, roles, other_kinds,
     provider_returns, embedded, phone_gate, draft_loses_provider, workflow_filter, older_refusals,
+    bulk_checks, bulk_refusals,
 }
 
 async fn enabled() -> Env {
@@ -422,4 +423,180 @@ async fn older_refusals() {
         assert_eq!(s, 400, "{v}");
         assert!(v.to_string().contains(field), "{v}");
     }
+}
+
+/// The fields of a check as a copy of a bulk list has them.
+fn copy_check(form: &str, number: &str) -> Value {
+    match form {
+        "identity" => {
+            json!({"identityVerification":{"workflowId":"fd2a2133-6361-4af4-91bf-034000000001","inputOptions":[{"name":"phone_number_list","valueType":"PhoneNumberList","phoneNumberList":[{"countryCode":"1","number":number}]}]}})
+        }
+        "phone" => {
+            json!({"idCheckConfigurationName":"Phone Auth $","phoneAuthentication":{"senderProvidedNumbers":[number]}})
+        }
+        _ => {
+            json!({"idCheckConfigurationName":"SMS Auth $","smsAuthentication":{"senderProvidedNumbers":[number]}})
+        }
+    }
+}
+fn with(mut r: Value, more: Value) -> Value {
+    r.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    r
+}
+async fn post_list(e: &Env, recipients: &[Value]) -> Value {
+    let t = e.token_a(&e.sender_a).await;
+    let copies: Vec<_> = recipients
+        .iter()
+        .map(|r| json!({"recipients":[r]}))
+        .collect();
+    e.call(
+        "BulkSendV2CRUD_PostBulkSendList",
+        Method::POST,
+        &account_path(e.a.id, "/bulk_send_lists"),
+        Some(&t),
+        Some(&json!({"name":"Test","bulkCopies":copies})),
+    )
+    .await
+    .2
+}
+async fn use_list(e: &Env, list: &Value, source: &str, send: bool) -> Value {
+    let t = e.token_a(&e.sender_a).await;
+    let (op, end) = if send {
+        ("BulkSendV2Send_PostBulkSendRequest", "send")
+    } else {
+        ("BulkSendV2Test_PostBulkSendTestRequest", "test")
+    };
+    let list = list["listId"].as_str().unwrap_or_else(|| panic!("{list}"));
+    e.call(
+        op,
+        Method::POST,
+        &account_path(e.a.id, &format!("/bulk_send_lists/{list}/{end}")),
+        Some(&t),
+        Some(&json!({"envelopeOrTemplateId":source})),
+    )
+    .await
+    .2
+}
+async fn draft(e: &Env, recipients: Value) -> String {
+    let t = e.token_a(&e.sender_a).await;
+    let mut d = definition(email());
+    d["status"] = json!("created");
+    d["recipients"] = recipients;
+    e.create_envelope(&t, &d).await.to_string()
+}
+
+/// Each copy asks for its own number, also if the draft has another or no check.
+async fn bulk_checks() {
+    let mut e = common::env_pdf().await;
+    provider(&mut e, Some(true));
+    for check in [old(), json!({})] {
+        let source = draft(&e, json!({"signers":[with(email(), check)]})).await;
+        let forms = [
+            ("sms", "4155550101"),
+            ("phone", "4155550102"),
+            ("identity", "4155550103"),
+        ];
+        let people = forms.map(|(form, n)| with(email(), copy_check(form, n)));
+        let list = post_list(&e, &people).await;
+        for (i, person) in people.iter().enumerate() {
+            let got = &list["bulkCopies"][i]["recipients"][0];
+            assert_eq!(*got, with(person.clone(), json!({"tabs":[]})));
+        }
+        let v = use_list(&e, &list, &source, false).await;
+        assert_eq!(v["canBeSent"], true, "{v}");
+        let before = e.faults.enqueued("bulk.copy").len();
+        let v = use_list(&e, &list, &source, true).await;
+        assert_eq!(v["batchSize"], "3", "{v}");
+        let jobs = e.faults.enqueued("bulk.copy");
+        assert_eq!(jobs.len() - before, forms.len());
+        for ((_, job), (form, n)) in jobs[before..].iter().zip(forms) {
+            signxline_api::jobs::bulk_job(&e.api, &job.payload, false)
+                .await
+                .unwrap();
+            let child = job.payload["childId"].as_str().unwrap().parse().unwrap();
+            let status = e.read_envelope(child).await.status;
+            assert_eq!(status, signxline_core::envelope::EnvelopeStatus::Sent);
+            let row = e.read_recipients(child).await.remove(0);
+            let check = row.check.expect("a check");
+            assert_eq!(check.key(), (form, &[format!("+1{n}")][..]));
+            assert!(row.phone.is_none() && row.also.is_none());
+        }
+    }
+}
+
+async fn bulk_refusals() {
+    let mut e = enabled().await;
+    let missing = "BULK_SEND_PHONE_NUMBER_REQURED_FOR_SMS_AUTH";
+    let wrong = "BULK_SEND_INVALID_ID_CHECK_CONFIGURATION";
+    let six = vec!["4155550100"; 6];
+    for (check, code) in [
+        (json!({"idCheckConfigurationName":"SMS Auth $"}), missing),
+        (
+            json!({"idCheckConfigurationName":"SMS Auth $","smsAuthentication":{"senderProvidedNumbers":[]}}),
+            missing,
+        ),
+        (
+            copy_check("sms", "0"),
+            "BULK_SEND_PHONE_NUMBER_INVALID_FOR_SMS_AUTH",
+        ),
+        (
+            json!({"smsAuthentication":{"senderProvidedNumbers":["4155550100"]}}),
+            wrong,
+        ),
+        (
+            json!({"idCheckConfigurationName":"SMS Auth $","smsAuthentication":{"senderProvidedNumbers":six}}),
+            wrong,
+        ),
+        (json!({"idCheckConfigurationName":"Other $"}), wrong),
+        (
+            json!({"phoneNumber":number()}),
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+        ),
+    ] {
+        let v = post_list(&e, &[with(email(), check)]).await;
+        assert_eq!(v["errorCode"], code, "{v}");
+        assert!(!v.to_string().contains("4155550100"), "{v}");
+    }
+    let group = with(
+        json!({"recipientId":"1","signingGroupId":"1"}),
+        copy_check("sms", "4155550100"),
+    );
+    let v = post_list(&e, &[group]).await;
+    assert!(v["message"].as_str().unwrap().contains("signingGroupId"));
+
+    // The draft's check is neither dropped nor used with the draft's number.
+    let source = draft(&e, json!({"signers":[with(email(), old())]})).await;
+    let plain = post_list(&e, &[email()]).await;
+    let v = use_list(&e, &plain, &source, false).await;
+    assert_eq!(v["validationErrors"], json!([missing]), "{v}");
+    let v = use_list(&e, &plain, &source, true).await;
+    assert_eq!(v["errorCode"], missing, "{v}");
+    assert!(e.faults.enqueued("bulk.copy").is_empty());
+
+    let checked = post_list(&e, &[with(email(), copy_check("sms", "4155550101"))]).await;
+    // Somebody who only gets a copy has nothing to prove.
+    let copied = draft(&e, json!({"carbonCopies":[email()]})).await;
+    let v = use_list(&e, &checked, &copied, false).await;
+    assert_eq!(v["validationErrors"], json!([wrong]), "{v}");
+    // A text needs a number, which a copy can't have.
+    let texts = draft(&e, json!({"signers":[sms()]})).await;
+    let v = use_list(&e, &checked, &texts, false).await;
+    assert_eq!(
+        v["validationErrors"],
+        json!(["NOT_IMPLEMENTED_IN_THIS_RELEASE"]),
+        "{v}"
+    );
+    e.set_settings(&json!({"allowPhoneAuthentication":"false"}))
+        .await;
+    let v = use_list(&e, &checked, &source, false).await;
+    assert_eq!(v["validationErrors"], json!([wrong]), "{v}");
+    e.set_settings(&json!({"allowPhoneAuthentication":"true"}))
+        .await;
+    let v = use_list(&e, &checked, &source, false).await;
+    assert_eq!(v["canBeSent"], true, "{v}");
+    provider(&mut e, None);
+    let v = use_list(&e, &checked, &source, true).await;
+    assert_eq!(v["errorCode"], wrong, "{v}");
 }

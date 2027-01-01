@@ -292,6 +292,7 @@ fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<()
         }
         row.name = person.name.clone();
         row.email = person.email.clone();
+        row.check = person.check.read()?;
         row.group = person.group().map(|id| GroupPlace {
             id,
             ..Default::default()
