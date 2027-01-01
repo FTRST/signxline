@@ -67,7 +67,7 @@ signxline account quota set --account "$ID" --default envelopes_per_month
 | `recipients_per_day` | All recipients at dispatch, including copies and later routing steps, per UTC day. Same send error. Corrections can add recipients and count on the day of the change. |
 | `users` | Active members and open invitations, even expired ones. Close unused invitations. Each excess user in a list gets `USER_LIMIT_EXCEEDED` in its `errorDetails`, and the others are added. Reopening a single user fails with 400. |
 | `storage_mib` | All stored files in MiB. New uploads can fail with 400 `STORAGE_LIMIT_EXCEEDED`. Concurrent uploads and server-made files can take usage over the limit. Space returns on actual deletion. |
-| `api_calls_per_hour` | Account API calls per clock hour, counted in the database for all server processes together. Excess calls get 429 `HOURLY_APIINVOCATION_LIMIT_EXCEEDED`. A process takes calls in small blocks, so a few calls left in one process's block can be refused to another until the window ends. |
+| `api_calls_per_hour` | Account API calls per clock hour, counted in the database for all server processes together. Excess calls get 429 `HOURLY_APIINVOCATION_LIMIT_EXCEEDED`. A process takes calls in small blocks, so a few calls left in one process's block can be refused to another until the window ends. During a rolling upgrade from a version before the shared count, the old processes still count in memory: until the last one is gone, its calls aren't in the shared count. |
 | `api_calls_per_30_seconds` | Same calls in fixed 30-second windows. Excess calls get 429 `BURST_APIINVOCATION_LIMIT_EXCEEDED`. |
 
 Drafts, schedules and holds count only when the first recipient is sent to.

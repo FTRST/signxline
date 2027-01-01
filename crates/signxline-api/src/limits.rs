@@ -123,6 +123,9 @@ pub async fn headers(mut req: axum::extract::Request, next: axum::middleware::Ne
 #[derive(Default)]
 pub struct Calls {
     blocks: Mutex<HashMap<AccountId, Block>>,
+    /// One take at a time for each account in this process, so that requests
+    /// arriving together share one block instead of taking one each.
+    takes: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     totals: Mutex<HashMap<AccountId, u64>>,
 }
 
@@ -200,12 +203,28 @@ fn same(a: &[CallWindow], b: &[CallWindow]) -> bool {
             .all(|(x, y)| (x.seconds, x.end, x.limit) == (y.seconds, y.end, y.limit))
 }
 
+/// The block's windows are later than `current`: another request, whose
+/// clock reading came later, has already moved it on.
+fn newer(block: &[CallWindow], current: &[CallWindow]) -> bool {
+    block.iter().any(|b| {
+        current
+            .iter()
+            .any(|c| c.seconds == b.seconds && b.end > c.end)
+    })
+}
+
+enum Step {
+    Served,
+    Refused(ApiError),
+    Take,
+}
+
 impl Block {
-    /// Moves to the current windows. Calls left from a window that goes on
+    /// Moves to the current windows, never back to earlier ones. Calls left from a window that goes on
     /// are given back to it at the next take; those of a window that ended
     /// are gone with it.
     fn settle(&mut self, current: &[CallWindow]) {
-        if same(&self.windows, current) {
+        if same(&self.windows, current) || newer(&self.windows, current) {
             return;
         }
         let windows = current
@@ -238,23 +257,90 @@ impl Block {
             .unwrap_or(0);
         (room / BLOCK_SHARE).clamp(1, i64::from(BLOCK_MAX)) as u32
     }
+    /// The database's count for the window of `seconds`.
+    fn count(&self, seconds: u32) -> Option<&CallCount> {
+        let i = self.windows.iter().position(|w| w.seconds == seconds)?;
+        self.counts.get(i)
+    }
     fn refusal(&self, specs: &[Spec], now: i64, h: &mut HeaderMap) -> ApiError {
-        let Some((s, c)) = specs.iter().zip(&self.counts).find(|(_, c)| c.full) else {
+        let Some((s, c)) = specs
+            .iter()
+            .find_map(|s| self.count(s.seconds).filter(|c| c.full).map(|c| (s, c)))
+        else {
             return ApiError::Internal;
         };
         h.insert("retry-after", (c.end - now).max(1).into());
         ApiError::AccountLacksPermissions { setting: s.setting }
     }
+    /// The ends are the database's, like `retry-after`'s, so one answer names
+    /// one time even when this process's clock differs.
     fn headers(&self, specs: &[Spec], h: &mut HeaderMap) {
-        for ((s, w), c) in specs.iter().zip(&self.windows).zip(&self.counts) {
+        for s in specs {
+            let Some(c) = self.count(s.seconds) else {
+                continue;
+            };
             let left =
                 (i64::from(s.limit) - c.taken + i64::from(self.left)).clamp(0, i64::from(s.limit));
             h.insert(s.name, s.limit.into());
             h.insert(s.left, left.into());
             if s.seconds == 3600 {
-                h.insert("x-ratelimit-reset", w.end.into());
+                h.insert("x-ratelimit-reset", c.end.into());
             }
         }
+    }
+    fn step(
+        &mut self,
+        current: &[CallWindow],
+        specs: &[Spec],
+        now: i64,
+        h: &mut HeaderMap,
+    ) -> Step {
+        self.settle(current);
+        if self.left > 0 {
+            self.left -= 1;
+            self.headers(specs, h);
+            Step::Served
+        } else if self.refused(now) {
+            self.headers(specs, h);
+            Step::Refused(self.refusal(specs, now, h))
+        } else {
+            Step::Take
+        }
+    }
+    /// The windows to take for and how many calls to ask. The calls given
+    /// back go with this take only.
+    fn start_take(&mut self) -> (Vec<CallWindow>, u32) {
+        let windows = self.windows.clone();
+        for w in &mut self.windows {
+            w.returned = 0;
+        }
+        (windows, self.want())
+    }
+    /// A take that failed gives its calls back, unless the block moved on.
+    fn undo_take(&mut self, windows: &[CallWindow]) {
+        if same(&self.windows, windows) {
+            for (w, t) in self.windows.iter_mut().zip(windows) {
+                w.returned = w.returned.saturating_add(t.returned);
+            }
+        }
+    }
+    /// Keeps what a take got, if the block is still at the take's windows.
+    /// A block that moved on meanwhile is left as it is: the calls taken for
+    /// the earlier windows are then left unused.
+    fn finish_take(
+        &mut self,
+        windows: &[CallWindow],
+        granted: u32,
+        counts: &[CallCount],
+        now: i64,
+    ) -> bool {
+        if !same(&self.windows, windows) {
+            return false;
+        }
+        self.left = self.left.saturating_add(granted.saturating_sub(1));
+        self.counts = counts.to_vec();
+        self.refused_at = (granted == 0).then_some(now);
+        true
     }
 }
 
@@ -284,69 +370,86 @@ pub async fn call(parts: &Parts, state: &ApiState, a: AccountId) -> Result<(), A
         })
         .collect();
     let mut h = HeaderMap::new();
-    let taking = {
+    let first = {
         let mut blocks = state.calls.blocks.lock().map_err(|_| ApiError::Internal)?;
-        let block = blocks.entry(a).or_default();
-        block.settle(&current);
-        if block.left > 0 {
-            block.left -= 1;
-            block.headers(&specs, &mut h);
-            None
-        } else if block.refused(now) {
-            block.headers(&specs, &mut h);
-            let e = block.refusal(&specs, now, &mut h);
-            if let Some(out) = parts.extensions.get::<Output>() {
-                let _ = out.set(h);
-            }
-            return Err(e);
-        } else {
-            // The calls given back go with this take only.
-            let windows = block.windows.clone();
-            for w in &mut block.windows {
-                w.returned = 0;
-            }
-            Some((windows, block.want()))
-        }
+        blocks
+            .entry(a)
+            .or_default()
+            .step(&current, &specs, now, &mut h)
     };
-    let result = match taking {
-        None => Ok(()),
-        Some((windows, want)) => {
+    let result = match first {
+        Step::Served => Ok(()),
+        Step::Refused(e) => Err(e),
+        Step::Take => {
             // Only a take writes: the read of the limits above needs no write lock (#118).
             tx.rollback().await.map_err(store_error)?;
-            let mut tx = state.store.begin().await.map_err(store_error)?;
-            let (granted, counts) = tx
-                .take_calls(a, &windows, want)
-                .await
-                .map_err(store_error)?;
-            tx.commit().await.map_err(store_error)?;
-            let mut blocks = state.calls.blocks.lock().map_err(|_| ApiError::Internal)?;
-            let block = blocks.entry(a).or_default();
-            block.settle(&current);
-            // Calls taken for windows that ended meanwhile are left unused.
-            let shown = if same(&block.windows, &windows) {
-                block.left = block.left.saturating_add(granted.saturating_sub(1));
-                block.counts = counts;
-                block.refused_at = (granted == 0).then_some(now);
-                block
-            } else {
-                &mut Block {
-                    windows,
-                    counts,
-                    ..Block::default()
-                }
-            };
-            shown.headers(&specs, &mut h);
-            if granted > 0 {
-                Ok(())
-            } else {
-                Err(shown.refusal(&specs, now, &mut h))
-            }
+            take(state, a, &specs, &current, now, &mut h).await
         }
     };
     if let Some(out) = parts.extensions.get::<Output>() {
         let _ = out.set(h);
     }
     result
+}
+
+/// Takes calls from the database, one take at a time for the account in this
+/// process. A request that waited for its turn looks at the block again first:
+/// the take before it has most likely filled it. The turn ends with the
+/// future, so a request cancelled while it waits or takes doesn't keep it.
+async fn take(
+    state: &ApiState,
+    a: AccountId,
+    specs: &[Spec],
+    current: &[CallWindow],
+    now: i64,
+    h: &mut HeaderMap,
+) -> Result<(), ApiError> {
+    let turn = {
+        let mut takes = state.calls.takes.lock().map_err(|_| ApiError::Internal)?;
+        takes.entry(a).or_default().clone()
+    };
+    let _turn = turn.lock().await;
+    let (windows, want) = {
+        let mut blocks = state.calls.blocks.lock().map_err(|_| ApiError::Internal)?;
+        let block = blocks.entry(a).or_default();
+        match block.step(current, specs, now, h) {
+            Step::Served => return Ok(()),
+            Step::Refused(e) => return Err(e),
+            Step::Take => block.start_take(),
+        }
+    };
+    let taken = async {
+        let mut tx = state.store.begin().await?;
+        let got = tx.take_calls(a, &windows, want).await?;
+        tx.commit().await?;
+        Ok::<_, signxline_store::StoreError>(got)
+    }
+    .await;
+    let mut blocks = state.calls.blocks.lock().map_err(|_| ApiError::Internal)?;
+    let block = blocks.entry(a).or_default();
+    let (granted, counts) = match taken {
+        Ok(got) => got,
+        Err(e) => {
+            block.undo_take(&windows);
+            return Err(store_error(e));
+        }
+    };
+    let late = Block {
+        windows,
+        counts,
+        ..Block::default()
+    };
+    let shown = if block.finish_take(&late.windows, granted, &late.counts, now) {
+        &*block
+    } else {
+        &late
+    };
+    shown.headers(specs, h);
+    if granted > 0 {
+        Ok(())
+    } else {
+        Err(shown.refusal(specs, now, h))
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +491,83 @@ mod tests {
         assert_eq!(b.windows[0].returned, 4);
         assert_eq!(b.windows[1].returned, 0);
         assert_eq!(b.windows[1].end, 60);
+    }
+
+    fn c(end: i64, taken: i64, full: bool) -> CallCount {
+        CallCount { end, taken, full }
+    }
+
+    #[test]
+    fn a_late_request_keeps_a_newer_block() {
+        let mut b = Block {
+            windows: vec![w(3600, 3600, 100), w(30, 60, 10)],
+            counts: vec![c(3600, 20, false), c(60, 5, false)],
+            left: 3,
+            refused_at: None,
+        };
+        b.settle(&[w(3600, 3600, 100), w(30, 30, 10)]);
+        assert_eq!(b.left, 3);
+        assert_eq!(b.windows[1].end, 60);
+        assert_eq!(b.counts.len(), 2);
+    }
+
+    #[test]
+    fn a_late_take_leaves_a_newer_block() {
+        let old = vec![w(3600, 3600, 100), w(30, 30, 10)];
+        let mut b = Block {
+            windows: vec![w(3600, 3600, 100), w(30, 60, 10)],
+            counts: vec![c(3600, 20, false), c(60, 5, false)],
+            left: 3,
+            refused_at: None,
+        };
+        assert!(!b.finish_take(&old, 5, &[c(3600, 9, false), c(30, 9, false)], 1));
+        assert_eq!((b.left, b.counts[0].taken, b.windows[1].end), (3, 20, 60));
+        // A changed limit is a block that moved on too.
+        let mut b = Block {
+            windows: vec![w(3600, 3600, 50), w(30, 30, 10)],
+            ..Block::default()
+        };
+        assert!(!b.finish_take(&old, 5, &[c(3600, 9, false), c(30, 9, false)], 1));
+        assert_eq!((b.left, b.windows[0].limit), (0, 50));
+        let mut b = Block {
+            windows: old.clone(),
+            left: 1,
+            ..Block::default()
+        };
+        assert!(b.finish_take(&old, 5, &[c(3600, 9, false), c(30, 9, false)], 1));
+        assert_eq!((b.left, b.counts[1].taken), (5, 9));
+    }
+
+    #[test]
+    fn a_failed_take_gives_its_calls_back() {
+        let mut b = Block {
+            windows: vec![w(3600, 3600, 100)],
+            ..Block::default()
+        };
+        b.windows[0].returned = 4;
+        let (windows, _) = b.start_take();
+        assert_eq!(b.windows[0].returned, 0);
+        b.undo_take(&windows);
+        assert_eq!(b.windows[0].returned, 4);
+    }
+
+    #[test]
+    fn the_reset_is_the_databases_end() {
+        let b = Block {
+            windows: vec![w(3600, 3600, 100)],
+            counts: vec![c(7200, 100, true)],
+            ..Block::default()
+        };
+        let specs = specs(Quotas {
+            api_calls_per_hour: Some(100),
+            ..Quotas::default()
+        });
+        let mut h = HeaderMap::new();
+        b.headers(&specs, &mut h);
+        let e = b.refusal(&specs, 3590, &mut h);
+        assert_eq!(h["x-ratelimit-reset"], "7200");
+        assert_eq!(h["retry-after"], "3610");
+        assert!(matches!(e, ApiError::AccountLacksPermissions { .. }));
     }
 
     #[test]

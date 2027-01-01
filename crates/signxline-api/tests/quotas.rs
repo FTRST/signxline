@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use signxline_core::{envelope::EnvelopeStatus, quotas::Quotas};
 use time::Duration;
 
-on_both_databases! {headers,race,envelope_limit,recipient_limit,held,scheduled,delayed,signing,storage,users,hourly_calls,burst_calls,shared_calls,bulk,}
+on_both_databases! {headers,race,envelope_limit,recipient_limit,held,scheduled,delayed,signing,storage,users,hourly_calls,burst_calls,shared_calls,calls_at_once,bulk,}
 
 async fn set(e: &Env, field: &str, n: Option<u32>) {
     let mut tx = e.store.begin().await.unwrap();
@@ -437,4 +437,37 @@ async fn headers() {
     assert_eq!(status, 200);
     assert!(!h.contains_key("x-ratelimit-limit"));
     assert!(!h.contains_key("x-burstlimit-limit"));
+}
+/// Requests that arrive together in one process share one block: a second
+/// process can still call (#153 review).
+async fn calls_at_once() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    set(&e, "api_calls_per_hour", Some(800)).await;
+    let req = || {
+        Request::builder()
+            .uri(account_path(e.a.id, ""))
+            .header("host", REST_HOST)
+            .header("authorization", format!("Bearer {t}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        tasks.spawn(e.app.clone().oneshot(req()));
+    }
+    while let Some(res) = tasks.join_next().await {
+        assert_eq!(res.unwrap().unwrap().status(), 200);
+    }
+    let res = e.other_process().oneshot(req()).await.unwrap();
+    assert_eq!(res.status(), 200);
+    let left: i64 = res.headers()["x-ratelimit-remaining"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // One block for each process, at most 50 calls each.
+    assert!(left >= 800 - 100, "{left}");
 }
