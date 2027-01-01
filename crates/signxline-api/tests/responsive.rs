@@ -600,6 +600,66 @@ async fn radio_markers_place_a_request_group() {
     assert_eq!(e.envelope_count().await, 1);
 }
 
+/// #116, spec §5.2: a source's radio group keeps what its tags say of each
+/// radio: `checked`, `readonly` and `required` reach the stored group, so a
+/// signer can't change a locked choice or leave a required one (found by
+/// the break round: dropping them passed every other test).
+#[tokio::test]
+async fn radio_tags_keep_locked_and_required() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let radio = |attrs: &str| format!("<input type=\"radio\" data-ds-type=\"radioGroup\" {attrs}>");
+    let source = format!(
+        "<p>{} {}</p><p>{} {}</p>",
+        radio("name=\"pay\" value=\"Card\" checked readonly required=\"false\""),
+        radio("name=\"pay\" value=\"Bank\" readonly required=\"false\""),
+        radio("name=\"ship\" value=\"Post\""),
+        radio("name=\"ship\" value=\"Van\""),
+    );
+    let id = envelope_id(&create(&e, &token, &draft(html_doc(json!({"source": source})))).await);
+    let tabs = tabs_of(&e, &token, id).await;
+    let groups = tabs["radioGroupTabs"].as_array().expect("radio groups");
+    let of = |name: &str| {
+        groups
+            .iter()
+            .find(|g| g["groupName"] == name)
+            .unwrap_or_else(|| panic!("{name}: {tabs}"))["radios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["value"].as_str().unwrap().to_owned(),
+                    r["selected"].as_str().unwrap().to_owned(),
+                    // `locked` is left out when false.
+                    r["locked"].as_str().unwrap_or("false").to_owned(),
+                    r["required"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let row = |v: &str, s: &str, l: &str, r: &str| {
+        (v.to_owned(), s.to_owned(), l.to_owned(), r.to_owned())
+    };
+    assert_eq!(
+        of("pay"),
+        [
+            row("Card", "true", "true", "false"),
+            row("Bank", "false", "true", "false")
+        ],
+        "{tabs}"
+    );
+    // Without the attributes, a radio is open and required.
+    assert_eq!(
+        of("ship"),
+        [
+            row("Post", "false", "false", "true"),
+            row("Van", "false", "false", "true")
+        ],
+        "{tabs}"
+    );
+}
+
 /// The reader's refusals name the tag; a tab rule's refusal of a field made
 /// by a tag names the field in the source.
 #[tokio::test]
