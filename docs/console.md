@@ -61,7 +61,7 @@ Check them before entering your changes again.
 ### Groups
 
 Choose **New group** and enter a name. You can give the group a profile, except
-one with administrator rights. For Everyone you can change only the profile.
+one with administrator rights. For Everyone you can change only the profile and the brands.
 Administrators is fixed. Deleting a group removes the rights its members got
 only from that group.
 

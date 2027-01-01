@@ -1529,28 +1529,24 @@ async fn write_rows(
     rules.require_tabs(sent.chain(sources))?;
     rules.require_tabs(rows.preparation.iter().flat_map(|p| p.made()))?;
     let mut envelope = rows.envelope.clone();
-    if let Some(used) = &new.used {
-        let mut seen = std::collections::HashSet::new();
-        for id in used
-            .brands
-            .iter()
-            .filter_map(|t| t.0)
-            .filter(|id| Some(*id) != envelope.brand)
-        {
-            if seen.insert(id.0) {
-                crate::brands::validate(tx, account, id).await?;
-            }
+    // Whoever may use a stored template may use its brand. Any other was chosen in the
+    // request, also in an inline template, and also if it doesn't win.
+    let (stored, used) = new.used.as_ref().map_or((&[][..], &[][..]), |u| {
+        (&u.stored_brands[..], &u.brands[..])
+    });
+    let mut seen = Vec::new();
+    for id in used.iter().filter_map(|t| t.0).chain(envelope.brand) {
+        if seen.contains(&id) {
+            continue;
         }
-    }
-    if let Some(id) = envelope.brand {
-        // A template's brand comes along for whoever may use the template.
-        let brought = new.used.as_ref().map_or(&[][..], |u| &u.brands);
-        if brought.iter().any(|t| t.0 == Some(id)) {
+        seen.push(id);
+        if stored.contains(&id) {
             crate::brands::validate(tx, account, id).await?;
         } else {
             crate::brands::may_choose(tx, account, viewer.owner, id).await?;
         }
-    } else if new.template.is_none() {
+    }
+    if envelope.brand.is_none() && new.template.is_none() {
         envelope.brand = tx
             .brand_defaults(account)
             .await

@@ -70,6 +70,8 @@ const TAB_FIELDS_LEFT: [&str; 5] = [
 #[derive(Default)]
 pub(crate) struct Used {
     pub(crate) brands: Vec<crate::brands::TemplateBrand>,
+    /// Those that a stored template has. The others stand in the request.
+    pub(crate) stored_brands: Vec<signxline_store::BrandId>,
     /// The stored templates used, each once.
     pub(crate) templates: Vec<EnvelopeId>,
     /// The roles left out because they had neither a name nor an address.
@@ -395,6 +397,9 @@ async fn resolve_once(
 
     let resolved =
         from_template::resolve(request, &templates).map_err(|e| role_error(e, &templates))?;
+    for raw in templates.values().filter_map(|t| t["brandId"].as_str()) {
+        used.stored_brands.push(crate::brands::brand_id(raw)?);
+    }
     for (raw, locked) in resolved.brands {
         let id = crate::brands::brand_id(&raw)?;
         used.brands.push((Some(id), locked));

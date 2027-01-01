@@ -641,6 +641,13 @@ async fn brands_of_a_group() {
     };
     // Without a group it is for everybody.
     assert_eq!(send(&north).await.0, 201);
+    let make = async |name: &str| {
+        let body = json!({"name":name,"brandId":north});
+        as_sender("Templates_PostTemplates", Method::POST, "/templates", body).await
+    };
+    let (status, v) = make("Agreement").await;
+    assert_eq!(status, 201, "{v}");
+    let id = v["templateId"].clone();
 
     // Twice is no error, and the answer has all brands of the group.
     for _ in 0..2 {
@@ -704,6 +711,30 @@ async fn brands_of_a_group() {
     )
     .await;
     assert_eq!(send(&north).await.0, 400);
+
+    // A stored template brings the brand, also for a sender who couldn't choose it. An
+    // inline one is the sender's own choice, whether its brand wins or not.
+    let (status, _) = make("Other").await;
+    assert_eq!(status, 400);
+    let composite = async |inline: &str, brand: Option<&str>| {
+        let mut body = json!({"status":"created","compositeTemplates":[{
+            "document":common::inline_doc(1,&common::pdf::pdf(&[common::pdf::Page::default()])),
+            "inlineTemplates":[{"sequence":"2","envelope":{"brandId":inline}}]}]});
+        if let Some(brand) = brand {
+            body["brandId"] = json!(brand);
+        }
+        as_sender("Envelopes_PostEnvelopes", Method::POST, "/envelopes", body)
+            .await
+            .0
+    };
+    let body = json!({"status":"created","templateId":id});
+    let (status, v) = as_sender("Envelopes_PostEnvelopes", Method::POST, "/envelopes", body).await;
+    assert_eq!(status, 201, "{v}");
+    let made = format!("/envelopes/{}", v["envelopeId"].as_str().unwrap());
+    assert_eq!(read_brand(&e, &made).await, north);
+    assert_eq!(composite(&open, None).await, 201);
+    assert_eq!(composite(&north, None).await, 400);
+    assert_eq!(composite(&north, Some(&open)).await, 400);
 
     // A member may, and a draft keeps the brand when they leave, also when it's locked.
     let users = json!({"users":[{"userId":e.sender_a.id}]});
