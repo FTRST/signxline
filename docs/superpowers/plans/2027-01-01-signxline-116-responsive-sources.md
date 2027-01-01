@@ -145,6 +145,6 @@ and vitest for the signing app. No new package in `Cargo.lock`.
 
 ### Task 12: rebase, review rounds and the pull request
 
-- [ ] Rebase onto the current `upstream/main`; fix what the merge changes.
-- [ ] Review rounds: security (the decoder and the route), correctness (grid, paging), API behaviour (every field of `listTabs`, `radioGroupTabs`, `noteTabs` read, refused or documented), the whole change, then the round that breaks the code on purpose.
+- [x] Rebase onto the current `upstream/main`; fix what the merge changes (596beb40, no conflicts).
+- [ ] Review rounds: security (the decoder and the route; decoder and route done 2027-01-01: Exif orientation is now applied, the route reads with the tree's access and answers a fixed content type), correctness (grid, paging), API behaviour (every field of `listTabs`, `radioGroupTabs`, `noteTabs` read, refused or documented), the whole change, then the round that breaks the code on purpose.
 - [ ] Pull request with `Closes #116`: the choices of §9, every refusal by name, the known limits, and which model wrote and reviewed the code.

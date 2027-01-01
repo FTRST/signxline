@@ -126,6 +126,14 @@ reflowed view of the signing page.
   to case, `image/jpg` is read as `image/jpeg`, and `;base64` must be the only
   parameter. A PNG or GIF is written again as an 8-bit PNG (RGB, or RGBA when
   the picture has alpha), a JPEG as a JPEG at quality 90.
+- Found in the security review: the rewritten bytes carry no Exif data, so a
+  picture whose Exif data asks for a turn (a phone's photo, orientation 6)
+  would have come out on its side, while a browser showing the sender's own
+  HTML turns it (`image-orientation: from-image`). The decoder now reads the
+  orientation from the header and turns the pixels before writing them
+  again; the pixel size kept is the turned one, so `width` and `height` keep
+  the ratio the browser shows. Exif data that can't be read turns nothing.
+  Test: `picture::tests::a_picture_is_turned_the_way_its_exif_data_says`.
 - Built (the reader and the PDF): `Block::Image { attrs: Figure }` in the
   resolved document (format, the rewritten bytes in base64, pixel size, the
   size asked for in points, `alt`), and `Filled::has_pictures` makes it

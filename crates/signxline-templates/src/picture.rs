@@ -5,7 +5,8 @@
 use std::io::Cursor;
 
 use base64::Engine;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 /// Most pixels on either side of one picture.
 pub(crate) const MAX_SIDE: u32 = 4096;
@@ -106,10 +107,16 @@ fn limits(room: u64) -> Limits {
 fn decode(format: ImageFormat, bytes: &[u8], room: u64) -> Result<Picture, PictureProblem> {
     let mut header = ImageReader::with_format(Cursor::new(bytes), format);
     header.limits(limits(room));
-    let (width, height) = header.into_dimensions().map_err(|e| match e {
+    let mut header = header.into_decoder().map_err(|e| match e {
         image::ImageError::Limits(_) => PictureProblem::TooLarge,
         _ => PictureProblem::Unreadable,
     })?;
+    let (width, height) = header.dimensions();
+    // A browser turns a picture the way its Exif data says (CSS
+    // `image-orientation: from-image`), and the bytes kept carry no Exif data,
+    // so the turn is made here. Exif data that can't be read turns nothing.
+    let orientation = header.orientation().unwrap_or(Orientation::NoTransforms);
+    drop(header);
     let pixels = u64::from(width) * u64::from(height);
     if width == 0 || height == 0 {
         return Err(PictureProblem::Unreadable);
@@ -119,13 +126,15 @@ fn decode(format: ImageFormat, bytes: &[u8], room: u64) -> Result<Picture, Pictu
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits(room));
-    let image = reader.decode().map_err(|e| match e {
+    let mut image = reader.decode().map_err(|e| match e {
         image::ImageError::Limits(_) => PictureProblem::TooLarge,
         _ => PictureProblem::Unreadable,
     })?;
     if (image.width(), image.height()) != (width, height) {
         return Err(PictureProblem::Unreadable);
     }
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
     write(format, &image).map(|(format, bytes)| Picture {
         format,
         bytes,
@@ -257,6 +266,66 @@ mod tests {
         assert_eq!((p.format, p.width, p.height), (PictureFormat::Jpeg, 40, 24));
         assert_ne!(p.bytes, source, "the kept bytes are this code's own");
         assert_eq!(back(&p).width(), 40);
+    }
+
+    /// An Exif chunk whose only entry is the orientation `value`.
+    fn exif_orientation(value: u16) -> Vec<u8> {
+        let mut chunk = b"II*\0".to_vec();
+        chunk.extend(8u32.to_le_bytes());
+        chunk.extend(1u16.to_le_bytes());
+        chunk.extend(0x0112u16.to_le_bytes());
+        chunk.extend(3u16.to_le_bytes());
+        chunk.extend(1u32.to_le_bytes());
+        chunk.extend(value.to_le_bytes());
+        chunk.extend([0, 0]);
+        chunk.extend(0u32.to_le_bytes());
+        chunk
+    }
+
+    fn with_exif(image: &DynamicImage, format: ImageFormat, exif: Vec<u8>) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        let rgb = image.to_rgb8();
+        if format == ImageFormat::Jpeg {
+            let mut e = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+            e.set_exif_metadata(exif).unwrap();
+            e.write_image(
+                &rgb,
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        } else {
+            let mut e = image::codecs::png::PngEncoder::new(&mut out);
+            e.set_exif_metadata(exif).unwrap();
+            e.write_image(
+                &rgb,
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn a_picture_is_turned_the_way_its_exif_data_says() {
+        // Orientation 6: turn a quarter clockwise, as a phone's photo asks.
+        let png = with_exif(&rgb(30, 20), ImageFormat::Png, exif_orientation(6));
+        let p = read_data_url(&url("image/png", &png), MAX_DECODED).unwrap();
+        assert_eq!((p.width, p.height), (20, 30));
+        assert_eq!(back(&p).to_rgb8(), rgb(30, 20).rotate90().to_rgb8());
+        let jpeg = with_exif(&rgb(40, 24), ImageFormat::Jpeg, exif_orientation(6));
+        let p = read_data_url(&url("image/jpeg", &jpeg), MAX_DECODED).unwrap();
+        assert_eq!((p.width, p.height, back(&p).width()), (24, 40, 24));
+        // Orientation 1, and a value no picture has, turn nothing.
+        for value in [1, 77] {
+            let png = with_exif(&rgb(30, 20), ImageFormat::Png, exif_orientation(value));
+            let p = read_data_url(&url("image/png", &png), MAX_DECODED).unwrap();
+            assert_eq!((p.width, p.height), (30, 20), "{value}");
+        }
     }
 
     #[test]

@@ -3251,7 +3251,8 @@ explicit opt-out.
     decodes it, after checking the header against 4096 pixels a side,
     16 million pixels, 64 MiB decoded for the whole source and 100 pictures,
     and writes it again (PNG and GIF as an 8-bit PNG showing the first
-    frame, JPEG as a JPEG at quality 90); only those bytes, at most 8 MiB
+    frame, JPEG as a JPEG at quality 90), turned first the way its Exif
+    orientation says, as a browser shows it; only those bytes, at most 8 MiB
     for all pictures, are kept and drawn. `alt` (200 characters, like
     `title`) tags it as a `Figure`; without `alt` it is an artifact.
     `width` and `height` (whole pixels read as points, 1 to 10000) size it,
