@@ -1990,9 +1990,13 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4379,8 +4383,10 @@ dependencies = [
 name = "signxline-templates"
 version = "0.2.0-rc.1"
 dependencies = [
+ "base64 0.23.1",
  "html5ever",
  "icu_segmenter",
+ "image",
  "krilla",
  "lopdf",
  "serde",

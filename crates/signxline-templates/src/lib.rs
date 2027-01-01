@@ -8,6 +8,7 @@ mod line;
 mod model;
 mod page;
 mod parse;
+mod picture;
 mod problem;
 mod read;
 mod schema;

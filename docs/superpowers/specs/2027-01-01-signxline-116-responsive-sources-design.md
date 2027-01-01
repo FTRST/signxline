@@ -117,6 +117,17 @@ reflowed view of the signing page.
   decode is a 400 naming the image's place (`documents[0].htmlDefinition.source:
   image 2 can't be read`).
 
+- Built (the decoder): `signxline-templates/src/picture.rs`,
+  `read_data_url(src, room)`. It turns on the `jpeg` and `gif` features of the
+  `image` crate, whose decoders (`zune-jpeg`, `gif`) krilla already brings:
+  Cargo.lock gains no package. The size is read from the header first and
+  checked against 4096 a side, 16 million pixels and the room the source has
+  left, before any pixel is decoded. The media type is matched without regard
+  to case, `image/jpg` is read as `image/jpeg`, and `;base64` must be the only
+  parameter. A PNG or GIF is written again as an 8-bit PNG (RGB, or RGBA when
+  the picture has alpha), a JPEG as a JPEG at quality 90. The reader doesn't
+  call it yet.
+
 ### 3.3 Where the bytes are kept and how they are shown
 
 - In the stored resolved document (`reflow_document`), as base64 of the
