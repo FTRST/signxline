@@ -108,6 +108,119 @@ fn redirect_uri_exact_only() {
 }
 
 #[test]
+fn loopback_redirect_uri_any_port() {
+    // RFC 8252 §7.3 (D-0460): only the port of a loopback address may differ.
+    for (registered, given) in [
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:50123/callback",
+        ),
+        ("http://127.0.0.1/callback", "http://127.0.0.1:1/callback"),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1/callback",
+        ),
+        ("http://[::1]:47811/callback", "http://[::1]:65535/callback"),
+        ("http://127.0.0.1:8080", "http://127.0.0.1:9090"),
+        ("http://127.0.0.1:8080?a=1", "http://127.0.0.1:9090?a=1"),
+    ] {
+        assert!(
+            redirect_uri_registered(&[registered.to_owned()], given),
+            "{registered} should take {given}"
+        );
+    }
+    for (registered, given) in [
+        // Path, query, host or scheme differ.
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:50123/callback/",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:50123/other",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:50123/callback?x=1",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://[::1]:47811/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "https://127.0.0.1:50123/callback",
+        ),
+        (
+            "https://127.0.0.1:47811/callback",
+            "https://127.0.0.1:50123/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "HTTP://127.0.0.1:50123/callback",
+        ),
+        // localhost stays exact (RFC 8252 §8.3).
+        (
+            "http://localhost:47811/callback",
+            "http://localhost:50123/callback",
+        ),
+        // Not a loopback address, or not a valid port.
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1.evil.example/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1@evil.example/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:0/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:080/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:65536/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:1x/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:50123#/callback",
+        ),
+        (
+            "http://127.0.0.1:47811/callback",
+            "http://127.0.0.1:50123/callback#f",
+        ),
+        ("http://127.0.0.1.evil.example/cb", "http://127.0.0.1:1/cb"),
+        // A registered address that only starts like a loopback one gets no
+        // port rule either.
+        (
+            "http://127.0.0.1.evil.example/cb",
+            "http://127.0.0.1:1.evil.example/cb",
+        ),
+        (
+            "http://127.0.0.1@evil.example/cb",
+            "http://127.0.0.1:1@evil.example/cb",
+        ),
+    ] {
+        assert!(
+            !redirect_uri_registered(&[registered.to_owned()], given),
+            "{registered} should refuse {given}"
+        );
+    }
+}
+
+#[test]
 fn integration_key_id_roundtrip() {
     let id: IntegrationKeyId = "9F3C2A10-0000-4000-8000-00000000000A".parse().unwrap();
     assert_eq!(id.to_string(), "9f3c2a10-0000-4000-8000-00000000000a");

@@ -35,7 +35,16 @@ export function runnerImage() {
   try {
     docker("image", "inspect", RUNNER);
   } catch {
-    docker("pull", "-q", RUNNER);
+    // A registry fails now and then. That says nothing about the harness.
+    for (const wait of ["10", "30", undefined]) {
+      try {
+        docker("pull", "-q", RUNNER);
+        break;
+      } catch (error) {
+        if (!wait) throw error;
+        execFileSync("sleep", [wait]);
+      }
+    }
   }
   return RUNNER;
 }

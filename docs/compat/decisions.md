@@ -638,7 +638,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   added to its query (after `?`, or `&` when it has a query already), only
   when `response_mode` is `logout_redirect`, `client_id` names
   an integration key and `redirect_uri` is exactly one of that key's
-  registered URIs. In every other case it shows a plain "signed out" page.
+  registered URIs (a loopback address on any port, D-0460). In every other case it shows a plain "signed out" page.
   The variant that sends the browser on to the sign-in page is not
   offered in sub-project 1.
 - **Rationale:** Documented clients that use `logout_redirect` work, and
@@ -4445,3 +4445,26 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   paper and also fit A4. They leave local rules to the people reviewing
   the agreement. They exclude media permission for children, land sales
   and vehicles that need an official form. The editor will handle selection.
+
+## D-0460: Loopback redirect addresses on any port
+
+- **Basis:** signxline's own choice, after RFC 8252 §7.3 (#166).
+- **Status:** Decided (issue #166, follow-up to Plan 4.6).
+- **Context:** A native app, such as the desktop app of Plan 4.6, receives the
+  code on a loopback address and has to take a port that is free. DocuSign's
+  pages say the redirect address must match a registered one
+  (developers.docusign.com `/platform/auth/public-authcode-get-token`, read
+  2027-01-01). signxline compared addresses byte for byte, so the desktop app
+  tried three fixed ports, and a key needed all three registered.
+- **Decision:** A registered `http://127.0.0.1` or `http://[::1]` address, with
+  or without a port, also matches the same address with any port from 1 to
+  65535 (digits, no leading zero) or with none. Scheme, host, path and query
+  still match byte for byte. `localhost` stays exact (RFC 8252 §8.3), as do
+  `https` and every other host. The rule is the same at the sign-in, the
+  consent, the code and the logout redirect. A code keeps the address the app
+  sent, port included, and an exchange that sends `redirect_uri` must send that
+  one (D-0317).
+- **Rationale:** Every address that matched before still matches, so keys
+  registered with fixed ports go on working. Only a program on the user's own
+  computer can listen on a loopback port, and PKCE, which public keys need,
+  keeps a code caught by another local program from being used.
