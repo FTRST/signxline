@@ -437,12 +437,19 @@ fn desktop(dir: &Path, origin: &str, key: &str, port: u16, first: bool) {
     assert_eq!(connected["loggedIn"], true);
     let list = || run("sent", json!({"start":0}));
     if !first {
+        let id = fs::read_to_string(dir.join("id")).unwrap();
+        let own = dir.join("desktop/sent.json");
+        assert!(fs::read_to_string(&own).unwrap().contains(&id));
+        // As on another computer: the server knows what this person sent.
+        fs::remove_file(own).unwrap();
         let page = list();
-        assert_eq!(page["total"], 1);
         assert_eq!(
-            page["items"][0]["id"],
-            fs::read_to_string(dir.join("id")).unwrap()
+            (&page["total"], &page["everywhere"]),
+            (&json!(1), &json!(true))
         );
+        assert_eq!(page["items"][0]["id"], id);
+        let view = run("envelope", json!({"id":id}));
+        assert_eq!(view["signers"][0]["name"], "Test Signer");
         return;
     }
     let original = one_page();
@@ -502,8 +509,8 @@ fn server() {
         .ok()
         .filter(|s| !s.is_empty())
         .expect("set SIGNXLINE_BIN to the signxline server executable");
-    // The app holds the instance lock until process exit. A second process also
-    // ensures the list is read from disk, even after a fresh login.
+    // The app holds the instance lock until process exit, so the second start is a
+    // process of its own.
     if let Ok(args) = env::var("DESKTOP_FIRST_LAUNCH") {
         let (dir, origin, key, port): (PathBuf, String, String, u16) =
             serde_json::from_str(&args).unwrap();

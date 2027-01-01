@@ -114,7 +114,8 @@ uninstaller offers to delete the application data, and **the seal key goes with 
 ### The server
 
 **Connecting.** You need the address of the server and an integration key, which is not a
-secret. An operator makes one key for everybody in an account:
+secret. The server's console shows both under "Connect the desktop app". If there is no key yet,
+an operator makes one for everybody in an account:
 
 ```bash
 signxline integration-key create --account <ACCOUNT> --name "Desktop app" --scope signature \
@@ -133,8 +134,10 @@ place their fields. If an answer of the server is lost, the document is listed a
 may have been sent, and the app asks before it sends another. It never deletes a draft on the
 server; you can do that in the server's console.
 
-**Afterwards.** "Sent documents" has what was sent from this app on this computer, up to
-1,000 documents. When a document is completed, you can save the sealed file.
+**Afterwards.** "Sent documents" has everything that you sent with this login, newest first,
+also from the console or another computer. It says why somebody declined, and when a document
+is completed, you can save the sealed file. A server older than 0.2.0 can't tell what was sent
+elsewhere. With one, the list has what this app sent from this computer, up to 1,000 documents.
 
 What the app keeps, in the folder of the [seal key](#the-seal-key):
 

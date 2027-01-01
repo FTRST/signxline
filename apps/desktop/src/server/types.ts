@@ -138,8 +138,8 @@ export type EnvelopeStatus =
 export interface SentItem {
   id: string;
   state: SendState;
-  // When the app put it on the list.
-  at: string;
+  // When the app put it on its list. Null if it is from the server's.
+  at: string | null;
   // Null if a good answer of the server didn't have it.
   envelope: {
     subject: string;
@@ -155,6 +155,8 @@ export interface SentPage {
   items: SentItem[];
   start: number;
   total: number;
+  // False if the server is too old to say what was sent elsewhere.
+  everywhere: boolean;
   // When the server was asked.
   read: string;
 }
@@ -167,11 +169,14 @@ export interface EnvelopeView {
   sent: string | null;
   changed: string | null;
   signers: {
-    name: string;
-    email: string;
+    // Who was entered elsewhere can have neither.
+    name: string | null;
+    email: string | null;
     // "created" waits for its turn.
     status: "created" | "sent" | "delivered" | "completed" | "declined" | "other";
     order: number;
+    // Why they declined.
+    reason: string | null;
   }[];
   // Completed, and the server has the sealed files.
   canDownload: boolean;
