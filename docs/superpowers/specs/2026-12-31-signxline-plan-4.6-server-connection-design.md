@@ -197,8 +197,9 @@ instance, a mutex guards the connection, and one refresh and one send run at a t
 "Disconnect" removes the token in memory, `connection.json` and the entry in the password store.
 If the store can't remove it, the app says so and names the entry. The list of sent envelopes
 stays unless the person ticks that it should go too. Even then, records whose outcome isn't known
-(§6.3) stay. The list shows only what belongs to the connected server and account. The server has no address to revoke a refresh token (RFC 7009), so there it
-ends by itself after 30 days at most. An issue asks for one. The browser may still be logged in to
+(§6.3) stay. The list shows only what belongs to the connected server and account. Then the app asks the server to revoke the refresh token at
+`POST /oauth/revoke` (RFC 7009, added by #167, D-0461) without waiting for the answer; a server
+without that address leaves the token to end by itself after 30 days at most. The browser may still be logged in to
 the server; the app says that too.
 
 ## 5. Requests
