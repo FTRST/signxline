@@ -318,6 +318,9 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   default and takes no wildcards. The login and the pages of a whole account
   are never framed. A browser that blocks partitioned cookies in frames needs
   the link in a tab of its own.
+- **Console records.** The console records who did what in it, denied
+  requests included. `console.access_retention_days` (365, from 1 to 3650)
+  says how long these rows are kept; the hourly cleanup deletes older ones.
 - **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which
@@ -507,7 +510,9 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   `limits.token_per_minute` (default 60) limits the token address per
   integration key, per account and per client address;
   `limits.access_code_per_minute` (default 10) limits the access codes of
-  signers per client address. The buckets live in
+  signers per client address; `limits.login_page_per_minute` (default 30)
+  limits the sign-in pages that store a pending request (`GET /oauth/auth`
+  and `GET /console/login`, in one bucket) per client address. The buckets live in
   each process, so a deployment with several API processes allows that
   many times the limit (D-0128). The client address is the connection's
   peer: behind a reverse proxy every client shares the proxy's address,

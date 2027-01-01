@@ -240,6 +240,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "group_brands",
         sql: include_str!("../../migrations/sqlite/0036_group_brands.sql"),
     },
+    Migration {
+        version: 37,
+        name: "console_access_at",
+        sql: include_str!("../../migrations/sqlite/0037_console_access_at.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -3000,6 +3005,11 @@ impl Tx for SqliteTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    async fn delete_console_access(&mut self, before: OffsetDateTime) -> Result<u64, StoreError> {
+        let q = sqlx::query("DELETE FROM console_access WHERE at < ?").bind(millis(before));
+        Ok(q.execute(&mut *self.tx).await?.rows_affected())
     }
 
     async fn console_grant(

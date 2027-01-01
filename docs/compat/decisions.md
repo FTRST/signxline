@@ -699,6 +699,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   token address's body is the usual OAuth error with
   `temporarily_unavailable`, the nearest registered code (RFC 6749
   §4.1.2.1); RFC 6749 names none for its token endpoint.
+  The sign-in pages that store a pending request before anyone has signed
+  in, `GET /oauth/auth` and `GET /console/login`, take from one more bucket
+  per client address, `login_page_per_minute` (30), checked before anything
+  is read or stored (#107). It is a setting of its own because a browser
+  opens these pages more often than it posts a password: a reload, or a
+  live session that goes straight on, counts as well.
 - **Rationale:** No shared store is needed in sub-project 1. Several API
   processes multiply the limit by their number, which the operations guide
   says.
@@ -3199,6 +3205,10 @@ explicit opt-out.
 - **Decision:** Serve local assets, mark private responses no-store, render
   supplied names as text and check origin, scope and CSRF on writes. Bound
   uploads and page rendering. Keep credentials out of browser storage and logs.
+  The record of who did what in the console (`console_access`, denied
+  requests included) is kept for `console.access_retention_days` (365, from
+  1 to 3650); the hourly cleanup deletes older rows (#107). Repeated denials
+  are not merged: each row stays what happened.
 - **Rationale:** An uploaded document or stale tab must never act as the sender.
 - **Sources:** Sending console design §6 and D-0230 through D-0232.
 

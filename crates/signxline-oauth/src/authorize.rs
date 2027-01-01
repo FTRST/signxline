@@ -17,10 +17,11 @@
 //! takes the flow on: the TOTP page, the consent page or the code. The TOTP
 //! and consent forms are checked as far as the flow by [`posted`].
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::rejection::{FormRejection, QueryRejection};
-use axum::extract::{Form, Query, State};
+use axum::extract::{ConnectInfo, Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use signxline_core::oauth::redirect_uri_registered;
@@ -87,9 +88,11 @@ pub(crate) fn param<'a>(params: &'a [(String, String)], name: &str) -> Param<'a>
 /// `GET /oauth/auth`.
 pub(crate) async fn authorize(
     State(state): State<Arc<OAuthState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Result<Response, Refused> {
+    crate::limits::check_login_page(&state, peer, state.clock.now())?;
     let Query(params) = query.map_err(|_| PageError::BadRequest)?;
     let (key, request) = check(&state, &params).await?;
 

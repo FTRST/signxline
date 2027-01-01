@@ -987,3 +987,38 @@ fn hosting_example() {
         Ok(())
     });
 }
+
+/// `console.access_retention_days` (365) and `limits.login_page_per_minute`
+/// (30) load from the file and the environment; serve takes 1 to 3650 days.
+#[test]
+fn console_retention_and_page_limit_load() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "console:\n  access_retention_days: 30\nlimits:\n  login_page_per_minute: 7\n",
+        )?;
+        let load = || load_config(Some("c.yaml".as_ref()));
+        let cfg = load().unwrap();
+        assert_eq!(cfg.console.access_retention_days, 30);
+        assert_eq!(cfg.limits.login_page_per_minute, 7);
+        jail.set_env("SIGNXLINE_CONSOLE__ACCESS_RETENTION_DAYS", "90");
+        assert_eq!(load().unwrap().console.access_retention_days, 90);
+        let defaults = Config::default();
+        assert_eq!(defaults.console.access_retention_days, 365);
+        assert_eq!(defaults.limits.login_page_per_minute, 30);
+        Ok(())
+    });
+    for (days, ok) in [(0, false), (1, true), (3650, true), (3651, false)] {
+        let mut c = serving();
+        c.console.access_retention_days = days;
+        match check_serve_config(&c) {
+            Ok(_) => assert!(ok, "{days}"),
+            Err(e) => {
+                assert!(!ok, "{days}: {e}");
+                let e = e.to_string();
+                assert!(e.contains("console.access_retention_days"), "{e}");
+                assert!(e.contains("needs 1 to 3650"), "{e}");
+            }
+        }
+    }
+}

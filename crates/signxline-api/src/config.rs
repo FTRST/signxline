@@ -54,13 +54,26 @@ impl ApiConfig {
 }
 
 /// `console`: the page where senders make and send envelopes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConsoleConfig {
     /// The sites that may show an envelope's page in a frame, each exactly as
     /// `https://app.example.com`. Whoever is listed could mislead a sender
     /// into clicking, so list only your own applications.
     pub frame_ancestors: Vec<String>,
+    /// How many days the record of who did what in the console is kept,
+    /// denied requests included: 1 to 3650, 365 by default. The hourly
+    /// cleanup deletes older rows.
+    pub access_retention_days: u32,
+}
+
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        ConsoleConfig {
+            frame_ancestors: Vec::new(),
+            access_retention_days: 365,
+        }
+    }
 }
 
 impl ConsoleConfig {
@@ -91,7 +104,11 @@ mod tests {
     fn frame_origins_are_exact() {
         let origins = |text: &str| {
             let frame_ancestors = vec!["https://app.example".into(), text.into()];
-            super::ConsoleConfig { frame_ancestors }.origins()
+            let console = super::ConsoleConfig {
+                frame_ancestors,
+                ..Default::default()
+            };
+            console.origins()
         };
         for good in ["https://APP2.example:8443", "https://127.0.0.1:9"] {
             assert_eq!(origins(good).unwrap()[1], good.to_lowercase());

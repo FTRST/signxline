@@ -88,6 +88,52 @@ async fn the_clean_up_covers_signing() {
     }
 }
 
+/// The clean-up deletes the console's access rows older than
+/// `console.access_retention_days`, here a week instead of the default year.
+#[tokio::test]
+async fn the_clean_up_keeps_console_rows_for_their_days() {
+    let e = rest(|config| config.console.access_retention_days = 7).await;
+    let store = &e.app.store;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = store.begin().await.unwrap();
+    for days in [8, 6] {
+        let row = signxline_store::ConsoleAccess {
+            owner: None,
+            client: None,
+            visit_kind: None,
+            envelope: None,
+            affected_ids: Vec::new(),
+            version: None,
+            request_id: None,
+            at: now - time::Duration::days(days),
+            kind: "login",
+            outcome: "denied",
+            actor: None,
+            account: None,
+        };
+        tx.append_console_access(&row).await.unwrap();
+    }
+    tx.enqueue_job(NewJob {
+        kind: signxline::worker::CLEANUP_KIND.to_owned(),
+        payload: json!({}),
+        ..NewJob::default()
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let kinds = [signxline::worker::CLEANUP_KIND];
+    let claimed = store.claim_jobs("w", &kinds, 1, Duration::from_secs(60));
+    let job = claimed.await.unwrap().remove(0);
+
+    CleanupHandler.run(&e.app, &job).await.unwrap();
+
+    // What is left, deleted now: only the row of six days ago.
+    let mut tx = store.begin().await.unwrap();
+    let later = now + time::Duration::days(1);
+    assert_eq!(tx.delete_console_access(later).await.unwrap(), 1);
+    tx.rollback().await.unwrap();
+}
+
 /// The server stopped during the fifth check, and nobody comes back: a worker
 /// tells of the lock without waiting for the hour.
 #[tokio::test]
