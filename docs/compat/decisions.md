@@ -948,6 +948,38 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** Markup that an account's admin typed would run in every
   signer's browser. A missing flag must not let a signer skip the consent.
 
+## D-0139: Sender and order of the envelope list
+
+- **Basis:** signxline's own choice where the specification is silent.
+- **Status:** Decided (#168).
+- **Context:** A client that shows a sender's latest envelopes needs the list
+  of one sender, newest first.
+- **Sources:** The MIT-licensed OpenAPI specification of the eSignature REST
+  API v2.1, `GET /v2.1/accounts/{accountId}/envelopes`: `user_id` is the user
+  who created the envelopes; `email` and `user_name` must be given together and
+  name an account user; `user_filter` is `sender`, `recipient` or
+  `recipient_only`; `order` is `asc` or `desc`; and the values of `order_by`.
+  It gives neither the default order nor the place of envelopes without the
+  value sorted by. Its `signer` and `carbonCopy` have `declinedReason`.
+- **Decision:** `user_id`, `user_filter=sender`, and `email` with `user_name`
+  each limit the list to one sender, and together to the one they all name.
+  The address is compared without regard to the case of ASCII letters, the name exactly. A sender who doesn't
+  exist, or whose envelopes the caller may not see (D-0130), gives an empty
+  list, so the answer tells nothing about other members. For someone who acts
+  for another member, `user_filter=sender` means that member (D-0326). They
+  don't replace `from_date`, `envelope_ids` or `folder_ids`, one of which stays
+  required. `order_by` takes `status_changed` (the default), `last_modified`,
+  `created`, `sent`, `completed`, `status`, `subject` and `user_name` (the
+  sender's). `order` is `asc` by default. Texts compare byte by byte, equal
+  values go by envelope ID, and an envelope without the time sorted by comes
+  last in both directions. `user_filter=recipient` and `recipient_only`, and
+  `order_by=action_required`, `envelope_name`, `signer_list` and `expire` are
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`; any other value is
+  `INVALID_REQUEST_PARAMETER`. A recipient who declined has their reason in
+  `declinedReason`, wherever the REST API or Connect shows the recipient.
+- **Rationale:** An order or sender that is ignored gives a client wrong
+  results without a sign of it.
+
 ## D-0140: Coordinates confirmed, and the top of an anchor
 
 - **Basis:** signxline's own choice. The public fixed and auto-place tabs

@@ -16,7 +16,15 @@
 //! items, where one that is no GUID names no envelope and is left out, as one
 //! the caller may not see is. `folder_ids` is a comma list of folder names
 //! (D-0136). `count` is [`DEFAULT_COUNT`] when absent and [`MAX_COUNT`] at
-//! most; `start_position` counts from 0. A value that does not parse, or a
+//! most; `start_position` counts from 0.
+//!
+//! **Sender and order** (D-0139). `user_id`, `user_filter=sender`, and
+//! `email` with `user_name` each limit the list to one sender; one that is
+//! nobody's, or whose envelopes the caller may not see, gives an empty list.
+//! `order_by` and `order` sort it, by default by the last status change,
+//! ascending.
+//!
+//! A value that does not parse, or a
 //! parameter given twice, is `INVALID_REQUEST_PARAMETER`; an unknown folder
 //! is `FOLDER_DOES_NOT_EXIST`.
 
@@ -26,9 +34,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
-use signxline_core::EnvelopeId;
 use signxline_core::envelope::{EnvelopeStatus, Folder};
-use signxline_store::{EnvelopeFilter, EnvelopeKind};
+use signxline_core::{EnvelopeId, UserId};
+use signxline_store::{EnvelopeFilter, EnvelopeKind, EnvelopeOrder, SenderFilter};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
 
@@ -64,7 +72,7 @@ pub async fn list_envelopes(
 ) -> Result<Json<EnvelopesInformation>, ApiError> {
     crate::fields::check_query(uri.query(), crate::routes::Operation::EnvelopesGetEnvelopes)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
-    let filter = list_filter(&query)?;
+    let filter = list_filter(&query, caller.viewer.owner)?;
     let includes = Includes::parse(query.include.as_deref());
     respond(&state, &caller, &filter, includes).await.map(Json)
 }
@@ -163,15 +171,21 @@ pub(crate) fn end_position(start: u32, returned: usize) -> u64 {
     u64::from(start) + (returned as u64).saturating_sub(1)
 }
 
-/// The filter of `GET /envelopes`.
-fn list_filter(query: &ListQuery) -> Result<EnvelopeFilter, ApiError> {
+/// The filter of `GET /envelopes`; `user` is the caller, or whom they act for.
+fn list_filter(query: &ListQuery, user: UserId) -> Result<EnvelopeFilter, ApiError> {
     if query.from_date.is_none() && query.envelope_ids.is_none() && query.folder_ids.is_none() {
         return Err(ApiError::InvalidRequestParameter);
     }
     // Bytes that are not UTF-8 decode to the replacement character. The other
     // parameters refuse it anyway; these would leave the item out or name it
     // an unknown folder.
-    for value in [&query.envelope_ids, &query.folder_ids, &query.include] {
+    for value in [
+        &query.envelope_ids,
+        &query.folder_ids,
+        &query.include,
+        &query.email,
+        &query.user_name,
+    ] {
         if value
             .as_deref()
             .is_some_and(|v| v.contains(char::REPLACEMENT_CHARACTER))
@@ -192,7 +206,65 @@ fn list_filter(query: &ListQuery) -> Result<EnvelopeFilter, ApiError> {
         .map(parse_id_list)
         .transpose()?;
     filter.folders = query.folder_ids.as_deref().map(parse_folders).transpose()?;
+    filter.senders = senders(query, user)?;
+    filter.order = query
+        .order_by
+        .as_deref()
+        .map_or(Ok(EnvelopeOrder::default()), parse_order)?;
+    filter.descending = match query.order.as_deref().map(str::trim) {
+        None => false,
+        Some(o) if o.eq_ignore_ascii_case("asc") => false,
+        Some(o) if o.eq_ignore_ascii_case("desc") => true,
+        Some(_) => return Err(ApiError::InvalidRequestParameter),
+    };
     Ok(filter)
+}
+
+/// The senders the list is limited to. `email` and `user_name` go together.
+fn senders(query: &ListQuery, user: UserId) -> Result<Vec<SenderFilter>, ApiError> {
+    let mut senders = Vec::new();
+    if let Some(id) = &query.user_id {
+        let id = id.trim().parse();
+        senders.push(SenderFilter::User(
+            id.map_err(|_| ApiError::InvalidRequestParameter)?,
+        ));
+    }
+    match query.user_filter.as_deref().map(str::trim) {
+        None => {}
+        Some(f) if f.eq_ignore_ascii_case("sender") => senders.push(SenderFilter::User(user)),
+        Some(_) => return Err(ApiError::InvalidRequestParameter),
+    }
+    match (&query.email, &query.user_name) {
+        (None, None) => {}
+        (Some(email), Some(name)) => {
+            // PostgreSQL takes no NUL in a text.
+            if email.contains('\0') || name.contains('\0') {
+                return Err(ApiError::InvalidRequestParameter);
+            }
+            senders.push(SenderFilter::Named {
+                email: email.trim().to_owned(),
+                name: name.clone(),
+            });
+        }
+        _ => return Err(ApiError::InvalidRequestParameter),
+    }
+    Ok(senders)
+}
+
+/// A word of `order_by`, in any case. `check_query` has refused the
+/// published ones that aren't built.
+fn parse_order(raw: &str) -> Result<EnvelopeOrder, ApiError> {
+    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+        "status_changed" => EnvelopeOrder::StatusChanged,
+        "last_modified" => EnvelopeOrder::Modified,
+        "created" => EnvelopeOrder::Created,
+        "sent" => EnvelopeOrder::Sent,
+        "completed" => EnvelopeOrder::Completed,
+        "status" => EnvelopeOrder::Status,
+        "subject" => EnvelopeOrder::Subject,
+        "user_name" => EnvelopeOrder::Sender,
+        _ => return Err(ApiError::InvalidRequestParameter),
+    })
 }
 
 /// The filters both operations have.
@@ -206,6 +278,9 @@ pub(crate) fn common_filter(
     Ok(EnvelopeFilter {
         kind: EnvelopeKind::Envelope,
         newest_first: false,
+        senders: Vec::new(),
+        order: Default::default(),
+        descending: false,
         from: from.map(parse_date).transpose()?,
         to: to.map(parse_date).transpose()?,
         statuses: match status {
@@ -511,24 +586,33 @@ mod tests {
     fn the_list_needs_a_filter() {
         let some = || Some("2027-01-15".to_owned());
         assert_eq!(
-            list_filter(&ListQuery {
-                to_date: some(),
-                status: Some("any".to_owned()),
-                ..ListQuery::default()
-            })
+            list_filter(
+                &ListQuery {
+                    to_date: some(),
+                    status: Some("any".to_owned()),
+                    ..ListQuery::default()
+                },
+                UserId::new()
+            )
             .unwrap_err(),
             REFUSED
         );
-        let f = list_filter(&ListQuery {
-            from_date: some(),
-            ..ListQuery::default()
-        })
+        let f = list_filter(
+            &ListQuery {
+                from_date: some(),
+                ..ListQuery::default()
+            },
+            UserId::new(),
+        )
         .unwrap();
         assert_eq!(
             f,
             EnvelopeFilter {
                 kind: EnvelopeKind::Envelope,
                 newest_first: false,
+                senders: Vec::new(),
+                order: Default::default(),
+                descending: false,
                 from: Some(day()),
                 to: None,
                 statuses: None,
@@ -539,18 +623,24 @@ mod tests {
             }
         );
         // IDs that name nothing stay a filter.
-        let f = list_filter(&ListQuery {
-            envelope_ids: Some("x".to_owned()),
-            ..ListQuery::default()
-        })
+        let f = list_filter(
+            &ListQuery {
+                envelope_ids: Some("x".to_owned()),
+                ..ListQuery::default()
+            },
+            UserId::new(),
+        )
         .unwrap();
         assert_eq!(f.ids, Some(vec![]));
         // Bytes that were not UTF-8.
         assert_eq!(
-            list_filter(&ListQuery {
-                envelope_ids: Some("\u{FFFD}".to_owned()),
-                ..ListQuery::default()
-            })
+            list_filter(
+                &ListQuery {
+                    envelope_ids: Some("\u{FFFD}".to_owned()),
+                    ..ListQuery::default()
+                },
+                UserId::new()
+            )
             .unwrap_err(),
             REFUSED
         );

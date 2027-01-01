@@ -69,9 +69,9 @@ pub use connect::{
 };
 pub use envelopes::{
     AuditEventRow, CustomFieldRow, Delivery, DisclosureRow, DocumentReflow, DocumentRow,
-    EnvelopeFilter, EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Phone, PhoneCheck, Purge,
-    RecipientRow, ReflowKind, ReflowSettings, SourceDocument, StoredReflow, TemplateFilter,
-    TemplateOrder, TemplateRow, Viewer,
+    EnvelopeFilter, EnvelopeKind, EnvelopeOrder, EnvelopeRow, GroupPlace, Host, Person, Phone,
+    PhoneCheck, Purge, RecipientRow, ReflowKind, ReflowSettings, SenderFilter, SourceDocument,
+    StoredReflow, TemplateFilter, TemplateOrder, TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -1013,7 +1013,7 @@ pub trait Tx:
     ) -> Result<Vec<(EnvelopeId, String)>, StoreError>;
 
     /// The account's envelopes visible to `viewer` that match `filter`
-    /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from
+    /// (see [`EnvelopeFilter`]), in its order, then by ID, from
     /// `filter.start`, at most `filter.count` of them; and how many match in
     /// all, `start` and `count` aside. The account, viewer and every filter
     /// are in the statement's `WHERE`, each value a bound parameter.

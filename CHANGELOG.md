@@ -16,6 +16,10 @@ The desktop app has versions and releases of its own.
 - Each copy of a bulk list can ask for a phone check with its own number.
 - The console shows what to enter in the desktop app: the server’s address and the
   account’s integration key. Without a key, admins get the command that makes one.
+- The API's envelope list can be limited to one sender (`user_id`, `user_filter=sender`,
+  or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
+  refused; before, all of these were ignored.
+- The API and webhooks give the reason of a recipient who declined (`declinedReason`).
 
 ### Fixed
 
