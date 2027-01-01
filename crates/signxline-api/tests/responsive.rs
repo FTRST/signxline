@@ -1766,3 +1766,262 @@ async fn example_038_stops_only_at_its_formulas() {
     }]});
     refused(&create(&e, &token, &body).await, NOT_BUILT, "formulaTabs");
 }
+
+/// #116 API round: each field of a `listTabs`, `noteTabs` and
+/// `radioGroupTabs` item (and of its radios) that a marker places is
+/// answered as the same item on a PDF: the tab rules judge both. The only
+/// differences are the ones D-0246 names: the layout gives the page, place
+/// and height (so a value there isn't read), and a width must fit a line.
+/// The fields that name the marker's item aren't changed here.
+#[tokio::test]
+async fn marker_items_are_judged_as_json_items() {
+    const LIST: &[(&str, u8)] = &[
+        ("agreementAttribute", b'S'),
+        ("agreementAttributeLocked", b'S'),
+        ("anchorAllowWhiteSpaceInCharacters", b'S'),
+        ("anchorCaseSensitive", b'S'),
+        ("anchorHorizontalAlignment", b'S'),
+        ("anchorIgnoreIfNotPresent", b'S'),
+        ("anchorMatchWholeWord", b'S'),
+        ("anchorString", b'S'),
+        ("anchorTabProcessorVersion", b'S'),
+        ("anchorTabScope", b'S'),
+        ("anchorUnits", b'S'),
+        ("anchorXOffset", b'S'),
+        ("anchorYOffset", b'S'),
+        ("bold", b'S'),
+        ("caption", b'S'),
+        ("conditionalParentLabel", b'S'),
+        ("conditionalParentValue", b'S'),
+        ("connectedObjectDetails", b'O'),
+        ("customTabId", b'S'),
+        ("documentId", b'S'),
+        ("errorDetails", b'O'),
+        ("extensionData", b'O'),
+        ("font", b'S'),
+        ("fontColor", b'S'),
+        ("fontSize", b'S'),
+        ("formOrder", b'S'),
+        ("formPageLabel", b'S'),
+        ("formPageNumber", b'S'),
+        ("height", b'S'),
+        ("italic", b'S'),
+        ("listItems", b'A'),
+        ("listSelectedValue", b'S'),
+        ("localePolicy", b'O'),
+        ("locked", b'S'),
+        ("mergeField", b'O'),
+        ("mergeFieldXml", b'S'),
+        ("originalValue", b'S'),
+        ("pageNumber", b'S'),
+        ("recipientId", b'S'),
+        ("recipientIdGuid", b'S'),
+        ("requireAll", b'S'),
+        ("requireInitialOnSharedChange", b'S'),
+        ("required", b'S'),
+        ("senderRequired", b'S'),
+        ("shareToRecipients", b'S'),
+        ("shared", b'S'),
+        ("smartContractInformation", b'O'),
+        ("source", b'S'),
+        ("status", b'S'),
+        ("tabFullyQualifiedPath", b'S'),
+        ("tabGroupLabels", b'A'),
+        ("tabId", b'S'),
+        ("tabOrder", b'S'),
+        ("tabType", b'S'),
+        ("templateLocked", b'S'),
+        ("templateRequired", b'S'),
+        ("tooltip", b'S'),
+        ("underline", b'S'),
+        ("warningDetails", b'O'),
+        ("width", b'S'),
+        ("xPosition", b'S'),
+        ("yPosition", b'S'),
+    ];
+    const NOTE: &[(&str, u8)] = &[
+        ("agreementAttribute", b'S'),
+        ("agreementAttributeLocked", b'S'),
+        ("anchorAllowWhiteSpaceInCharacters", b'S'),
+        ("anchorCaseSensitive", b'S'),
+        ("anchorHorizontalAlignment", b'S'),
+        ("anchorIgnoreIfNotPresent", b'S'),
+        ("anchorMatchWholeWord", b'S'),
+        ("anchorString", b'S'),
+        ("anchorTabProcessorVersion", b'S'),
+        ("anchorTabScope", b'S'),
+        ("anchorUnits", b'S'),
+        ("anchorXOffset", b'S'),
+        ("anchorYOffset", b'S'),
+        ("bold", b'S'),
+        ("caption", b'S'),
+        ("conditionalParentLabel", b'S'),
+        ("conditionalParentValue", b'S'),
+        ("connectedObjectDetails", b'O'),
+        ("customTabId", b'S'),
+        ("documentId", b'S'),
+        ("errorDetails", b'O'),
+        ("extensionData", b'O'),
+        ("font", b'S'),
+        ("fontColor", b'S'),
+        ("fontSize", b'S'),
+        ("formOrder", b'S'),
+        ("formPageLabel", b'S'),
+        ("formPageNumber", b'S'),
+        ("height", b'S'),
+        ("italic", b'S'),
+        ("localePolicy", b'O'),
+        ("mergeField", b'O'),
+        ("mergeFieldXml", b'S'),
+        ("name", b'S'),
+        ("pageNumber", b'S'),
+        ("recipientId", b'S'),
+        ("recipientIdGuid", b'S'),
+        ("shared", b'S'),
+        ("smartContractInformation", b'O'),
+        ("source", b'S'),
+        ("status", b'S'),
+        ("tabFullyQualifiedPath", b'S'),
+        ("tabGroupLabels", b'A'),
+        ("tabId", b'S'),
+        ("tabOrder", b'S'),
+        ("tabType", b'S'),
+        ("templateLocked", b'S'),
+        ("templateRequired", b'S'),
+        ("tooltip", b'S'),
+        ("underline", b'S'),
+        ("warningDetails", b'O'),
+        ("width", b'S'),
+        ("xPosition", b'S'),
+        ("yPosition", b'S'),
+    ];
+    const GROUP: &[(&str, u8)] = &[
+        ("conditionalParentLabel", b'S'),
+        ("conditionalParentValue", b'S'),
+        ("documentId", b'S'),
+        ("originalValue", b'S'),
+        ("radios", b'A'),
+        ("recipientId", b'S'),
+        ("recipientIdGuid", b'S'),
+        ("requireAll", b'S'),
+        ("requireInitialOnSharedChange", b'S'),
+        ("shareToRecipients", b'S'),
+        ("shared", b'S'),
+        ("source", b'S'),
+        ("tabType", b'S'),
+        ("templateLocked", b'S'),
+        ("templateRequired", b'S'),
+        ("tooltip", b'S'),
+    ];
+    const RADIO: &[(&str, u8)] = &[
+        ("anchorAllowWhiteSpaceInCharacters", b'S'),
+        ("anchorCaseSensitive", b'S'),
+        ("anchorHorizontalAlignment", b'S'),
+        ("anchorIgnoreIfNotPresent", b'S'),
+        ("anchorMatchWholeWord", b'S'),
+        ("anchorString", b'S'),
+        ("anchorTabProcessorVersion", b'S'),
+        ("anchorTabScope", b'S'),
+        ("anchorUnits", b'S'),
+        ("anchorXOffset", b'S'),
+        ("anchorYOffset", b'S'),
+        ("bold", b'S'),
+        ("caption", b'S'),
+        ("connectedObjectDetails", b'O'),
+        ("errorDetails", b'O'),
+        ("extensionData", b'O'),
+        ("font", b'S'),
+        ("fontColor", b'S'),
+        ("fontSize", b'S'),
+        ("italic", b'S'),
+        ("locked", b'S'),
+        ("mergeFieldXml", b'S'),
+        ("pageNumber", b'S'),
+        ("required", b'S'),
+        ("selected", b'S'),
+        ("status", b'S'),
+        ("tabFullyQualifiedPath", b'S'),
+        ("tabId", b'S'),
+        ("tabOrder", b'S'),
+        ("underline", b'S'),
+        ("xPosition", b'S'),
+        ("yPosition", b'S'),
+    ];
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let source = "<p>{{\"tabLabel\": \"L\"}}</p><p>{{\"tabLabel\": \"N\"}}</p>\
+        <p>{{\"groupName\": \"G\", \"value\": \"A\"}}</p>";
+    // The items; on the PDF each has a place, as a marker gives it one.
+    let tabs = |placed: bool| {
+        let at = |mut v: Value| {
+            if placed {
+                v["pageNumber"] = json!("1");
+                v["xPosition"] = json!("10");
+                v["yPosition"] = json!("10");
+            }
+            v
+        };
+        json!({
+            "listTabs": [at(json!({"documentId": "1", "tabLabel": "L",
+                "listItems": [{"text": "a", "value": "a"}]}))],
+            "noteTabs": [at(json!({"documentId": "1", "tabLabel": "N", "value": "hi"}))],
+            "radioGroupTabs": [{"documentId": "1", "groupName": "G",
+                "radios": [at(json!({"value": "A"}))]}],
+        })
+    };
+    let answer = async |html: bool, tabs: Value| {
+        let mut body = if html {
+            draft(html_doc(json!({"source": source})))
+        } else {
+            draft(inline_doc(1, &pdf(2000)))
+        };
+        body["recipients"]["signers"][0]["tabs"] = tabs;
+        let got = create(&e, &token, &body).await;
+        (got.0, error_code(&got.1).to_owned())
+    };
+    assert_eq!(answer(true, tabs(false)).await.0, StatusCode::CREATED);
+    assert_eq!(answer(false, tabs(true)).await.0, StatusCode::CREATED);
+    let layout_gives = ["pageNumber", "xPosition", "yPosition", "height"];
+    let mut differ = Vec::new();
+    for (group, radio, fields) in [
+        ("listTabs", false, LIST),
+        ("noteTabs", false, NOTE),
+        ("radioGroupTabs", false, GROUP),
+        ("radioGroupTabs", true, RADIO),
+    ] {
+        for (field, kind) in fields {
+            let values = match kind {
+                b'O' => vec![json!({})],
+                b'A' => vec![json!([])],
+                _ => vec![json!("true"), json!("1"), json!("x")],
+            };
+            for v in values {
+                let mut got = Vec::new();
+                for html in [true, false] {
+                    let mut t = tabs(!html);
+                    let item = if radio {
+                        &mut t[group][0]["radios"][0]
+                    } else {
+                        &mut t[group][0]
+                    };
+                    item[*field] = v.clone();
+                    got.push(answer(html, t).await);
+                }
+                if got[0] == got[1] {
+                    continue;
+                }
+                let (html, pdf) = (&got[0], &got[1]);
+                let placed_by_layout =
+                    layout_gives.contains(field) && html.0 == StatusCode::CREATED && pdf.1 == BAD;
+                let too_narrow =
+                    *field == "width" && v == "1" && html.1 == BAD && pdf.0 == StatusCode::CREATED;
+                if !placed_by_layout && !too_narrow {
+                    differ.push(format!(
+                        "{group} radio={radio} {field}={v}: html {html:?}, pdf {pdf:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
+}
