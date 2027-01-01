@@ -74,6 +74,9 @@ load();
 .reserved {
   height: min(24rem, 60vh);
   max-width: 40rem;
+  /* Phones hide the scroll bar: the frame shows that the text may go on. */
+  padding: 0 0.75rem;
+  border: 1px solid var(--border);
   overflow-y: auto;
 }
 
