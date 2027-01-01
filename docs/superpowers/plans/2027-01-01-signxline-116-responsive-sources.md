@@ -1,0 +1,137 @@
+# #116 — Images, Merged Cells, and List, RadioGroup and Note Fields in HTML Sources: Implementation Plan
+
+> **For whoever implements this:** work task by task, in order. Each task is
+> one commit with its tests, written before the code. All of it is one pull
+> request, which says `Closes #116`.
+
+**Goal:** the five things Plan 2.4 refuses in
+`documents[].htmlDefinition.source` (pictures, `colspan`, `rowspan`, and the
+`list`, `radioGroup` and `note` fields) work in both views that come from the
+one layout (D-0240): the PDF of record and the reflowed view of the signing
+page.
+
+**Spec:** `docs/superpowers/specs/2027-01-01-signxline-116-responsive-sources-design.md`.
+"§n" below refers to it. The spec wins where this plan and it differ.
+
+**Architecture:** the resolved document of `signxline-templates` gains an
+`image` block, cell spans and three spot kinds. The HTML reader
+(`html_source.rs`), the page layout (`page.rs`, `draw.rs`), `reflow_tree`
+and `html(&Filled)` learn them. `signxline-api`'s `html_intake` turns the new
+spots into tabs and stores version 2 only for documents that use a new part.
+`signxline-signing` serves pictures from the stored document, and the
+signing app draws the new nodes.
+
+**Tech stack:** Rust (krilla for the PDF, the `image` crate with its `png`,
+`jpeg` and `gif` features, whose decoders are already in `Cargo.lock`), Vue 3
+and vitest for the signing app. No new package in `Cargo.lock`.
+
+## Global constraints
+
+- Clean room: only the public pages and the pinned spec and examples named in
+  the spec's Sources line.
+- A document without a new part is stored as version 1, byte for byte as
+  before.
+- Sender picture bytes never reach the PDF, the store or a browser as they
+  came: only what `picture::read_data_url` wrote again.
+- Every refusal names what it refuses and where, and has a test.
+- After each task: `make lint`, the task's own tests, and
+  `make signing-ui-lint signing-ui-test` when the signing app changed. Each
+  guard is broken once on purpose to see its test fail. The full suites run
+  on GitHub.
+
+## Review focus
+
+- §3.2 limits: the size checks come before decoding, and the room for
+  decoded bytes is shared by all pictures of a document.
+- §4 grid rules: holes, overlaps and spans past the last row are refused,
+  and rows joined by a rowspan never split across pages.
+- §5.2 radio groups: one tab for the group, one spot for each radio, in both
+  the tag and the marker form.
+- §6 the rolling-upgrade fence (question 2 of §10).
+
+## Tasks
+
+### Task 1: merged columns — built (f894692a, dff1fb0a)
+
+`model.rs`, `page.rs`, `draw.rs`, `html_source.rs`, `html.rs`, `html_intake.rs`, signing app `tree.ts`/`Blocks.ts` (§4)
+
+- [x] `Cell.colspan` 1 to 12; per-row column starts; rules stop inside a merged cell.
+- [x] `TD`/`TH` tags carry `ColSpan`; stored version 2 when a cell is merged.
+
+### Task 2: merged rows — built (4563f74d, a464b248)
+
+- [x] Grid placement like a browser's; hole, overlap and span past the last row refused, naming the row.
+- [x] Rows joined by a rowspan are laid out and paged as one group; a group taller than a page is refused.
+- [x] `RowSpan` tag; `rowspan` in `html()`, the reflowed tree and the signing app.
+
+### Task 3: list fields — built (9b61659b)
+
+`<select data-ds-type="list">` and `listTabs` markers (§5.1)
+
+- [x] Options 1 to 100, texts 1 to 100 characters, at most one selected; `optgroup` refused.
+- [x] `list_items` kept across the render worker; `listTabs` answered by `GET …/tabs`.
+
+### Task 4: note fields — built (e211f094)
+
+(§5.3)
+
+- [x] Text from `value` or the element's text, not both; `required`, `readonly`, `maxlength` refused by name.
+- [x] Shown to its own signer in the reflowed view; no underline in the PDF.
+
+### Task 5: radio groups — built (c5a0ae6a, 0a498d00)
+
+(§5.2)
+
+- [x] `<input type="radio" data-ds-type="radioGroup">` tags: one group per recipient, unique values, one checked.
+- [x] `{{"groupName": …, "value": …}}` markers for the request's `radioGroupTabs`; a missing value named.
+- [x] One field for the group in the reflowed view, each radio at its own spot.
+
+### Task 6: pictures — built (6c477297, c5c739c6)
+
+`picture.rs`, reader, layout, `draw.rs` (§3.1, §3.2)
+
+- [x] `data:` PNG, JPEG or GIF; limits checked on the header first; rewritten as PNG or JPEG.
+- [x] An `image` block: shrunk to its column and page, tagged `Figure` with `alt`, or an artifact without one.
+
+### Task 7: pictures in the reflowed view — built (52330b09)
+
+`signxline-signing` `reflow.rs`, signing app (§3.3)
+
+- [x] `GET /signing/api/sessions/{id}/documents/{doc}/reflow/images/{n}`: same access as the reflow fetch, fixed content type, `nosniff`, `no-store`.
+- [x] The app draws `<img>` from that route and falls back to the pages for a node it can't read.
+
+### Task 8: pictures in styles — built (24c67c0b)
+
+(§3.4)
+
+- [x] A declaration calling `url`, `image-set`, `cross-fade`, `element` or one of their variants is refused by name; quoted text and gradients aren't.
+
+### Task 9: decisions, matrix and docs
+
+`docs/compat/decisions.md`, `docs/compat/matrix.md`, `CHANGELOG.md` (§9)
+
+- [ ] Amend D-0241, D-0244, D-0246 and D-0249 as §9 says, or take a new block if the maintainer answers question 1 that way.
+- [ ] The matrix's responsive-signing row no longer lists the five refusals.
+- [ ] A test already pins each old refusal's absence; check that none of the old messages is left in the code.
+
+### Task 10: the rolling-upgrade fence
+
+`crates/signxline-store/migrations/{sqlite,postgres}/NNNN_reflow_v2.sql` (§6)
+
+- [ ] Only as the maintainer answers question 2: an empty migration (`SELECT 1;`) with `-- oldest-server: this`, number taken at merge.
+- [ ] `scripts/check-migrations.sh upstream/main HEAD` passes.
+
+### Task 11: end-to-end tests
+
+(§8)
+
+- [ ] Signing: a list chosen and a radio selected through the reflowed view end as the same values in the completed PDF as through the pages (SQLite and PostgreSQL).
+- [ ] API: the previews of `ResponsiveHtml_Post…Preview` with a picture write a `data:` URL of the rewritten bytes.
+- [ ] Example 038's `order_form.html` at the pinned commit stops only at its formula tabs.
+- [ ] Signing app e2e: a list and a radio group work by keyboard in the reflowed view.
+
+### Task 12: rebase, review rounds and the pull request
+
+- [ ] Rebase onto the current `upstream/main`; fix what the merge changes.
+- [ ] Review rounds: security (the decoder and the route), correctness (grid, paging), API behaviour (every field of `listTabs`, `radioGroupTabs`, `noteTabs` read, refused or documented), the whole change, then the round that breaks the code on purpose.
+- [ ] Pull request with `Closes #116`: the choices of §9, every refusal by name, the known limits, and which model wrote and reviewed the code.
