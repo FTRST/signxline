@@ -9,6 +9,11 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Upgrade
+
+Stop **all** servers and workers before `signxline migrate`. An older one doesn't know
+that a key is for an account's members only, or that a brand is for some groups only.
+
 ### Added
 
 - In the console, admins can manage brands and senders can choose a draft’s brand.
