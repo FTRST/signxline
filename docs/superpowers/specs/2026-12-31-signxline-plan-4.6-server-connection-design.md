@@ -294,7 +294,7 @@ envelope, now or when the person asks:
 | What it learns | What the app does |
 |---|---|
 | `sent`, `delivered`, `completed`, `declined`, `voided` | It was sent. The record becomes *sent* |
-| In the recycle bin (`deletedDateTime`), not found, not allowed | The outcome stays *unknown*. The page says why and offers the console |
+| In the recycle bin (`deletedDateTime`) as a draft, not found, not allowed | The outcome stays *unknown*. The page says why and offers the console |
 | `created`, and every step 3 for it was refused with an answer from the server | Not sent. The record becomes *draft* |
 | `created`, and the answer to any step 3 for it was lost | Stays *unknown*: the server may still be at it |
 | No answer, `busy`, logged out | Stays *unknown*. "Check again" |
@@ -314,7 +314,9 @@ envelope, now or when the person asks:
 - **The app never deletes or recycles a draft.** The server voids a sent envelope that is moved to
   the recycle bin, and a lost answer can't tell the two apart. Drafts can be deleted in the console.
 - **A record without an envelope** (#182). If the server has the envelope no more, or in the recycle
-  bin, the person can take the record off the list. The app asks the server once more before that.
+  bin as a draft, the person can take the record off the list. The app asks the server once more
+  before that. One in the recycle bin that isn't a draft was sent. A record without a user can go
+  only if the server shows the envelope in the recycle bin: it hides what somebody else sent.
 - **Two people with one account** (#182). Each sees only their own records. One from before the user
   was recorded is shown to everybody of the account: nobody knows whose it is, and a warning too
   many is better than one too few.

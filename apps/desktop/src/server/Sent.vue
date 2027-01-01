@@ -35,6 +35,10 @@ async function read(start = page.value?.start ?? 0, check?: string, forget?: str
     if (forget) {
       await api.forgetSend(forget);
       note.value = forget + " " + s.forgotten;
+      if (page.value) {
+        const unsettled = page.value.unsettled.filter((item) => item.id !== forget);
+        page.value = { ...page.value, unsettled };
+      }
       emit("settled");
     }
     if (reset.value) {

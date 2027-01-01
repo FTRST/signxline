@@ -21,7 +21,7 @@ pub struct Row {
     account: AccountId,
     /// Who sent it. None in a list from before this was kept.
     #[serde(default)]
-    user: Option<UserId>,
+    pub user: Option<UserId>,
     pub id: EnvelopeId,
     pub at: String,
     pub state: Phase,
@@ -36,6 +36,10 @@ impl Row {
         self.server == r.server
             && self.account == r.account
             && (self.user.is_none() || r.user.is_none() || self.user == r.user)
+    }
+    /// Whether it is known that this person sent it.
+    pub fn is_of(&self, r: &Record) -> bool {
+        self.belongs(r) && self.user.is_some() && self.user == r.user
     }
 }
 #[derive(Serialize)]

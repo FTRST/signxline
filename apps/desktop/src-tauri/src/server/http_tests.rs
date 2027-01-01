@@ -538,9 +538,12 @@ async fn send_restart_retry_and_download() {
         assert!(req.starts_with(&format!("GET {root}/{id} ")));
         reply(s, 200, &check("created")).await;
     };
+    // As if the connection was from before the user was kept.
+    let user = op.r.user.take();
     let outcome = tokio::join!(op.upload("{}".into(), &stop, (1, 1)), flow)
         .0
         .unwrap();
+    assert!(user.is_some() && op.list.rows[0].user == user);
     assert!(outcome.state == Phase::Unknown);
     op.list = List::load(path.clone()).unwrap();
     for code in [400, 503] {
@@ -589,6 +592,24 @@ async fn send_restart_retry_and_download() {
             op.list.add(&op.r, id, (1, 1), op.origins).unwrap();
         }
     }
+    // Without a user, it can be somebody else's, whose envelopes the server hides.
+    let user = op.list.rows[0].user.take();
+    assert!(user.is_some());
+    let flow = async {
+        let (s, _) = receive(&server).await;
+        reply(s, 200, r#"{"envelopes":[]}"#).await;
+    };
+    assert_eq!(tokio::join!(op.forget(id), flow).0, Err(Error::NotAllowed));
+    op.list.rows[0].user = user;
+    // One that was sent is void in the recycle bin.
+    deleted["status"] = json!("voided");
+    let flow = async {
+        let (s, _) = receive(&server).await;
+        reply(s, 200, &json!({"envelopes":[deleted]}).to_string()).await;
+    };
+    assert_eq!(tokio::join!(op.forget(id), flow).0, Err(Error::StillThere));
+    assert!(List::load(path.clone()).unwrap().rows[0].state == Phase::Sent);
+    op.list.rows[0].state = Phase::Unknown;
     let flow = async {
         let (s, req) = receive(&server).await;
         assert!(req.starts_with(&format!("GET {root}?envelope_ids={id} ")));

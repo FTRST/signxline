@@ -452,6 +452,13 @@ test("a document that the server doesn't have any more can be taken off the list
   expect(calls("forget_send")).toEqual([{ id: "u" }, { id: "u" }]);
   expect(root.textContent).toContain(s.forgotten);
   expect(root.textContent).toContain(s.empty);
+  // It is gone from the page too if the list can't be read after that.
+  answer.sent = () => gone;
+  await press(s.refresh);
+  answer.sent = () => Promise.reject({ kind: "offline" });
+  await press(s.forgetOne);
+  expect(root.textContent).toContain(s.errors.offline);
+  expect(names()).not.toContain(s.forgetOne);
   // One that is there can be checked and sent, but not taken off.
   answer.sent = () => unsettled("unknown");
   await press(s.refresh);
