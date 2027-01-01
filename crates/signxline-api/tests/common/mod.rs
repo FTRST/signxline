@@ -2123,6 +2123,8 @@ fault_tx! {
     use_refresh_token(token_hash: [u8; 32], now: OffsetDateTime)
         -> Result<RefreshUse, StoreError>;
     revoke_refresh_family(family: Uuid, now: OffsetDateTime) -> Result<u64, StoreError>;
+    refresh_token_family(token_hash: [u8; 32])
+        -> Result<Option<signxline_store::RefreshFamily>, StoreError>;
     insert_login_session(session: &LoginSession) -> Result<(), StoreError>;
     get_login_session(session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<LoginSession>, StoreError>;

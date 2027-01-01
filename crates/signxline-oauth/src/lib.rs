@@ -32,6 +32,7 @@ mod pages;
 pub mod password;
 pub mod random;
 pub mod refresh_grant;
+mod revoke;
 pub mod routes;
 pub mod rsa;
 pub mod scopes;

@@ -1342,3 +1342,179 @@ async fn disabled_key_refused() {
     let res = refresh(&e, auth, &first.refresh, None).await;
     tokens(&e, &res, "the token, the key enabled").await;
 }
+
+// ------------------------------------------------ revocation (RFC 7009)
+
+/// `POST /oauth/revoke` with `form`, authenticated as `auth`.
+async fn revoke(e: &Env, auth: Auth<'_>, form: &[(&str, &str)]) -> Res {
+    let mut form = form.to_vec();
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/revoke")
+        .header(header::HOST, OAUTH_HOST)
+        .header(header::CONTENT_TYPE, FORM);
+    let id;
+    match auth {
+        Auth::Basic(key, secret) => req = req.header(header::AUTHORIZATION, basic(key, secret)),
+        Auth::Public(key) => {
+            id = key.to_string();
+            form.push(("client_id", id.as_str()));
+        }
+    }
+    send(&e.app, req.body(Body::from(urlencoded(&form))).unwrap()).await
+}
+
+/// A `200` revocation: empty body, not cached.
+fn assert_revoked(res: &Res, what: &str) {
+    assert_eq!(res.status, StatusCode::OK, "{what}: {}", res.body);
+    assert_eq!(res.body, "", "{what}");
+    assert_eq!(
+        header_str(&res.headers, header::CACHE_CONTROL),
+        Some("no-store"),
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn revoke_ends_the_whole_family() {
+    let (e, key, user) = ready().await;
+    let auth = Auth::Basic(key, SECRET);
+    let first = issue(&e, key, user.id, &["signature"]).await;
+    let second = tokens(&e, &refresh(&e, auth, &first.refresh, None).await, "R1").await;
+    let other = issue(&e, key, user.id, &["signature"]).await;
+    // The used token names the family too.
+    let res = revoke(&e, auth, &[("token", &first.refresh)]).await;
+    assert_revoked(&res, "R1, used");
+    assert!(
+        refresh_row(&e, &second.refresh).await.is_none(),
+        "R2 revoked"
+    );
+    let res = refresh(&e, auth, &second.refresh, None).await;
+    assert_error(&res, OAuthError::InvalidGrant, "R2 after the revocation");
+    assert!(
+        refresh_row(&e, &other.refresh).await.is_some(),
+        "another login of the same key stays"
+    );
+    // Again, and with a hint: still 200 (RFC 7009 §2.2).
+    let res = revoke(
+        &e,
+        auth,
+        &[
+            ("token", &second.refresh),
+            ("token_type_hint", "refresh_token"),
+        ],
+    )
+    .await;
+    assert_revoked(&res, "R2 again");
+    let res = revoke(
+        &e,
+        auth,
+        &[
+            ("token", &other.refresh),
+            ("token_type_hint", "access_token"),
+        ],
+    )
+    .await;
+    assert_revoked(&res, "a wrong hint is ignored");
+    assert!(refresh_row(&e, &other.refresh).await.is_none());
+}
+
+#[tokio::test]
+async fn revoke_by_a_public_key() {
+    let e = env().await;
+    let key = add_key(&e, &[], &["signature"]).await;
+    let user = add_user(&e, EMAIL, UserStatus::Active).await;
+    let code = store_code(&e, key, user.id, &["signature"], Some(CHALLENGE)).await;
+    let res = exchange(&e, Auth::Public(key), &code, REDIRECT, Some(VERIFIER)).await;
+    let first = tokens(&e, &res, "the code").await;
+    let res = revoke(&e, Auth::Public(key), &[("token", &first.refresh)]).await;
+    assert_revoked(&res, "public key");
+    assert!(refresh_row(&e, &first.refresh).await.is_none());
+}
+
+#[tokio::test]
+async fn revoke_leaves_another_keys_token() {
+    let (e, a, user) = ready().await;
+    let b = add_key(&e, &[SECRET_2], &["signature"]).await;
+    let first = issue(&e, a, user.id, &["signature"]).await;
+    let res = revoke(&e, Auth::Basic(b, SECRET_2), &[("token", &first.refresh)]).await;
+    assert_revoked(&res, "the same answer as a revocation");
+    assert!(
+        refresh_row(&e, &first.refresh).await.is_some(),
+        "another key's token stays live"
+    );
+}
+
+#[tokio::test]
+async fn revoke_refusals() {
+    let (e, key, user) = ready().await;
+    let first = issue(&e, key, user.id, &["signature"]).await;
+    let auth = Auth::Basic(key, SECRET);
+    let token = first.refresh.as_str();
+    let res = revoke(&e, Auth::Basic(key, SECRET_2), &[("token", token)]).await;
+    assert_error(&res, OAuthError::InvalidClient, "wrong secret");
+    let res = revoke(&e, auth, &[]).await;
+    assert_error(&res, OAuthError::InvalidRequest, "no token");
+    let res = revoke(&e, auth, &[("token", "")]).await;
+    assert_error(&res, OAuthError::InvalidRequest, "empty token");
+    let res = revoke(&e, auth, &[("token", token), ("token", token)]).await;
+    assert_error(&res, OAuthError::InvalidRequest, "token twice");
+    let res = revoke(
+        &e,
+        auth,
+        &[
+            ("token", token),
+            ("token_type_hint", "refresh_token"),
+            ("token_type_hint", "refresh_token"),
+        ],
+    )
+    .await;
+    assert_error(&res, OAuthError::InvalidRequest, "hint twice");
+    let res = post_token_at(&e, "/oauth/revoke", &[("token", token)]).await;
+    assert_error(&res, OAuthError::InvalidClient, "no client");
+    assert!(
+        refresh_row(&e, token).await.is_some(),
+        "no refusal revoked anything"
+    );
+    let res = revoke(&e, auth, &[("token", "not-a-token")]).await;
+    assert_revoked(&res, "an unknown token");
+    // An access token can't be revoked: it ends when it expires.
+    let access = access_of(&e, key).await;
+    let res = revoke(&e, auth, &[("token", &access)]).await;
+    assert_error(&res, OAuthError::UnsupportedTokenType, "an access token");
+    let res = get_at(&e, "/oauth/revoke").await;
+    assert_eq!(res.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(refresh_row(&e, token).await.is_some());
+}
+
+/// `POST path` with `form` and no client authentication.
+async fn post_token_at(e: &Env, path: &str, form: &[(&str, &str)]) -> Res {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, OAUTH_HOST)
+        .header(header::CONTENT_TYPE, FORM)
+        .body(Body::from(urlencoded(form)))
+        .unwrap();
+    send(&e.app, req).await
+}
+
+async fn get_at(e: &Env, path: &str) -> Res {
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::HOST, OAUTH_HOST)
+        .body(Body::empty())
+        .unwrap();
+    send(&e.app, req).await
+}
+
+/// A fresh access token of `key`, from a code for a new user.
+async fn access_of(e: &Env, key: IntegrationKeyId) -> String {
+    let user = add_user(e, "grace@example.test", UserStatus::Active).await;
+    let code = store_code(e, key, user.id, &["signature"], None).await;
+    let res = exchange(e, Auth::Basic(key, SECRET), &code, REDIRECT, None).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let v: Value = serde_json::from_str(&res.body).unwrap();
+    v["access_token"].as_str().unwrap().to_owned()
+}

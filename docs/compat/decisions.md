@@ -4427,3 +4427,37 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   paper and also fit A4. They leave local rules to the people reviewing
   the agreement. They exclude media permission for children, land sales
   and vehicles that need an official form. The editor will handle selection.
+
+## D-0461: Revoking a refresh token
+
+- **Basis:** signxline's own choice, after RFC 7009 (#167).
+- **Status:** Decided (issue #167, follow-up to Plan 4.6).
+- **Context:** "Disconnect" in the desktop app forgets its refresh token but
+  couldn't tell the server, so a copy stayed valid for up to 30 days.
+  DocuSign's current pages name no revocation address: a person revokes an
+  app's consent from a profile page, which ends its refresh tokens
+  (developers.docusign.com `/platform/auth/consent`, read 2027-01-01). The
+  eSignature reference lists `POST /v2/oauth2/revoke` only as a deprecated
+  legacy method of API version 2, which signxline doesn't offer.
+- **Decision:** `POST /oauth/revoke` on the OAuth hosts (D-0120), form
+  encoded. The client authenticates exactly as at `/oauth/token`: HTTP Basic
+  for a key with a secret, `client_id` in the body for a public key, and the
+  token address's limit per client address applies. `token` is required once;
+  `token_type_hint` may be sent once and is ignored.
+  - A refresh token of the client, whether live, used, revoked or expired:
+    every token of its family, the one sign-in it came from, is revoked.
+    `200` with an empty body.
+  - A refresh token of another key: nothing changes, and the answer is the
+    same `200`.
+  - An unknown value: `200` (RFC 7009 §2.2), except a value shaped like an
+    access token (three parts joined by dots): `400 unsupported_token_type`.
+  - Access tokens are signed, not stored, so none is revoked: one handed out
+    before the revocation works until it expires, at most eight hours later.
+  - Each revocation by a public key takes from that key's limit, as a grant
+    does.
+- **Rationale:** RFC 7009 is what OAuth clients and libraries already call.
+  Revoking the family, not one token, matches the reuse rule of D-0123 and
+  ends what the client meant to end. Answering `200` for another key's token
+  tells a client nothing about tokens that aren't its own. Saying so when an
+  access token is sent is more honest than a `200` that would let the client
+  think it had been revoked.
