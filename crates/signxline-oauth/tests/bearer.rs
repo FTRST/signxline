@@ -770,6 +770,7 @@ async fn members_only_key_opens_its_account_only() {
     add_member(&e, user.id, own, false).await;
     let token = issue(&e, &c).await;
     let app = probe_app(&e);
+    let oauth = router(e.state.clone());
     let auth = bearer(&token);
     let get = async |path: &str| {
         let host = if path.starts_with("/oauth") {
@@ -777,7 +778,8 @@ async fn members_only_key_opens_its_account_only() {
         } else {
             REST_HOST
         };
-        let (status, _, body) = send(&app, get_req(path, Some(host), &[&auth])).await;
+        let app = if host == OAUTH_HOST { &oauth } else { &app };
+        let (status, _, body) = send(app, get_req(path, Some(host), &[&auth])).await;
         let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
         (status, json)
     };

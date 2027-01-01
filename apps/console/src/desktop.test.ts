@@ -10,7 +10,7 @@ async function page(...answers: Response[]) {
   const fetch = vi.fn();
   for (const answer of answers) fetch.mockResolvedValueOnce(answer);
   vi.stubGlobal("fetch", fetch);
-  accept({ account: "42", scope: "one", rights: ["desktop"], csrf: "token" } as Session);
+  accept({ account: "42", scope: "one", rights: ["desktop", "keys"], csrf: "token" } as Session);
   const root = document.body.appendChild(document.createElement("div"));
   app = createApp(Desktop);
   app.mount(root);
@@ -41,16 +41,25 @@ it("names the keys when there are several", async () => {
   expect(root.textContent).toContain("Any of these keys works.");
 });
 
-it("gives an administrator the whole command, and others the person to ask", async () => {
-  const { root } = await page(answer([], true));
-  expect(codes(root)).toEqual([[
-    'signxline integration-key create --account 42 --name "Desktop app" --scope signature \\',
-    "  --redirect-uri http://127.0.0.1:1/callback \\",
-    "  --redirect-uri http://127.0.0.1:2/callback"].join("\n")]);
+it("lets an administrator make the key, and tells others whom to ask", async () => {
+  const { root, fetch } = await page(answer([], true), Response.json({ id: "key-1" }), answer([{ id: "key-1", name: "x" }], true));
+  root.querySelector("button")!.click();
+  await vi.waitFor(() => expect(codes(root)).toEqual([location.origin, "key-1"]));
+  const [url, init] = fetch.mock.calls[1];
+  expect([url, init.method]).toEqual(["/console/api/keys", "POST"]);
+  expect(JSON.parse(init.body)).toEqual({ name: "Desktop app", redirectUris: callbacks, scopes: ["signature"] });
   app!.unmount();
   const other = await page(answer([]));
   expect(codes(other.root)).toEqual([]);
   expect(other.root.textContent).toContain("Ask an administrator");
+});
+
+it("offers another try when the key could not be made", async () => {
+  const { root } = await page(answer([], true), new Response(null, { status: 500 }), answer([], true));
+  root.querySelector("button")!.click();
+  await vi.waitFor(() => expect(root.querySelector("[role=alert]")).toBeTruthy());
+  root.querySelector<HTMLButtonElement>("[role=alert] button")!.click();
+  await vi.waitFor(() => expect(root.textContent).toContain("Make the key"));
 });
 
 it("can be tried again", async () => {

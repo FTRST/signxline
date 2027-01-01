@@ -491,7 +491,23 @@ export async function desktop(): Promise<Desktop> {
   return response.json();
 }
 
-export async function settingsRequest(right: "brands" | "members" | "desktop", path: string, method = "GET",
+interface Credential { id: string; created: string }
+export interface IntegrationKey {
+  id: string; name: string; redirectUris: string[]; scopes: string[]; created: string; disabled: boolean;
+  /** Made by the server operator. It can't be changed here. */
+  operator: boolean; secrets: Credential[]; rsa: Credential[];
+}
+
+/** Throws the status with the server's `reason` and `detail` when it refuses. */
+export async function keyRequest(path = "", method = "GET", body?: object) {
+  const response = await settingsRequest("keys", "keys" + path, method, undefined, body && JSON.stringify(body));
+  if (response.ok) return response;
+  const { errorCode, reason, detail } = await response.json().catch(() => ({}));
+  if (response.status === 401 || errorCode === "USER_LACKS_PERMISSIONS") throw new LostSession(String(response.status));
+  throw { status: response.status, reason, detail };
+}
+
+export async function settingsRequest(right: "brands" | "members" | "desktop" | "keys", path: string, method = "GET",
   revision?: string, body?: File | string) {
   if (!current?.rights.includes(right) || current.visit) throw new LostSession();
   const headers = new Headers(envelopeHeaders());

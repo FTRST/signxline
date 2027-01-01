@@ -15,9 +15,10 @@ import { en } from "./strings";
 
 import Brands from "./Brands.vue";
 import Desktop from "./Desktop.vue";
+import Keys from "./Keys.vue";
 import Members from "./Members.vue";
 const identity = ref<Session>();
-const managing = ref<{ page: "brands" | "members" | "desktop"; scope: string }>();
+const managing = ref<{ page: "brands" | "members" | "desktop" | "keys"; scope: string }>();
 const page = computed(() => {
   const user = identity.value, open = managing.value;
   if (!visit && !shown.value && !user?.visit && open && user?.scope === open.scope && user.rights.includes(open.page))
@@ -28,7 +29,8 @@ function leaveSettings() {
   resetSettings();
 }
 async function closeSettings() {
-  const link = page.value === "members" ? "manage-people" : page.value === "desktop" ? "connect-desktop" : "manage";
+  const link = page.value === "members" ? "manage-people" : page.value === "desktop" ? "connect-desktop"
+    : page.value === "keys" ? "manage-keys" : "manage";
   leaveSettings();
   await nextTick();
   document.getElementById(link)?.focus();
@@ -335,9 +337,12 @@ onUnmounted(() => {
         @lost="lost" @close="closeSettings" />
       <Desktop v-else-if="page === 'desktop'" :key="identity.scope"
         @lost="lost" @close="closeSettings" />
+      <Keys v-else-if="page === 'keys'" :key="identity.scope"
+        @lost="lost" @close="closeSettings" />
       <template v-else>
         <a v-if="identity.rights.includes('brands')" id="manage" href="#brands" @click.prevent="managing = { page: 'brands', scope: identity.scope }">Manage brands</a>{{ " " }}
         <a v-if="identity.rights.includes('members')" id="manage-people" href="#people" @click.prevent="managing = { page: 'members', scope: identity.scope }">Manage people</a>{{ " " }}
+        <a v-if="identity.rights.includes('keys')" id="manage-keys" href="#keys" @click.prevent="managing = { page: 'keys', scope: identity.scope }">Integration keys</a>{{ " " }}
         <a v-if="identity.rights.includes('desktop')" id="connect-desktop" href="#desktop" @click.prevent="managing = { page: 'desktop', scope: identity.scope }">Connect the desktop app</a>
       </template>
     </template>

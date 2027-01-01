@@ -528,7 +528,7 @@ const TOTP_ISSUER: &str = "signxline";
 fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if is_unreserved(b) {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
             out.push(char::from(b));
         } else {
             // Writing to a String cannot fail.
