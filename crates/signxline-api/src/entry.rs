@@ -245,7 +245,8 @@ pub async fn way_back(
     secret_hash: [u8; 32],
     event: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    // It only reads: no write lock (#118).
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let found = tx.session_for_redirect(id, secret_hash).await;
     let Some((session, at)) = found.map_err(store_error)? else {
         return Ok(None);
@@ -386,7 +387,7 @@ const LOST_AT_ONCE: u32 = 1000;
 /// that fails is left for the next call.
 pub async fn settle_lost_codes(state: &ApiState) -> Result<u64, ApiError> {
     let now = now_millis(&*state.oauth.clock);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let found = tx.recipients_with_lost_codes(now, LOST_AT_ONCE).await;
     let found = found.map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;

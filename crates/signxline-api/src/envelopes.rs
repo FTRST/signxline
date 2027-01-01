@@ -1048,7 +1048,7 @@ async fn account_rules(
     state: &ApiState,
     account: AccountId,
 ) -> Result<(Rules, AccountFields), ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let read = rules_and_fields(&mut *tx, state, account).await?;
     tx.rollback().await.map_err(store_error)?;
     Ok(read)

@@ -285,7 +285,7 @@ pub(crate) async fn get_documents_of(
     let writer = caller.writer();
     let target = Target::of(kind, state, &writer, envelope_id, None);
     // One read transaction for the rows and their pages.
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     if kind == EnvelopeKind::Template {
         tx.rollback().await.map_err(store_error)?;

@@ -4068,7 +4068,8 @@ async fn replacing_a_recipient_discards_their_image() {
 
 /// Reading an envelope takes no write lock (#118): with another process
 /// holding SQLite's, the envelope, its recipients, its audit events, the list
-/// with recipients, its tabs, form data and custom fields are still read. A
+/// with recipients, its tabs, form data, custom fields and documents are
+/// still read. A
 /// read that waited for the lock would end busy instead, once the store's
 /// wait runs out.
 #[tokio::test]
@@ -4100,6 +4101,7 @@ async fn reads_pass_another_process_writing() {
         ("Tabs_GetDocumentTabs", "documents/1/tabs"),
         ("FormData_GetFormData", "form_data"),
         ("CustomFields_GetCustomFields", "custom_fields"),
+        ("Documents_GetDocuments", "documents"),
     ] {
         let path = account_path(e.a.id, &format!("/envelopes/{id}/{rest}"));
         let (status, _, body) = e.call(op, Method::GET, &path, Some(&token), None).await;
