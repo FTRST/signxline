@@ -143,6 +143,11 @@ pub async fn operators(store: Arc<dyn Store>) {
     };
     let (rows, total) = tx.search_accounts(&second).await.unwrap();
     assert_eq!((rows[0].id, rows.len(), total), (t.account.id, 1, 2));
+    let past = crate::AccountSearch {
+        offset: 2,
+        ..second
+    };
+    assert_eq!(tx.search_accounts(&past).await.unwrap(), (vec![], 2));
 
     let user = t.sender.id;
     assert!(!tx.is_operator(user).await.unwrap());

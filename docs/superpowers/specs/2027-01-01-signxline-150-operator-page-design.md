@@ -36,7 +36,8 @@ line. This page does the same in the console, for people who don't work on the s
 
 The command line and the page share their code (`hosting.rs`). Both write the account's audit
 log: `account.suspend`, `account.resume` and, new, `account.quota` with the old and new values. The
-page's entries name the user. Every request is in `console_access` too, reading included.
+page's entries name the user. What is done is in `console_access` too, reading included, and so is
+everything that was denied. A mistyped limit isn't.
 
 ## Requests
 

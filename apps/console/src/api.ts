@@ -520,8 +520,8 @@ export interface HostedAccount {
 /** Throws the status with the server's `reason` when it refuses. */
 export async function operatorRequest(path: string, method = "GET", body?: object) {
   const response = await settingsRequest("operator", "operator/accounts" + path, method, undefined, body && JSON.stringify(body));
+  if (response.ok) return response.json();
   const answer = await response.json().catch(() => ({}));
-  if (response.ok) return answer;
   if (!answer.reason && [401, 403].includes(response.status)) throw new LostSession(String(response.status));
   throw { status: response.status, reason: answer.reason };
 }

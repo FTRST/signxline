@@ -84,6 +84,54 @@ it("sends only the limits that were changed", async () => {
   expect(dirty()).toBe(false);
 });
 
+it("keeps what was typed while the tab is hidden", async () => {
+  const { root, fetch } = await page(list(row), Response.json(account), Response.json(account), list(row));
+  await press(root, "Acme");
+  await press(root, "Suspend account");
+  type(root.querySelector<HTMLInputElement>("input[maxlength]")!, "Spam");
+  app!.unmount();
+  expect(dirty()).toBe(true);
+  app = createApp(Operator, { onLost: lost });
+  app.mount(root);
+  await settled(root);
+  expect(fetch.mock.calls[2][0]).toBe("/console/api/operator/accounts/a1");
+  expect(root.querySelector<HTMLInputElement>("input[maxlength]")!.value).toBe("Spam");
+  expect(root.querySelector("h2")!.textContent).toBe("Suspend account");
+});
+
+it("leaves a limit alone that is back at its old value", async () => {
+  const { root, fetch } = await page(list(row), Response.json(account), Response.json(account));
+  await press(root, "Acme");
+  await press(root, "Change limits");
+  const [users, storage] = root.querySelectorAll("select");
+  type(storage, "limit");
+  await nextTick();
+  type(root.querySelectorAll<HTMLInputElement>("input")[1], "5");
+  type(storage, "default");
+  type(users, "default");
+  await submit(root);
+  expect(fetch.mock.calls[2][1].body).toBe('{"users":"default"}');
+});
+
+it("keeps the page and the search that the rows belong to when a request fails", async () => {
+  const { root, fetch } = await page(Response.json({ accounts: [row], total: 120 }),
+    new Response("", { status: 503 }), Response.json({ accounts: [row], total: 120 }));
+  await press(root, "Next");
+  expect(root.querySelector("[role=alert]")).not.toBeNull();
+  await press(root, "Next");
+  expect(fetch.mock.calls[2][0]).toBe("/console/api/operator/accounts?offset=50");
+});
+
+it("doesn't take an answer it can't read for a success", async () => {
+  const { root } = await page(list(row), Response.json(account), new Response("{"));
+  await press(root, "Acme");
+  await press(root, "Change limits");
+  type(root.querySelector("select")!, "unlimited");
+  await submit(root);
+  expect(root.querySelector("[role=alert]")!.textContent).toContain("Load again");
+  expect(dirty()).toBe(true);
+});
+
 it("suspends an account and lifts that again", async () => {
   const suspension = { level: "sending", reason: "Spam", since: "2027-01-01T00:00:00Z" };
   const refused = Response.json({ errorCode: "INVALID_REQUEST_PARAMETER", reason: "reason" }, { status: 400 });

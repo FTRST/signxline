@@ -86,12 +86,14 @@ async fn change_account(
     tx.get_account(account)
         .await?
         .ok_or(AdminError::NoAccount(account))?;
+    let lock = tx.change_rights(account).await?;
+    // The wait for the lock can be long.
     let by = signxline_api::hosting::By {
         at: OffsetDateTime::now_utc(),
         actor: None,
         client_ip: None,
     };
-    Ok((tx.change_rights(account).await?, by))
+    Ok((lock, by))
 }
 
 pub(crate) async fn suspension(

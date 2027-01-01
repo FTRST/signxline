@@ -8,8 +8,9 @@ import { en } from "./strings";
 import { visible } from "./switch";
 
 type Mode = "default" | "unlimited" | "limit";
-type Draft = { kind: "limits"; limits: { field: string; mode: Mode; value: string }[] }
-  | { kind: "suspend"; level: "" | "sending" | "all"; reason: string };
+interface Limit { field: string; mode: Mode; value: string }
+type Draft = { kind: "limits"; id: string; limits: Limit[] }
+  | { kind: "suspend"; id: string; level: "" | "sending" | "all"; reason: string };
 const emit = defineEmits<{ lost: []; close: [] }>();
 const reasons: Record<string, string> = {
   limit: "A limit is a whole number from 0 to 4294967295.",
@@ -42,8 +43,8 @@ watch(draft, value => {
 let active = true;
 onUnmounted(() => { active = false; });
 
-const heading = computed(() => draft.value?.kind === "limits" ? "Change limits" : draft.value ? "Suspend account"
-  : account.value ? "Account" : "All accounts");
+const heading = computed(() => !account.value ? "All accounts" : draft.value?.kind === "limits" ? "Change limits"
+  : draft.value ? "Suspend account" : "Account");
 async function focus(id: string) {
   await nextTick();
   if (active) document.getElementById(id)?.focus();
@@ -66,30 +67,26 @@ async function run(task: () => Promise<void>) {
     await focus(error.value ? "operator-error" : "operator");
   }
 }
-async function load() {
-  const query = new URLSearchParams({ offset: String(offset.value) });
-  if (filter.value.search) query.set("search", filter.value.search);
-  if (filter.value.suspended) query.set("suspended", "true");
-  const data = await operatorRequest("?" + query);
-  rows.value = data.accounts;
-  total.value = data.total;
-}
-function list(start = offset.value) {
+function list(start = offset.value, by = filter.value) {
   return run(async () => {
+    const query = new URLSearchParams({ offset: String(start) });
+    if (by.search) query.set("search", by.search);
+    if (by.suspended) query.set("suspended", "true");
+    const data = await operatorRequest("?" + query);
+    // Until then the old rows stay, with the page and search that they belong to.
     offset.value = start;
-    await load();
+    filter.value = by;
+    rows.value = data.accounts;
+    total.value = data.total;
     account.value = undefined;
   });
-}
-function search() {
-  filter.value = { ...typed.value };
-  return list(0);
 }
 function show(id: string) {
   return run(async () => { account.value = await operatorRequest("/" + id); });
 }
 /** Back to how it is now, without what was typed. */
 function reload() {
+  if (draft.value && !account.value) return show(draft.value.id);
   if (!discard()) return;
   resetSettings();
   return account.value ? show(account.value.id) : list();
@@ -110,16 +107,17 @@ function change(path: string, method: string, body: object, done: string) {
   });
 }
 function editLimits(a: HostedAccount) {
-  open({ kind: "limits", limits: a.limits.map(l => ({ field: l.field,
+  open({ kind: "limits", id: a.id, limits: a.limits.map(l => ({ field: l.field,
     mode: l.own === null ? "default" : l.own === "unlimited" ? "unlimited" : "limit",
     value: typeof l.own === "number" ? String(l.own) : "" })) });
 }
+const chosen = (l: Limit) => l.mode === "limit" ? Number(l.value) : l.mode;
 function saveLimits(d: Draft & { kind: "limits" }) {
   const before = (JSON.parse(settings.value.original!) as typeof d).limits;
   const body: Record<string, string | number> = {};
   // Another operator may have changed the others meanwhile.
   d.limits.forEach((l, n) => {
-    if (JSON.stringify(l) !== JSON.stringify(before[n])) body[l.field] = l.mode === "limit" ? Number(l.value) : l.mode;
+    if (chosen(l) !== chosen(before[n])) body[l.field] = chosen(l);
   });
   return change("/limits", "PUT", body, "Limits changed.");
 }
@@ -136,10 +134,9 @@ const limit = (n: number | null) => n === null ? "no limit" : number(n);
 const shown = (l: HostedAccount["limits"][number]) => l.own === null ? limit(l.default) + " (server’s default)"
   : l.own === "unlimited" ? "no limit" : number(l.own);
 onMounted(async () => {
-  // What was typed for an account is of no use without it.
-  const unsure = settings.value.unsure;
-  resetSettings();
-  await list();
+  // What was typed outlives a hidden tab.
+  const { unsure } = settings.value, form = draft.value;
+  await (form ? show(form.id) : list());
   if (unsure && active) error.value ||= en.settingsUnsure;
 });
 </script>
@@ -199,14 +196,14 @@ onMounted(async () => {
             <template v-for="l in account.limits" :key="l.field"><dt>{{ names[l.field] ?? l.field }}</dt><dd>{{ shown(l) }}</dd></template>
           </dl>
           <button @click="editLimits(account)">Change limits</button>{{ " " }}
-          <button @click="open({ kind: 'suspend', level: account.suspension?.level ?? '', reason: account.suspension?.reason ?? '' })">{{
+          <button @click="open({ kind: 'suspend', id: account.id, level: account.suspension?.level ?? '', reason: account.suspension?.reason ?? '' })">{{
             account.suspension ? "Change suspension" : "Suspend account" }}</button>{{ " " }}
           <button v-if="account.suspension" @click="resume(account)">Lift suspension</button>{{ " " }}
           <button @click="list()">Back to all accounts</button>
         </template>
       </template>
       <template v-else>
-        <form @submit.prevent="search">
+        <form @submit.prevent="list(0, { ...typed })">
           <label>Name or whole account ID <input v-model="typed.search" type="search" maxlength="200" /></label>
           <label class="choice"><input v-model="typed.suspended" type="checkbox" /> <span>Only suspended accounts</span></label>
           <button>Search</button>

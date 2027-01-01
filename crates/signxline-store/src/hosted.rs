@@ -358,25 +358,21 @@ macro_rules! hosted_tx {
                          WHERE (CAST($1 AS TEXT) IS NULL OR a.id=$1 OR {contains})
                          AND (NOT $2 OR s.level IS NOT NULL)"
                     );
-                    let count = format!("SELECT count(*) {matches}");
-                    let total = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
-                        .bind(&text)
-                        .bind(query.suspended)
-                        .fetch_one(&mut *self.tx)
-                        .await?;
-                    // The counts are made for the rows of the page only.
-                    let page = format!(
-                        "SELECT p.*,
+                    // One statement, so that the total fits the page. The counts
+                    // are made for the rows of the page only.
+                    let sql = format!(
+                        "SELECT t.total,p.*,
                          coalesce((SELECT envelopes FROM account_month m
                             WHERE m.account_id=p.id AND m.month=$3),0) AS envelopes,
                          (SELECT count(*) FROM membership u WHERE u.account_id=p.id AND u.status='active') +
                          (SELECT count(*) FROM invitation i
                             WHERE i.account_id=p.id AND i.user_id IS NULL AND i.closed_at IS NULL) AS users
-                         FROM (SELECT a.id,a.name,s.level {matches}
-                            ORDER BY lower(a.name),a.id LIMIT $4 OFFSET $5) p
+                         FROM (SELECT count(*) AS total {matches}) t
+                         LEFT JOIN (SELECT a.id,a.name,s.level {matches}
+                            ORDER BY lower(a.name),a.id LIMIT $4 OFFSET $5) p ON true
                          ORDER BY lower(p.name),p.id"
                     );
-                    let rows = sqlx::query(sqlx::AssertSqlSafe(page))
+                    let found = sqlx::query(sqlx::AssertSqlSafe(sql))
                         .bind(&text)
                         .bind(query.suspended)
                         .bind(month(query.day))
@@ -384,17 +380,24 @@ macro_rules! hosted_tx {
                         .bind(query.offset)
                         .fetch_all(&mut *self.tx)
                         .await?;
-                    let rows = rows.into_iter().map(|r| {
+                    let mut total = 0;
+                    let mut rows = vec![];
+                    for r in found {
+                        total = r.try_get("total")?;
+                        // A page past the end has the total alone.
+                        let Some(id) = r.try_get::<Option<&str>, _>("id")? else {
+                            continue;
+                        };
                         let level: Option<&str> = r.try_get("level")?;
-                        Ok(HostedAccount {
-                            id: crate::time_text::id(r.try_get("id")?)?,
+                        rows.push(HostedAccount {
+                            id: crate::time_text::id(id)?,
                             name: r.try_get("name")?,
                             suspended: level.map(SuspensionLevel::read).transpose()?,
                             envelopes: r.try_get("envelopes")?,
                             users: r.try_get("users")?,
-                        })
-                    });
-                    Ok((rows.collect::<Result<_, StoreError>>()?, total))
+                        });
+                    }
+                    Ok((rows, total))
                 }
 
                 async fn operators(&mut self) -> Result<Vec<(UserId, OffsetDateTime)>, StoreError> {
