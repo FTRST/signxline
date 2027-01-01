@@ -311,6 +311,9 @@ pub async fn call(parts: &Parts, state: &ApiState, a: AccountId) -> Result<(), A
     let result = match taking {
         None => Ok(()),
         Some((windows, want)) => {
+            // Only a take writes: the read of the limits above needs no write lock (#118).
+            tx.rollback().await.map_err(store_error)?;
+            let mut tx = state.store.begin().await.map_err(store_error)?;
             let (granted, counts) = tx
                 .take_calls(a, &windows, want)
                 .await
