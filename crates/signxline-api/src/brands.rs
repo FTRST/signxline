@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use signxline_core::{AccountId, logo};
+use signxline_core::{AccountId, UserId, logo, rights::Right};
 use signxline_store::{Brand, BrandDefaults, BrandId, BrandKind, LandingPage, Link, Logo};
 use std::sync::Arc;
 
@@ -206,6 +206,14 @@ fn show(b: &Brand, d: &BrandDefaults, q: &Options, account: AccountId) -> Value 
     }
     out
 }
+/// The brands that a request names.
+fn named(bytes: &[u8]) -> Result<Vec<BrandId>, ApiError> {
+    let v = parse_json::<names::BrandsRequest>(bytes)?.0;
+    array(&v["brands"])?
+        .iter()
+        .map(|x| id(string(&x["brandId"])?))
+        .collect()
+}
 fn id(s: &str) -> Result<BrandId, ApiError> {
     s.parse().map(BrandId).map_err(|_| Missing)
 }
@@ -227,9 +235,20 @@ pub(crate) async fn handle(
             field: "replace_brand",
         });
     }
+    let group = match op {
+        BrandsGetGroupBrands | BrandsPutGroupBrands | BrandsDeleteGroupBrands => {
+            let id = path_param(&params, "groupId")?;
+            Some(id.parse::<i64>().map_err(|_| Invalid)?)
+        }
+        _ => None,
+    };
     let bytes = match op {
         BrandLogoPutBrandLogo => crate::json::raw_body(req, &()).await?,
-        BrandsPostBrands | BrandPutBrand | BrandsDeleteBrands => body_of(req).await?,
+        BrandsPostBrands
+        | BrandPutBrand
+        | BrandsDeleteBrands
+        | BrandsPutGroupBrands
+        | BrandsDeleteGroupBrands => body_of(req).await?,
         _ => Default::default(),
     };
     // Before the account is locked, since storage can be slow. If the request
@@ -302,11 +321,7 @@ pub(crate) async fn handle(
             let ids = if op == BrandDeleteBrand {
                 vec![get_id()?]
             } else {
-                let v = parse_json::<names::BrandsRequest>(&bytes)?.0;
-                array(&v["brands"])?
-                    .iter()
-                    .map(|x| id(string(&x["brandId"])?))
-                    .collect::<Result<Vec<_>, ApiError>>()?
+                named(&bytes)?
             };
             let mut rows = vec![];
             for id in ids {
@@ -346,6 +361,35 @@ pub(crate) async fn handle(
                 .ok_or(Missing)?,
         ],
         BrandsGetBrands => tx.brands(account).await.map_err(store_error)?,
+        BrandsGetGroupBrands | BrandsPutGroupBrands | BrandsDeleteGroupBrands => {
+            let group = group.ok_or(Invalid)?;
+            let query = signxline_store::DirectoryQuery {
+                groups: [group].into(),
+                ..Default::default()
+            };
+            let found = tx.directory_groups(account, &query).await;
+            if found.map_err(store_error)?.rows.is_empty() {
+                return Err(Missing);
+            }
+            if write {
+                let ids = named(&bytes)?;
+                let (add, remove) = if op == BrandsPutGroupBrands {
+                    (&ids[..], &[][..])
+                } else {
+                    (&[][..], &ids[..])
+                };
+                tx.change_group_brands(&lock, group, add, remove)
+                    .await
+                    .map_err(|e| match e {
+                        signxline_store::StoreError::NotFound => Missing,
+                        e => store_error(e),
+                    })?;
+            }
+            let own = tx.group_brands(account).await.map_err(store_error)?;
+            let mut rows = tx.brands(account).await.map_err(store_error)?;
+            rows.retain(|b| own.contains(&(group, b.id)));
+            rows
+        }
         _ => return Err(Invalid),
     };
     let d = tx.brand_defaults(account).await.map_err(store_error)?;
@@ -355,7 +399,12 @@ pub(crate) async fn handle(
     let result = if matches!(op, BrandGetBrand | BrandPutBrand) {
         values.next().ok_or(Missing)?
     } else {
-        let mut out = json!({"brands":values.collect::<Vec<_>>()});
+        let key = if group.is_some() {
+            "brandOptions"
+        } else {
+            "brands"
+        };
+        let mut out = json!({key:values.collect::<Vec<_>>()});
         if let Some(id) = d.signing {
             out["recipientBrandIdDefault"] = json!(id)
         }
@@ -422,6 +471,34 @@ pub(crate) async fn validate(
         .await
         .map_err(store_error)?
         .ok_or_else(invalid_brand)?;
+    Ok(())
+}
+
+/// The brands that are only for groups `user` isn't in (D-0330).
+pub(crate) async fn closed(
+    tx: &mut dyn signxline_store::Tx,
+    account: AccountId,
+    user: UserId,
+) -> Result<Vec<BrandId>, ApiError> {
+    let rights = tx.read_rights(account, user).await.map_err(store_error)?;
+    // No other group can make somebody an admin.
+    let admin = rights.is_some_and(|r| r.has(Right::Admin));
+    tx.closed_brands(account, user, admin)
+        .await
+        .map_err(store_error)
+}
+/// Checks a brand that `user` chooses. One that isn't for them is answered like one that
+/// doesn't exist.
+pub(crate) async fn may_choose(
+    tx: &mut dyn signxline_store::Tx,
+    account: AccountId,
+    user: UserId,
+    id: BrandId,
+) -> Result<(), ApiError> {
+    validate(tx, account, id).await?;
+    if closed(tx, account, user).await?.contains(&id) {
+        return Err(invalid_brand());
+    }
     Ok(())
 }
 

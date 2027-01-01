@@ -2358,7 +2358,12 @@ where
     };
     let mut change = f(&fresh, &held)?;
     if let Some((id, _)) = change.brand {
-        crate::brands::validate(&mut *tx, account, id).await?;
+        // Only its lock may change, which chooses nothing.
+        if fresh.envelope.brand == Some(id) {
+            crate::brands::validate(&mut *tx, account, id).await?;
+        } else {
+            crate::brands::may_choose(&mut *tx, account, target.viewer().owner, id).await?;
+        }
     }
     // The account disclosure or company may change without an envelope edit.
     if let Some(signing) = &change.signing

@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_desktop, console_keys, console_keys_limits,
+    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_group_brands, console_desktop, console_keys, console_keys_limits,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
@@ -8070,4 +8070,79 @@ async fn console_keys_limits() {
     let (status, answer) = call(&format!("keys/{id}/rsa"), json!({"pem":pem})).await;
     assert_eq!((status, answer["reason"].as_str()), (400, Some("rsa")));
     assert!(answer["detail"].as_str().unwrap().contains("private key"));
+}
+
+async fn console_group_brands() {
+    let e = env().await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let call = async |method: &str, path: &str, rev: Option<&str>, v: &Value| {
+        write(&app, &c, &s, method, path, rev, v).await.status()
+    };
+    let list = async || -> Value {
+        let path = format!("{}/groups", base(&s));
+        let r = send(&app, &path, &c, None, Some(&s)).await;
+        serde_json::from_str(&body(r).await).unwrap()
+    };
+    let group = |of: &Value, kind: &str| -> Value {
+        let all = of["groups"].as_array().unwrap();
+        all.iter().find(|g| g["kind"] == kind).unwrap().clone()
+    };
+    for name in ["Open", "North"] {
+        assert_eq!(
+            call("POST", "brands", None, &json!({"brandName":name})).await,
+            200
+        );
+    }
+    let brands = list().await["brands"].clone();
+    let id = |name: &str| -> Value {
+        let all = brands.as_array().unwrap();
+        all.iter().find(|b| b["name"] == name).unwrap()["id"].clone()
+    };
+    let (open, north) = (id("Open"), id("North"));
+
+    let new = json!({"name":"Team","brands":[north]});
+    assert_eq!(call("POST", "groups", None, &new).await, 204);
+    let old = group(&list().await, "custom");
+    assert_eq!(old["brands"], json!([north]));
+    let path = format!("groups/{}", old["id"]);
+    let revision = old["revision"].as_str();
+    for bad in [json!(["x"]), json!([e.a.id])] {
+        let refused = call("PATCH", &path, revision, &json!({"brands":bad})).await;
+        assert_eq!(refused, 400);
+    }
+    // The rest stays when only the brands change, and the other way round.
+    let both = json!({"brands":[north,open]});
+    assert_eq!(call("PATCH", &path, revision, &both).await, 204);
+    assert_eq!(call("PATCH", &path, revision, &both).await, 412);
+    let now = group(&list().await, "custom");
+    assert_eq!(now["name"], "Team");
+    let renamed = json!({"name":"Crew"});
+    assert_eq!(
+        call("PATCH", &path, now["revision"].as_str(), &renamed).await,
+        204
+    );
+    let now = group(&list().await, "custom");
+    assert_eq!(now["brands"].as_array().unwrap().len(), 2);
+    let only = json!({"brands":[north]});
+    assert_eq!(
+        call("PATCH", &path, now["revision"].as_str(), &only).await,
+        204
+    );
+    let now = group(&list().await, "custom");
+    assert_eq!(
+        (&now["name"], &now["brands"]),
+        (&json!("Crew"), &json!([north]))
+    );
+
+    // Somebody outside the group is offered only the other brand.
+    let token = e.token_a(&e.sender_a).await;
+    let draft = json!({"status":"created","documents":[common::inline_doc(1,&common::pdf::letter_hello())]});
+    let draft = e.create_envelope(&token, &draft).await;
+    let snap = console_snapshot(&app, &c, &s, draft).await;
+    assert_eq!(snap["brands"], json!([{"id":open,"name":"Open"}]));
+    let choose = json!({"edits":[{"op":"setBrand","value":north}]});
+    let path = format!("envelopes/{draft}");
+    assert_eq!(call("PATCH", &path, Some("1"), &choose).await, 412);
 }

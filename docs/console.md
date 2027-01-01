@@ -61,9 +61,15 @@ Check them before entering your changes again.
 ### Groups
 
 Choose **New group** and enter a name. You can give the group a profile, except
-one with administrator rights. For Everyone you can change only the profile.
+one with administrator rights. For Everyone you can change only the profile and the brands.
 Administrators is fixed. Deleting a group removes the rights its members got
 only from that group.
+
+If the account has brands, choose under **Brands** those that the group may use.
+From then on only members of a group with that brand can choose it. A default
+brand, and one that no group has, can be used by everybody. So a brand is open
+to everybody again when its last group is deleted. Documents keep the brand they
+have.
 
 ### Shared access
 

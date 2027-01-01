@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use signxline_core::UserId;
 use signxline_store::{
-    AuthorizationQuery, DirectoryGroup, DirectoryQuery, DirectoryUser, RightsLock,
+    AuthorizationQuery, BrandId, DirectoryGroup, DirectoryQuery, DirectoryUser, RightsLock,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,8 +127,12 @@ fn member_revision(u: &DirectoryUser) -> String {
         u.expires.map(|t| t.unix_timestamp_nanos().to_string())
     ]))
 }
-fn group_revision(g: &DirectoryGroup) -> String {
-    revision(json!([g.id, g.name, g.profile]))
+fn group_revision(g: &DirectoryGroup, brands: &[BrandId]) -> String {
+    revision(json!([g.id, g.name, g.profile, brands]))
+}
+fn brands_of(all: &[(i64, BrandId)], group: i64) -> Vec<BrandId> {
+    let own = all.iter().filter(|(g, _)| *g == group);
+    own.map(|(_, b)| *b).collect()
 }
 fn grant_revision(g: &signxline_store::Authorization) -> Result<String, ApiError> {
     Ok(revision(json!([g.id, authorizations::recorded(g)?])))
@@ -214,19 +218,31 @@ async fn list(
             .map(String::from)
             .into();
         let page = ctx.tx.directory_groups(a, &q).await.map_err(store_error)?;
+        let own = ctx.tx.group_brands(a).await.map_err(store_error)?;
+        // Without the setting nobody can change brands, so the page doesn't show them.
+        let brands = if crate::account_settings::can_brand(ctx.tx, ctx.state, a).await? {
+            ctx.tx.brands(a).await.map_err(store_error)?
+        } else {
+            vec![]
+        };
+        let brands: Vec<_> = brands
+            .iter()
+            .map(|b| json!({"id":b.id,"name":b.name}))
+            .collect();
         let groups = page
             .rows
             .iter()
             .map(|(g, n)| {
-                json!({"id":g.id, "name":g.name, "profile":g.profile, "members":n,
-                "kind":g.builtin.as_deref().unwrap_or("custom"), "revision":group_revision(g)})
+                let own = brands_of(&own, g.id);
+                json!({"brands":own, "id":g.id, "name":g.name, "profile":g.profile, "members":n,
+                "kind":g.builtin.as_deref().unwrap_or("custom"), "revision":group_revision(g, &own)})
             })
             .collect::<Vec<_>>();
         let profiles = profiles
             .iter()
             .map(|p| json!({"id":p.id,"name":p.name,"admin":p.admin}))
             .collect::<Vec<_>>();
-        return Ok(json!({"groups":groups,"profiles":profiles}));
+        return Ok(json!({"groups":groups,"profiles":profiles,"brands":brands}));
     }
     q.page = Some((offset, 50));
     q.by_name = true;
@@ -335,6 +351,8 @@ pub(super) async fn handle(
     };
     let expected = policy::single(ctx.headers, "if-match");
     let mut one = None;
+    // What the group has, and what it is to have.
+    let mut brands = (vec![], None);
     let (op, method, input) = match action {
         Invite => {
             crate::limits::check(held.suspension, true)?;
@@ -391,7 +409,9 @@ pub(super) async fn handle(
                     .rows
                     .pop()
                     .ok_or(Gone)?;
-                revision::compare(expected, &group_revision(&g))?;
+                let own = ctx.tx.group_brands(a).await.map_err(store_error)?;
+                brands.0 = brands_of(&own, id);
+                revision::compare(expected, &group_revision(&g, &brands.0))?;
                 ctx.access.affected_ids.push(id.to_string());
                 row["groupId"] = json!(id.to_string());
             }
@@ -399,7 +419,14 @@ pub(super) async fn handle(
                 body(bytes, &[])?;
                 (GroupsDeleteGroups, Method::DELETE)
             } else {
-                let v = body(bytes, &["name", "profile"])?;
+                let v = body(bytes, &["name", "profile", "brands"])?;
+                if let Some(ids) = v.get("brands") {
+                    if !crate::account_settings::can_brand(ctx.tx, ctx.state, a).await? {
+                        return Err(ApiError::UserLacksPermissions);
+                    }
+                    let ids = serde_json::from_value::<Vec<BrandId>>(ids.clone());
+                    brands.1 = Some(ids.map_err(|_| users::refused("invalid"))?);
+                }
                 if let Some(name) = v.get("name") {
                     row["groupName"] = name.clone();
                 }
@@ -464,6 +491,20 @@ pub(super) async fn handle(
                 _ => "invalid",
             }));
         }
+    }
+    if let (own, Some(wanted)) = brands {
+        let id = answer["groups"][0]["groupId"].as_str();
+        let id = id.and_then(|s| s.parse().ok()).ok_or(ApiError::Internal)?;
+        let missing = |of: &[BrandId], from: &[BrandId]| -> Vec<BrandId> {
+            from.iter().filter(|b| !of.contains(b)).copied().collect()
+        };
+        ctx.tx
+            .change_group_brands(&lock, id, &missing(&own, &wanted), &missing(&wanted, &own))
+            .await
+            .map_err(|e| match e {
+                signxline_store::StoreError::NotFound => users::refused("invalid"),
+                e => store_error(e),
+            })?;
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

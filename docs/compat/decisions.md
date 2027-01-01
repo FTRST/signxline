@@ -4082,7 +4082,18 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   brands but cannot clear one. Admins can manage names, colours, logos and
   defaults outside visits. A change to the brand or either default makes an
   earlier copy stale. Landing pages, links and languages stay with the API.
-- **Not offered:** Resource files, brand export and brands for user groups are
+- **Brands of a group (#130):** A brand can be given to user groups, also to
+  the built-in ones. Then only their active members can choose it, as the
+  reference says, except that an account's default brands are for everybody.
+  It doesn't say who may use a brand without a group; here everybody may, so
+  nothing changes for an account that doesn't use this. An admin needs a group
+  with the brand too. For anybody else a `brandId` is answered like an unknown
+  one. The list of brands still shows them all. Who leaves the group keeps the
+  brand on their envelopes, and a template brings its brand for whoever may use
+  it. `PUT` and `DELETE` answer with all brands that the group then has. A group
+  has no default of its own: the reference gives no way to set one, so the two
+  defaults in the answer are the account's.
+- **Not offered:** Resource files and brand export are
   `NOT_IMPLEMENTED_IN_THIS_RELEASE`. Resource files replace DocuSign's own
   texts, which signxline doesn't have. `emailContent` is refused unless empty.
   Brand languages are stored without effect, since our texts are in English

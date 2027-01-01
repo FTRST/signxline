@@ -5,6 +5,8 @@ import { en } from "./strings";
 export interface Profile { id: number; name: string; admin: boolean }
 export interface Group {
   id: number; name: string; kind: string; profile: number | null; members: number; revision: string;
+  /** The brands that its members may choose. */
+  brands?: string[];
 }
 interface Person { id: string; name: string; email: string }
 export interface Member extends Person {
