@@ -429,6 +429,12 @@ pub fn check_serve_config(
                 .into(),
         ));
     }
+    if !(1..=3650).contains(&config.console.access_retention_days) {
+        return Err(ConfigError::Invalid(format!(
+            "console.access_retention_days is {}; it needs 1 to 3650",
+            config.console.access_retention_days
+        )));
+    }
     if let Err(origin) = config.console.origins() {
         return Err(ConfigError::Invalid(format!(
             "console.frame_ancestors has {origin:?}; it takes exact origins, as \

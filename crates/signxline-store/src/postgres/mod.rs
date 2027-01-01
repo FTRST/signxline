@@ -239,8 +239,23 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 37,
+        name: "text_reports",
+        sql: include_str!("../../migrations/postgres/0037_text_reports.sql"),
+    },
+    Migration {
+        version: 38,
+        name: "operator",
+        sql: include_str!("../../migrations/postgres/0038_operator.sql"),
+    },
+    Migration {
+        version: 39,
+        name: "console_access_at",
+        sql: include_str!("../../migrations/postgres/0039_console_access_at.sql"),
+    },
+    Migration {
+        version: 40,
         name: "reflow_v2",
-        sql: include_str!("../../migrations/postgres/0037_reflow_v2.sql"),
+        sql: include_str!("../../migrations/postgres/0040_reflow_v2.sql"),
     },
 ];
 
@@ -2967,6 +2982,11 @@ impl Tx for PgTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    async fn delete_console_access(&mut self, before: OffsetDateTime) -> Result<u64, StoreError> {
+        let q = sqlx::query("DELETE FROM console_access WHERE at < $1").bind(before);
+        Ok(q.execute(&mut *self.tx).await?.rows_affected())
     }
 
     async fn console_grant(

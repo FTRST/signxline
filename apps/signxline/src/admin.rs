@@ -41,6 +41,13 @@ pub enum AdminError {
     NoSecret { key: IntegrationKeyId, secret: Uuid },
     #[error("integration key {key} has no RSA key with kid {kid}")]
     NoRsaKey { key: IntegrationKeyId, kid: Uuid },
+    #[error(
+        "user {0} signs in with a password only. An operator needs a second factor: \
+         run `signxline user totp enable` for them first"
+    )]
+    OperatorWithoutTotp(UserId),
+    #[error("user {0} is no operator")]
+    NoOperator(UserId),
     #[error("user {0} has no TOTP")]
     NoTotp(UserId),
     #[error("unknown scope {0:?}; the scopes are signature, impersonation and extended")]
@@ -71,48 +78,63 @@ pub enum AdminError {
     Store(#[from] StoreError),
 }
 
+/// The rights lock of an account that exists, for the command line's changes.
+async fn change_account(
+    tx: &mut dyn Tx,
+    account: AccountId,
+) -> Result<(signxline_store::RightsLock, signxline_api::hosting::By), AdminError> {
+    tx.get_account(account)
+        .await?
+        .ok_or(AdminError::NoAccount(account))?;
+    let lock = tx.change_rights(account).await?;
+    // The wait for the lock can be long.
+    let by = signxline_api::hosting::By {
+        at: OffsetDateTime::now_utc(),
+        actor: None,
+        client_ip: None,
+    };
+    Ok((lock, by))
+}
+
 pub(crate) async fn suspension(
     app: &App,
     account: AccountId,
     change: Option<(signxline_store::SuspensionLevel, String)>,
 ) -> Result<(), AdminError> {
+    use signxline_api::hosting::{resume, suspend};
     let mut tx = app.store.begin().await?;
-    tx.get_account(account)
-        .await?
-        .ok_or(AdminError::NoAccount(account))?;
-    let lock = tx.change_rights(account).await?;
-    let at = OffsetDateTime::now_utc();
-    let (action, value) = match change {
-        Some((level, reason)) => {
-            if reason.trim().is_empty() {
-                return Err(AdminError::MissingReason);
-            }
-            let s = signxline_store::Suspension {
-                level,
-                reason,
-                since: at,
-            };
-            tx.set_suspension(&lock, Some(&s)).await?;
-            ("account.suspend", s)
-        }
-        None => {
-            let s = tx
-                .suspension(account)
-                .await?
-                .ok_or(AdminError::NotSuspended)?;
-            tx.set_suspension(&lock, None).await?;
-            ("account.resume", s)
-        }
-    };
-    let record = signxline_store::AccountChange {
-        account_id: account,
-        at,
-        actor: None,
-        client_ip: None,
-        action: action.into(),
-        details: serde_json::json!({"level":value.level.as_str(),"reason":value.reason}),
-    };
-    tx.audit_directory(&lock, &[record]).await?;
+    let (lock, by) = change_account(&mut *tx, account).await?;
+    match change {
+        Some((_, reason)) if reason.trim().is_empty() => return Err(AdminError::MissingReason),
+        Some((level, reason)) => suspend(&mut *tx, &lock, &by, level, reason).await?,
+        None if !resume(&mut *tx, &lock, &by).await? => return Err(AdminError::NotSuspended),
+        None => {}
+    }
+    Ok(tx.commit().await?)
+}
+
+pub(crate) async fn set_limits(
+    app: &App,
+    account: AccountId,
+    changes: &std::collections::BTreeMap<String, signxline_api::hosting::Limit>,
+) -> Result<(), AdminError> {
+    let mut tx = app.store.begin().await?;
+    let (lock, by) = change_account(&mut *tx, account).await?;
+    signxline_api::hosting::set_limits(&mut *tx, &lock, &by, changes).await?;
+    Ok(tx.commit().await?)
+}
+
+/// Lets a user open the operator's page (#150), or ends that.
+pub(crate) async fn set_operator(app: &App, user: UserId, on: bool) -> Result<(), AdminError> {
+    let mut tx = app.store.begin().await?;
+    let found = tx.get_user(user).await?.ok_or(AdminError::NoUser(user))?;
+    if on && found.password_hash.is_some() && tx.get_totp(user).await?.is_none() {
+        return Err(AdminError::OperatorWithoutTotp(user));
+    }
+    let since = on.then(OffsetDateTime::now_utc);
+    if !tx.set_operator(user, since).await? && !on {
+        return Err(AdminError::NoOperator(user));
+    }
     Ok(tx.commit().await?)
 }
 

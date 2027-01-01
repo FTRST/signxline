@@ -93,6 +93,11 @@ impl SigningConfig {
         format!("{}/s/{token}", self.origin())
     }
 
+    /// Where the provider says what became of a text.
+    pub(crate) fn text_report(&self, text: uuid::Uuid) -> String {
+        format!("{}/signing/texts/{text}", self.origin())
+    }
+
     pub(crate) fn origin(&self) -> String {
         self.url.origin().ascii_serialization()
     }

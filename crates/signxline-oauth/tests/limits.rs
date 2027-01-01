@@ -1178,3 +1178,86 @@ async fn limit_429_has_retry_after() {
     let res = unsupported(&e, peer(1)).await;
     assert_token_limited(&res, full_wait(), "after the one");
 }
+
+/// Counts the pending requests the sign-in pages stored: those of
+/// `GET /oauth/auth` and those of `GET /console/login`.
+async fn pending_rows(e: &Env) -> (i64, i64) {
+    use sqlx::Connection as _;
+    let url = format!(
+        "sqlite://{}?mode=ro",
+        e._dir.path().join("db.sqlite").display()
+    );
+    let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let q = "SELECT (SELECT count(*) FROM auth_request), (SELECT count(*) FROM console_pending)";
+    sqlx::query_as(q).fetch_one(&mut c).await.unwrap()
+}
+
+/// `GET /oauth/auth` of `key` from `peer`.
+async fn auth_page(e: &Env, peer: SocketAddr, key: IntegrationKeyId) -> Res {
+    let id = key.to_string();
+    let p = [
+        ("response_type", "code"),
+        ("client_id", id.as_str()),
+        ("redirect_uri", REDIRECT),
+        ("scope", "signature"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ];
+    let req = Request::builder()
+        .uri(format!("/oauth/auth?{}", urlencoded(&p)))
+        .header(header::HOST, OAUTH_HOST)
+        .body(Body::empty())
+        .unwrap();
+    send(app(e, peer), req).await
+}
+
+/// `GET /console/login` from `peer`.
+async fn console_page(e: &Env, peer: SocketAddr) -> Res {
+    let app = router(e.state.clone())
+        .merge(signxline_oauth::console::login_router(e.state.clone()))
+        .layer(MockConnectInfo(peer));
+    let req = Request::builder()
+        .uri("/console/login")
+        .header(header::HOST, OAUTH_HOST)
+        .body(Body::empty())
+        .unwrap();
+    send(app, req).await
+}
+
+#[tokio::test]
+async fn login_page_limit_per_ip() {
+    let e = env().await;
+    let key = add_key(&e, add_account(&e).await).await;
+    let per_minute = LimitsConfig::default().login_page_per_minute;
+    let wait = 60 / u64::from(per_minute);
+    // Both pages take from one bucket per client address: half of them
+    // each, and every one stores its pending request.
+    for i in 0..per_minute {
+        let res = if i % 2 == 0 {
+            auth_page(&e, peer(1), key).await
+        } else {
+            console_page(&e, peer(1)).await
+        };
+        assert_eq!(res.status, StatusCode::OK, "page {i}: {}", res.body);
+    }
+    let half = i64::from(per_minute / 2);
+    assert_eq!(pending_rows(&e).await, (half, half));
+    // One more of either from that client: refused, and nothing stored.
+    let res = auth_page(&e, peer(1), key).await;
+    assert_page_limited(&res, wait, "GET /oauth/auth");
+    let res = console_page(&e, peer(1)).await;
+    assert_page_limited(&res, wait, "GET /console/login");
+    assert_eq!(pending_rows(&e).await, (half, half));
+    // Another client isn't limited.
+    let res = console_page(&e, peer(2)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let res = auth_page(&e, peer(2), key).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    // One interval on, the first client gets one more.
+    e.clock
+        .advance(Duration::seconds(i64::try_from(wait).unwrap()));
+    let res = console_page(&e, peer(1)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let res = auth_page(&e, peer(1), key).await;
+    assert_page_limited(&res, wait, "after the one");
+}

@@ -91,6 +91,76 @@ pub async fn hosted_upgrade(store: Arc<dyn Store>) {
     }
 }
 
+/// The operator's list, and who may open it.
+pub async fn operators(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "Zürich 10%").await;
+    let other = team(&store, "acme").await;
+    let at = OffsetDateTime::UNIX_EPOCH;
+    let mut tx = store.begin().await.unwrap();
+    let lock = tx.change_rights(other.account.id).await.unwrap();
+    let s = Suspension {
+        level: SuspensionLevel::All,
+        reason: "test".into(),
+        since: at,
+    };
+    tx.set_suspension(&lock, Some(&s)).await.unwrap();
+    let all = crate::AccountSearch {
+        text: None,
+        suspended: false,
+        day: at.date(),
+        offset: 0,
+        limit: 10,
+    };
+    let (rows, total) = tx.search_accounts(&all).await.unwrap();
+    let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!((names, total), (vec!["acme", "Zürich 10%"], 2));
+    assert_eq!(rows[0].suspended, Some(SuspensionLevel::All));
+    assert_eq!((rows[1].suspended, rows[1].envelopes), (None, 0));
+    let id = t.account.id.to_string();
+    for (text, suspended, expected) in [
+        ("ZÜRICH", false, 1),
+        ("10%", false, 1),
+        ("%", false, 1),
+        ("_", false, 0),
+        (id.as_str(), false, 1),
+        (&id[..8], false, 0),
+        ("acme", true, 1),
+        ("zürich", true, 0),
+    ] {
+        let query = crate::AccountSearch {
+            text: Some(text.into()),
+            suspended,
+            ..all.clone()
+        };
+        let (rows, total) = tx.search_accounts(&query).await.unwrap();
+        assert_eq!((rows.len(), total), (expected, expected as i64), "{text}");
+    }
+    let second = crate::AccountSearch {
+        offset: 1,
+        limit: 1,
+        ..all
+    };
+    let (rows, total) = tx.search_accounts(&second).await.unwrap();
+    assert_eq!((rows[0].id, rows.len(), total), (t.account.id, 1, 2));
+    let past = crate::AccountSearch {
+        offset: 2,
+        ..second
+    };
+    assert_eq!(tx.search_accounts(&past).await.unwrap(), (vec![], 2));
+
+    let user = t.sender.id;
+    assert!(!tx.is_operator(user).await.unwrap());
+    assert!(tx.set_operator(user, Some(at)).await.unwrap());
+    assert!(!tx.set_operator(user, Some(at + ms(5))).await.unwrap());
+    assert_eq!(tx.operators().await.unwrap(), [(user, at)]);
+    assert!(tx.is_operator(user).await.unwrap());
+    assert!(!tx.is_operator(other.sender.id).await.unwrap());
+    assert!(tx.set_operator(user, None).await.unwrap());
+    assert!(!tx.set_operator(user, None).await.unwrap());
+    assert!(!tx.is_operator(user).await.unwrap());
+}
+
 pub async fn hosted_accounts(store: Arc<dyn Store>) {
     migrated(&store).await;
     let t = team(&store, "A").await;

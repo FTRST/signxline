@@ -268,7 +268,8 @@ async fn watch_unsettled(app: Arc<App>, shutdown: CancellationToken) {
 }
 
 /// Runs [`signxline_oauth::cleanup::run`], settles the lost access codes,
-/// deletes the links, views and sessions of the signing that have expired, and
+/// deletes the links, views and sessions of the signing that have expired and
+/// the console's access rows older than `console.access_retention_days`, and
 /// gives up the mails whose job has failed without saying so. A store error is
 /// retried.
 pub struct CleanupHandler;
@@ -290,6 +291,12 @@ impl JobHandler for CleanupHandler {
         let deleted = tx.delete_expired_signing(now).await.map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
         tracing::info!(deleted, "expired signing rows deleted");
+        let kept = time::Duration::days(app.config.console.access_retention_days.into());
+        let mut tx = app.store.begin().await.map_err(store_error)?;
+        let deleted = tx.delete_console_access(now - kept).await;
+        let deleted = deleted.map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        tracing::info!(deleted, "old console access rows deleted");
         settle_failed_mails(&state, now).await.map_err(job_error)
     }
 }

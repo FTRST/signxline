@@ -79,7 +79,7 @@ use uuid::Uuid;
 struct Provider(AtomicUsize);
 #[async_trait::async_trait]
 impl Texter for Provider {
-    async fn text(&self, _: Uuid, _: &Number, _: &str) -> Outcome {
+    async fn text(&self, _: Uuid, _: &Number, _: &str, _: Option<&str>) -> Outcome {
         self.0.fetch_add(1, Ordering::SeqCst);
         Outcome::Taken
     }

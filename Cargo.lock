@@ -4343,6 +4343,8 @@ name = "signxline-sms"
 version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
  "hyper",
  "phonenumber",
  "reqwest",
@@ -4356,6 +4358,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

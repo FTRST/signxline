@@ -1,5 +1,10 @@
 //! Twilio's messages and calls.
-use crate::{Content, Message, Outcome, Provider, Refusal, SmsConfigError, http, words};
+use crate::{
+    BadReport, Content, Message, Outcome, Provider, Refusal, Report, SmsConfigError, http, words,
+};
+use aws_lc_rs::hmac;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::header::HeaderMap;
 use signxline_core::Secret;
 const BASE: &str = "https://api.twilio.com/2010-04-01/Accounts";
 pub(crate) struct Twilio {
@@ -71,6 +76,79 @@ impl Provider for Twilio {
         };
         http::deliver(request, true).await
     }
+    fn read_report(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Report, BadReport> {
+        let mut fields: Vec<_> = url::form_urlencoded::parse(body).collect();
+        fields.sort();
+        let mut signatures = headers.get_all("x-twilio-signature").iter();
+        let given = signatures
+            .next()
+            .and_then(|v| STANDARD.decode(v.as_bytes()).ok())
+            .ok_or(BadReport::Denied)?;
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            self.token.expose().as_bytes(),
+        );
+        // Twilio signs the address that we gave it, then the sorted fields. Its own libraries
+        // say that the port can be left out or added there.
+        let signed = |url: &str| {
+            let mut text = url.to_owned();
+            for (name, value) in &fields {
+                text.push_str(name);
+                text.push_str(value);
+            }
+            hmac::verify(&key, text.as_bytes(), &given).is_ok()
+        };
+        if signatures.next().is_some() || !(signed(url) || signed(&other_port(url))) {
+            return Err(BadReport::Denied);
+        }
+        let field = |name| fields.iter().find(|f| f.0 == name).map(|f| &*f.1);
+        match field("MessageStatus").ok_or(BadReport::Malformed)? {
+            "failed" | "undelivered" => {}
+            _ => return Ok(Report::Other),
+        }
+        let code = field("ErrorCode").and_then(|c| c.parse().ok());
+        Ok(Report::Undelivered {
+            why: meaning(code),
+            code: code.map(|n: u64| n.to_string()),
+        })
+    }
+}
+
+/// The address without its port, or with the usual one if it has none.
+fn other_port(url: &str) -> String {
+    let Ok(mut url) = url::Url::parse(url) else {
+        return String::new();
+    };
+    if url.port().is_some() {
+        let _ = url.set_port(None);
+        return url.into();
+    }
+    let at = url::Position::AfterHost;
+    format!("{}:443{}", &url[..at], &url[at..])
+}
+
+/// What Twilio can call. It refuses a message with another address.
+fn reachable(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .domain()
+                .is_some_and(|host| host.contains('.') && !host.contains('_'))
+    })
+}
+
+fn meaning(code: Option<u64>) -> Refusal {
+    match code {
+        Some(21610) => Refusal::OptedOut,
+        // 30005 is a number that doesn't exist, 30006 one without texts.
+        Some(21211 | 21614 | 30005 | 30006) => Refusal::NoSuchNumber,
+        _ => Refusal::Other,
+    }
 }
 
 pub(crate) fn refusal(bytes: &[u8]) -> Outcome {
@@ -79,13 +157,8 @@ pub(crate) fn refusal(bytes: &[u8]) -> Outcome {
         code: u64,
     }
     let code = serde_json::from_slice::<Error>(bytes).ok().map(|e| e.code);
-    let why = match code {
-        Some(21610) => Refusal::OptedOut,
-        Some(21211 | 21614) => Refusal::NoSuchNumber,
-        _ => Refusal::Other,
-    };
     Outcome::Refused {
-        why,
+        why: meaning(code),
         code: code.map(|n| n.to_string()),
     }
 }
@@ -93,8 +166,12 @@ pub(crate) fn refusal(bytes: &[u8]) -> Outcome {
 impl Twilio {
     fn request(&self, message: Message<'_>) -> Option<reqwest::RequestBuilder> {
         let xml;
+        let report = match message.content {
+            Content::Text { report, .. } => report.filter(|url| reachable(url)),
+            Content::Call { .. } => None,
+        };
         let (path, key, value, limit) = match message.content {
-            Content::Text { body } => ("Messages", "Body", body, 1600),
+            Content::Text { body, .. } => ("Messages", "Body", body, 1600),
             Content::Call { code } => {
                 xml = words::twiml(code);
                 ("Calls", "Twiml", xml.as_str(), 4000)
@@ -107,11 +184,16 @@ impl Twilio {
             .client
             .post(format!("{}/{}/{path}.json", self.base, self.account))
             .basic_auth(&self.account, Some(self.token.expose()))
-            .form(&[
-                ("To", message.to),
-                (self.sender.0, self.sender.1.as_str()),
-                (key, value),
-            ]);
+            .form(
+                &[
+                    ("To", message.to),
+                    (self.sender.0, self.sender.1.as_str()),
+                    (key, value),
+                ]
+                .into_iter()
+                .chain(report.map(|url| ("StatusCallback", url)))
+                .collect::<Vec<_>>(),
+            );
         Some(request)
     }
 }
@@ -141,7 +223,14 @@ mod tests {
     fn forms() {
         let driver = driver();
         for (content, path, field) in [
-            (Content::Text { body: "a & b" }, "Messages", "Body=a+%26+b"),
+            (
+                Content::Text {
+                    body: "a & b",
+                    report: None,
+                },
+                "Messages",
+                "Body=a+%26+b",
+            ),
             (
                 Content::Call { code: "012345" },
                 "Calls",
@@ -159,7 +248,8 @@ mod tests {
         assert!(
             driver
                 .request(message(Content::Text {
-                    body: &"é".repeat(1601)
+                    body: &"é".repeat(1601),
+                    report: None,
                 }))
                 .is_none()
         );
@@ -170,6 +260,83 @@ mod tests {
                 }))
                 .is_none()
         );
+    }
+    #[test]
+    fn callback_only_where_twilio_can_call() {
+        for (url, sent) in [
+            ("https://sign.example.org/signing/texts/1", true),
+            ("https://sign.example.org:8443/signing/texts/1", true),
+            ("http://127.0.0.1:8080/signing/texts/1", false),
+            ("https://127.0.0.1/signing/texts/1", false),
+            ("https://localhost/signing/texts/1", false),
+            ("https://my_sign.example.org/signing/texts/1", false),
+        ] {
+            let content = Content::Text {
+                body: "x",
+                report: Some(url),
+            };
+            let request = driver().request(message(content)).unwrap().build().unwrap();
+            let body = request.body().unwrap().as_bytes().unwrap();
+            let given = url::form_urlencoded::parse(body).find(|f| f.0 == "StatusCallback");
+            assert_eq!(given.map(|f| f.1 == url), sent.then_some(true), "{url}");
+        }
+    }
+    // The signatures were made with another program.
+    #[test]
+    fn reports() {
+        let url = "https://sign.example.org/signing/texts/1";
+        let failed =
+            "To=%2B14155550101&MessageStatus=undelivered&ErrorCode=30005&AccountSid=ACtest";
+        let read = |url: &str, signature: &str, body: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-twilio-signature", signature.parse().unwrap());
+            driver().read_report(url, &headers, body.as_bytes())
+        };
+        let undelivered = Ok(Report::Undelivered {
+            why: Refusal::NoSuchNumber,
+            code: Some("30005".into()),
+        });
+        let good = "Fj2lVqcWJl2WXs7Rt5ObbUNfawQ=";
+        assert_eq!(read(url, good, failed), undelivered);
+        assert_eq!(
+            read(
+                url,
+                "Ma4pOx2HWm/qaDCZMjhj8EC/qwY=",
+                "MessageStatus=delivered&AccountSid=ACtest"
+            ),
+            Ok(Report::Other)
+        );
+        // With and without a port.
+        for (url, signature) in [
+            (
+                "https://sign.example.org:8443/a",
+                "waTtS0j/lm4DSC3QRzKB5CNGk9Y=",
+            ),
+            (
+                "https://sign.example.org:8443/a",
+                "zyIwAkExqAaq/mkIWuPuTFNC5n0=",
+            ),
+            (url, "d1Nqlsr0ytQV0BdjQRmJaoWZWqk="),
+        ] {
+            assert_eq!(read(url, signature, failed), undelivered, "{url}");
+        }
+        for (url, signature, body) in [
+            ("https://sign.example.org/signing/texts/2", good, failed),
+            (url, "", failed),
+            (url, "???", failed),
+            (url, good, "MessageStatus=undelivered"),
+            (url, "Ma4pOx2HWm/qaDCZMjhj8EC/qwY=", failed),
+        ] {
+            assert_eq!(read(url, signature, body), Err(BadReport::Denied));
+        }
+        let none = driver().read_report(url, &HeaderMap::new(), failed.as_bytes());
+        assert_eq!(none, Err(BadReport::Denied));
+        let mut twice = HeaderMap::new();
+        for _ in 0..2 {
+            twice.append("x-twilio-signature", good.parse().unwrap());
+        }
+        let twice = driver().read_report(url, &twice, failed.as_bytes());
+        assert_eq!(twice, Err(BadReport::Denied));
     }
     #[tokio::test]
     async fn twilio_server() {
@@ -193,7 +360,10 @@ mod tests {
                     socket.write_all(response.as_bytes()).await.unwrap();
                 }
             };
-            let send = driver.send(message(Content::Text { body: "hello" }));
+            let send = driver.send(message(Content::Text {
+                body: "hello",
+                report: None,
+            }));
             let (_, outcome) = tokio::join!(server, send);
             assert_eq!(
                 outcome,

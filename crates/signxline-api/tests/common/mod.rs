@@ -1839,6 +1839,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     recipients_with_lost_codes(now: OffsetDateTime, max: u32) -> Result<Vec<RecipientAt>, StoreError>;
     begin_mail(id: Uuid) -> Result<bool, StoreError>;
     refuse_mail(id: Uuid) -> Result<bool, StoreError>;
+    text_undelivered(id: Uuid) -> Result<bool, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
     signing_place(token_hash: [u8; 32], view: bool) -> Result<Option<RecipientAt>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
@@ -1953,6 +1954,10 @@ forward_tx! { HostedTx,
     users_in_use(account: AccountId) -> Result<i64, StoreError>;
     usage(account: AccountId, day: time::Date) -> Result<signxline_store::AccountUsage, StoreError>;
     suspension(account: AccountId) -> Result<Option<signxline_store::Suspension>, StoreError>;
+    search_accounts(query: &signxline_store::AccountSearch) -> Result<(Vec<signxline_store::HostedAccount>, i64), StoreError>;
+    operators() -> Result<Vec<(UserId, OffsetDateTime)>, StoreError>;
+    is_operator(user: UserId) -> Result<bool, StoreError>;
+    set_operator(user: UserId, since: Option<OffsetDateTime>) -> Result<bool, StoreError>;
     account_metrics() -> Result<std::collections::BTreeMap<AccountId, signxline_store::AccountMetrics>, StoreError>;
     set_suspension(lock: &RightsLock, value: Option<&signxline_store::Suspension>) -> Result<(), StoreError>;
     insert_signup(row: &signxline_store::Signup) -> Result<(), StoreError>;
@@ -2110,6 +2115,7 @@ fault_tx! {
     console_receipt(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<Option<signxline_store::ConsoleReceipt>,StoreError>;
     save_receipt(key:&signxline_store::ReceiptKey,row:&signxline_store::ConsoleReceipt,expires:OffsetDateTime)->Result<(),StoreError>;
     append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
+    delete_console_access(before:OffsetDateTime)->Result<u64,StoreError>;
     delete_console_grant(secret:[u8;32])->Result<bool,StoreError>;
     insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
     console_grant(secret:[u8;32], now:OffsetDateTime,lock:bool)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;

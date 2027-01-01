@@ -32,6 +32,10 @@ signing:
 #   login_per_minute: 10           # sign-ins per email address and per client address
 #   token_per_minute: 60           # token requests per integration key, account and client address
 #   access_code_per_minute: 10     # access codes of signers per client address
+#   login_page_per_minute: 60      # sign-in pages opened per client address
+# The sending console, shown with its default.
+# console:
+#   access_retention_days: 365     # who did what in the console is kept this long
 # Limits of the REST API (/restapi), shown with their defaults.
 # api:
 #   document_max_bytes: 26214400   # one document, 25 MiB
@@ -86,7 +90,9 @@ signing:
 #   calls: true                          # off by default for every driver
 # The http driver posts JSON to your adapter with a bearer secret. Use the
 # Idempotency-Key (also id) to drop repeats. Each request has to, kind and
-# either body (text) or code (call). HTTP needs loopback or dev mode.
+# either body (text) or code (call). HTTP needs loopback or dev mode. A text
+# also has report: where to POST {"status": "undelivered"} with the same secret
+# if it doesn't arrive.
 # sms:
 #   driver: http
 #   url: https://adapter.example.com/send

@@ -145,6 +145,9 @@ trail has it. `secondaryDeliveryStatus` says `optedout` if the provider said so,
 `limitreached` after the 50 (published values). The provider keeps the list of people who
 opted out; we ask it each time. A later accepted text clears the reported opt-out.
 
+Since #137 the provider can also say later that a text did not arrive, at an address of its own
+for each text (D-0349). That is told and recorded in the same way.
+
 An answer of the provider that comes later, such as "not delivered", isn't read: that needs an
 address for the provider to call. Ticket.
 
@@ -287,6 +290,7 @@ By rule, on both databases, with the server's clock set by the test:
 | D-0342 | Delivery by text: fields, combinations, limits |
 | D-0343 | Which messages go by text, and their words |
 | D-0344 | Undeliverable and opted out |
+| D-0349 | Texts that do not arrive (#137) |
 | D-0345 | The check *Phone Authentication* and the older forms |
 | D-0346 | Codes and their limits |
 | D-0347 | Results in answers, trail and certificate |
