@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use signxline_core::{envelope::EnvelopeStatus, quotas::Quotas};
 use time::Duration;
 
-on_both_databases! {headers,race,envelope_limit,recipient_limit,held,scheduled,delayed,signing,storage,users,hourly_calls,burst_calls,bulk,}
+on_both_databases! {headers,race,envelope_limit,recipient_limit,held,scheduled,delayed,signing,storage,users,hourly_calls,burst_calls,shared_calls,bulk,}
 
 async fn set(e: &Env, field: &str, n: Option<u32>) {
     let mut tx = e.store.begin().await.unwrap();
@@ -238,6 +238,37 @@ async fn calls(field: &str, header: &str, code: &str) {
     assert_eq!(get().await.0, 429);
     assert_eq!(e.api.api_calls()[&e.a.id], 5);
 }
+/// Two processes on one database share the account's calls: together they
+/// are let through exactly as often as the limit says (D-0367).
+async fn shared_calls() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    set(&e, "api_calls_per_hour", Some(25)).await;
+    let apps = [e.app.clone(), e.other_process()];
+    let mut passed = 0;
+    let mut refused = 0;
+    for i in 0..60 {
+        let req = Request::builder()
+            .uri(account_path(e.a.id, ""))
+            .header("host", REST_HOST)
+            .header("authorization", format!("Bearer {t}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = apps[i % 2].clone().oneshot(req).await.unwrap();
+        match res.status().as_u16() {
+            200 => passed += 1,
+            429 => refused += 1,
+            s => panic!("{s}"),
+        }
+    }
+    // Calls left in one process's block are the only ones lost.
+    assert!(passed <= 25, "{passed}");
+    assert!(passed >= 25 - 8, "{passed}");
+    assert_eq!(passed + refused, 60);
+}
+
 async fn submit(e: &Env, token: &str, n: usize) -> serde_json::Value {
     let tab = json!({
         "documentId":1,"pageNumber":1,"xPosition":10,"yPosition":10,

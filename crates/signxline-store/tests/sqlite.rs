@@ -965,3 +965,17 @@ async fn hosted_races() {
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
     storetest::hosted::hosted_races(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
 }
+
+#[tokio::test]
+async fn hosted_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::hosted_calls(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}
+
+#[tokio::test]
+async fn hosted_calls_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::hosted_calls_race(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}

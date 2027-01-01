@@ -558,6 +558,27 @@ impl Env {
         (status, headers, body)
     }
 
+    /// The REST router of another server process on the same database: its
+    /// own state, so nothing held in memory is shared with [`Env::app`].
+    pub fn other_process(&self) -> Router {
+        let blobs = Blobs::new(
+            &BlobConfig::Disk {
+                path: self.blob_dir.clone(),
+            },
+            self.ring.clone(),
+        )
+        .unwrap();
+        router(Arc::new(ApiState::new(
+            self.oauth.clone(),
+            self.store.clone(),
+            blobs,
+            ApiConfig::default(),
+            ConnectConfig::default(),
+            renderer::LocalRenderer::new(),
+            BuildId::new(TEST_BUILD),
+        )))
+    }
+
     /// Sends to the REST host and returns the body as JSON: `null` when it
     /// is empty, a string when it is not JSON. Every JSON answer is checked
     /// against the contract's schema for `op_id` and the status.
@@ -1937,6 +1958,7 @@ forward_tx! { HostedTx,
     use_signup(id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError>;
     raise_day(day: time::Date, kind: &str, key: &[u8], limit: u32) -> Result<bool, StoreError>;
     cleanup_signups(now: OffsetDateTime) -> Result<(), StoreError>;
+    take_calls(account: AccountId, windows: &[signxline_store::CallWindow], want: u32) -> Result<(u32, Vec<signxline_store::CallCount>), StoreError>;
 }
 forward_tx! { AccountSettingsTx,
     lock_account_settings(account: AccountId) -> Result<Value, StoreError>;
