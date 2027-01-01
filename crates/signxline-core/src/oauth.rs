@@ -86,10 +86,44 @@ pub fn parse_scopes(s: &str) -> Result<RequestedScopes, ScopeError> {
 
 /// Whether `given` is one of the `registered` redirect URIs.
 ///
-/// Deliberately exact byte equality (spec §7.3): no normalisation of case,
-/// trailing slash, query or fragment, and no prefix match.
+/// Exact byte equality (spec §7.3): no normalisation of case, trailing
+/// slash, query or fragment, and no prefix match. One exception (D-0460,
+/// RFC 8252 §7.3): a registered `http://127.0.0.1` or `http://[::1]`
+/// address, with or without a port, also matches the same address on any
+/// port, because a native app listens on whichever port is free. Only the
+/// port may differ; scheme, host, path and query stay byte for byte.
 pub fn redirect_uri_registered(registered: &[String], given: &str) -> bool {
-    registered.iter().any(|r| r == given)
+    let loopback = loopback_parts(given);
+    registered
+        .iter()
+        .any(|r| r == given || (loopback.is_some() && loopback_parts(r) == loopback))
+}
+
+/// The hosts of RFC 8252 §7.3 as they appear in a redirect URI. `localhost`
+/// is left out, as §8.3 advises: a name can resolve elsewhere.
+const LOOPBACK_PREFIXES: [&str; 2] = ["http://127.0.0.1", "http://[::1]"];
+
+/// For an `http` loopback address, its prefix (scheme and host) and what
+/// follows the port (path and query); `None` for every other URI. A port,
+/// when present, is 1 to 65535 in digits without a leading zero. Anything
+/// else after the host (`.`, `@`, a letter, `#`, an empty port) is not a
+/// loopback address, so `http://127.0.0.1.example/` stays exact.
+fn loopback_parts(uri: &str) -> Option<(&'static str, &str)> {
+    let (prefix, after) = LOOPBACK_PREFIXES
+        .iter()
+        .find_map(|p| uri.strip_prefix(p).map(|rest| (*p, rest)))?;
+    let rest = match after.strip_prefix(':') {
+        Some(port_and_rest) => {
+            let digits = port_and_rest.bytes().take_while(u8::is_ascii_digit).count();
+            let port = &port_and_rest[..digits];
+            if port.is_empty() || port.starts_with('0') || port.parse::<u16>().is_err() {
+                return None;
+            }
+            &port_and_rest[digits..]
+        }
+        None => after,
+    };
+    (rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')).then_some((prefix, rest))
 }
 
 /// RFC 7636 §4.1: `unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"`.

@@ -166,6 +166,8 @@ async fn listen(
 
 #[derive(Deserialize)]
 pub struct Info {
+    /// The user's ID on the server.
+    pub sub: UserId,
     pub name: String,
     pub email: String,
     pub accounts: Vec<Account>,

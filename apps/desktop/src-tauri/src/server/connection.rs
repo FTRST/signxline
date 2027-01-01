@@ -16,6 +16,9 @@ pub struct Record {
     pub server: Address,
     pub key: IntegrationKeyId,
     pub account: AccountId,
+    /// Who logged in. None in a file from before this was kept, until the server says it.
+    #[serde(default)]
+    pub user: Option<UserId>,
     pub account_name: String,
     pub name: String,
     pub email: String,
@@ -265,6 +268,7 @@ impl Connection {
             server: login.server,
             key: login.key,
             account,
+            user: Some(login.info.sub),
             account_name: a.account_name.clone(),
             name: login.info.name,
             email: login.info.email,
@@ -497,6 +501,11 @@ impl Connection {
             i = self.inner.lock().await;
             i.check(id)?;
             let info = result?;
+            if let Some(record) = i.record.as_mut().filter(|r| r.user.is_none()) {
+                record.user = Some(info.sub);
+                // If this fails, the next start asks again.
+                let _ = files::write(&self.path(), record);
+            }
             let a = info
                 .accounts
                 .iter()
@@ -610,6 +619,7 @@ mod tests {
                 expires: Instant::now() + Duration::from_secs(86400),
             },
             info: login::Info {
+                sub: UserId::new(),
                 name: "private-name".into(),
                 email: "private-email".into(),
                 accounts: vec![login::Account {

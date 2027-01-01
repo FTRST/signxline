@@ -100,6 +100,8 @@ const CASES: &[(&str, Case)] = cases![
     dedupe_key_collapses,
     concurrent_claims_are_disjoint,
     integration_key_roundtrip,
+    public_keys_of_an_account,
+    all_keys_of_an_account,
     integration_key_delete_cascades,
     integration_key_disable_ends_visits,
     client_secret_hash_unique,
@@ -1148,6 +1150,7 @@ fn integration_key(account: AccountId) -> IntegrationKey {
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now(),
         disabled: false,
+        members_only: false,
     }
 }
 
@@ -1190,6 +1193,66 @@ async fn oauth_setup(store: &Arc<dyn Store>) -> (Account, User, IntegrationKey) 
     let k = integration_key(a.id);
     put_integration_key(store, &k).await;
     (a, u, k)
+}
+
+async fn public_keys_of_an_account(store: Arc<dyn Store>) {
+    let (a, _, first) = oauth_setup(&store).await;
+    let other = account("B");
+    put_account(&store, &other).await;
+    let key = |account, seconds| IntegrationKey {
+        created_at: plus(now(), seconds),
+        ..integration_key(account)
+    };
+    let (third, second) = (key(a.id, 20), key(a.id, 10));
+    let (secret, disabled, foreign) = (key(a.id, 5), key(a.id, 6), key(other.id, 7));
+    for k in [&third, &second, &secret, &disabled, &foreign] {
+        put_integration_key(&store, k).await;
+    }
+    let mut tx = store.begin().await.unwrap();
+    let id = Uuid::new_v4();
+    tx.add_client_secret(secret.id, id, [7; 32], now())
+        .await
+        .unwrap();
+    tx.set_integration_key_disabled(disabled.id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.public_integration_keys(a.id).await.unwrap(),
+        [first, second, third]
+    );
+    assert_eq!(
+        tx.public_integration_keys(other.id).await.unwrap(),
+        [foreign]
+    );
+    assert!(tx.remove_client_secret(secret.id, id).await.unwrap());
+    assert_eq!(tx.public_integration_keys(a.id).await.unwrap().len(), 4);
+}
+
+/// An admin sees every key of the account, with its secrets but not their
+/// hashes.
+async fn all_keys_of_an_account(store: Arc<dyn Store>) {
+    let (a, _, first) = oauth_setup(&store).await;
+    let other = account("B");
+    put_account(&store, &other).await;
+    let own = IntegrationKey {
+        created_at: plus(now(), 5),
+        members_only: true,
+        ..integration_key(a.id)
+    };
+    put_integration_key(&store, &own).await;
+    put_integration_key(&store, &integration_key(other.id)).await;
+    let mut tx = store.begin().await.unwrap();
+    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, hash, at) in [(new, [8; 32], plus(now(), 9)), (old, [7; 32], now())] {
+        tx.add_client_secret(own.id, id, hash, at).await.unwrap();
+    }
+    let keys = tx.account_integration_keys(a.id).await.unwrap();
+    assert_eq!(keys, [first.clone(), own.clone()]);
+    assert_eq!(
+        tx.client_secrets(own.id).await.unwrap(),
+        [(old, now()), (new, plus(now(), 9))]
+    );
+    assert!(tx.client_secrets(first.id).await.unwrap().is_empty());
 }
 
 async fn integration_key_roundtrip(store: Arc<dyn Store>) {

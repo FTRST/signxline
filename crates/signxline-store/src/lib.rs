@@ -327,7 +327,18 @@ pub trait Tx:
         &mut self,
         id: IntegrationKeyId,
     ) -> Result<Option<IntegrationKey>, StoreError>;
-    /// The same, and nobody disables it before the end of the transaction.
+    /// The account's keys that an app without a secret can log in with: not
+    /// disabled, and without a client secret. The oldest first.
+    async fn public_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError>;
+    /// All keys of the account, the oldest first.
+    async fn account_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError>;
+    /// [`get_integration_key`](Self::get_integration_key), and nobody disables it before the end of the transaction.
     async fn hold_integration_key(
         &mut self,
         key: IntegrationKeyId,
@@ -360,6 +371,11 @@ pub trait Tx:
         key: IntegrationKeyId,
         id: Uuid,
     ) -> Result<bool, StoreError>;
+    /// The key's secret IDs and when each was made, oldest first.
+    async fn client_secrets(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Vec<(Uuid, OffsetDateTime)>, StoreError>;
     /// The key's secret IDs and hashes, oldest first.
     async fn client_secret_hashes(
         &mut self,

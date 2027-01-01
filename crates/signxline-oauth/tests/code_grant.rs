@@ -145,6 +145,7 @@ async fn add_key(e: &Env, secrets: &[&str], allowed: &[&str]) -> IntegrationKeyI
         allowed_scopes: allowed.iter().map(|s| (*s).to_owned()).collect(),
         created_at: t0(),
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();
@@ -1517,4 +1518,43 @@ async fn access_of(e: &Env, key: IntegrationKeyId) -> String {
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);
     let v: Value = serde_json::from_str(&res.body).unwrap();
     v["access_token"].as_str().unwrap().to_owned()
+}
+
+/// Makes `key` one of an account's admin: only for the account's members. The
+/// store has no call for that, so this writes the test's own SQLite file.
+async fn members_only(e: &Env, key: IntegrationKeyId) {
+    let url = format!("sqlite://{}", e._dir.path().join("db.sqlite").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let done = sqlx::query("UPDATE integration_key SET members_only = 1 WHERE id = ?")
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "the key's row");
+    pool.close().await;
+}
+
+/// Who leaves the account gets nothing more from a key that its admin made:
+/// neither for a code nor for a refresh token.
+#[tokio::test]
+async fn members_only_key_needs_membership() {
+    let (e, key, user) = ready().await;
+    members_only(&e, key).await;
+    let auth = Auth::Basic(key, SECRET);
+    let first = issue(&e, key, user.id, &["signature"]).await;
+    assert_eq!(first.claims.accounts, [e.account]);
+    let second = tokens(
+        &e,
+        &refresh(&e, auth, &first.refresh, None).await,
+        "a member",
+    )
+    .await;
+    let code = store_code(&e, key, user.id, &["signature"], None).await;
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_membership(user.id, e.account).await.unwrap());
+    tx.commit().await.unwrap();
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    assert_error(&res, OAuthError::InvalidGrant, "the code");
+    let res = refresh(&e, auth, &second.refresh, None).await;
+    assert_error(&res, OAuthError::InvalidGrant, "the refresh token");
 }

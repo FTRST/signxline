@@ -2,6 +2,37 @@
 
 Sign in at `/console/` and choose the account you want to work in.
 
+## Connect the desktop app
+
+Every member who signs in directly sees **Connect the desktop app**. It shows the
+address of the server and the integration key to enter in the app. A console visit
+opened by another application leaves it out.
+
+The page finds the key by itself: one of this account that is enabled, has the scope
+`signature`, has no client secret, and allows the three addresses on which the app
+waits for the login. If there is none, administrators can make it there with one button.
+
+## Integration keys
+
+An integration key lets an application use the account through the API. Account
+administrators see **Integration keys** when they sign in directly. They can make up to
+50 keys, add and remove client secrets and RSA public keys (five of each for a key), and
+delete a key.
+
+- A key made here works only for **members of this account**, and only in this account,
+  also when a member belongs to others. Nobody else can log in through it.
+- Each person still agrees to it on their first login. An application that works while
+  people are away (JWT) also needs the scope `impersonation` and that agreement.
+- A client secret is shown once. The server keeps only its hash.
+- The name, the redirect addresses and the scopes of a key can't be changed. Make a new
+  key and delete the old one.
+- Deleting a key stops the applications that use it at once. Removing a secret or a
+  public key only stops new logins with it.
+- Keys that the server operator made with `signxline integration-key create` are shown,
+  but only the operator can change them. They work for every user of the server.
+
+Each change goes to the account's audit log.
+
 ## Manage people
 
 Only account administrators see **Manage people**. It is available when you sign in

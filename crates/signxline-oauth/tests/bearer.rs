@@ -18,7 +18,7 @@ use signxline_oauth::{
     OAuthState, Principal, ScopeLog, TokenKeys, router,
 };
 use signxline_store::sqlite::SqliteStore;
-use signxline_store::{Account, Builtin, Membership, Store, User, UserStatus};
+use signxline_store::{Account, Builtin, IntegrationKey, Membership, Store, User, UserStatus};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
@@ -152,8 +152,35 @@ fn claims(sub: UserId, accounts: Vec<AccountId>) -> AccessClaims {
     }
 }
 
-/// A token for `c`, signed by the live key as the server signs one.
+/// An integration key of an account of its own.
+async fn add_key(e: &Env, id: IntegrationKeyId) -> AccountId {
+    let account_id = add_account(e, "Key owner").await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_integration_key(&IntegrationKey {
+        id,
+        account_id,
+        name: "App".to_owned(),
+        redirect_uris: vec![],
+        allowed_scopes: vec!["signature".to_owned()],
+        created_at: t0(),
+        disabled: false,
+        members_only: false,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    account_id
+}
+
+/// A token for `c`, signed by the live key as the server signs one. Makes its
+/// integration key if there is none.
 async fn issue(e: &Env, c: &AccessClaims) -> String {
+    let mut tx = e.store.begin().await.unwrap();
+    let known = tx.get_integration_key(c.client_id).await.unwrap().is_some();
+    tx.rollback().await.unwrap();
+    if !known {
+        add_key(e, c.client_id).await;
+    }
     let signer = e.state.token_keys.signer().await.unwrap();
     token::issue(&signer, c).unwrap().expose().to_owned()
 }
@@ -714,4 +741,72 @@ async fn errors_never_echo_input() {
         assert!(body.is_empty(), "{error:?}");
         assert!(!error.to_string().contains(MARKER));
     }
+}
+
+/// Makes `key` one of an account's admin: only for the account's members. The
+/// store has no call for that, so this writes the test's own SQLite file.
+async fn members_only(e: &Env, key: IntegrationKeyId) {
+    let url = format!("sqlite://{}", e._dir.path().join("db.sqlite").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let done = sqlx::query("UPDATE integration_key SET members_only = 1 WHERE id = ?")
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "the key's row");
+    pool.close().await;
+}
+
+/// A key that an account's admin made opens that account only, and userinfo
+/// names no other. With the key its tokens end.
+#[tokio::test]
+async fn members_only_key_opens_its_account_only() {
+    let e = env().await;
+    let user = add_user(&e, "Ada", "ada@example.test").await;
+    let home = add_account(&e, "Home").await;
+    add_member(&e, user.id, home, true).await;
+    let c = claims(user.id, vec![home]);
+    let own = add_key(&e, c.client_id).await;
+    add_member(&e, user.id, own, false).await;
+    let token = issue(&e, &c).await;
+    let app = probe_app(&e);
+    let oauth = router(e.state.clone());
+    let auth = bearer(&token);
+    let get = async |path: &str| {
+        let host = if path.starts_with("/oauth") {
+            OAUTH_HOST
+        } else {
+            REST_HOST
+        };
+        let app = if host == OAUTH_HOST { &oauth } else { &app };
+        let (status, _, body) = send(app, get_req(path, Some(host), &[&auth])).await;
+        let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, json)
+    };
+    let probe = |a: AccountId| PROBE.replace("{accountId}", &a.to_string());
+    for a in [home, own] {
+        assert_eq!(get(&probe(a)).await.0, StatusCode::OK);
+    }
+    members_only(&e, c.client_id).await;
+    assert_eq!(get(&probe(own)).await.0, StatusCode::OK);
+    assert_eq!(get(&probe(home)).await.0, StatusCode::UNAUTHORIZED);
+    let (status, info) = get("/oauth/userinfo").await;
+    assert_eq!(status, StatusCode::OK);
+    let accounts = info["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["account_id"], own.to_string());
+    assert_eq!(accounts[0]["is_default"], true);
+
+    // Who leaves the account isn't the application's business any more.
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_membership(user.id, own).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(get("/oauth/userinfo").await.0, StatusCode::UNAUTHORIZED);
+    add_member(&e, user.id, own, false).await;
+    assert_eq!(get(&probe(own)).await.0, StatusCode::OK);
+
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_integration_key(c.client_id).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(get(&probe(own)).await.0, StatusCode::UNAUTHORIZED);
 }

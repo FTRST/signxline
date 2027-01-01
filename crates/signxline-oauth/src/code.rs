@@ -150,13 +150,17 @@ async fn store_code(
         tx.rollback().await?;
         return Ok(Issue::Gone);
     };
-    let key_holds_uri = tx
+    let key = tx
         .get_integration_key(request.integration_key_id)
         .await?
-        .is_some_and(|key| {
+        .filter(|key| {
             !key.disabled && redirect_uri_registered(&key.redirect_uris, &request.redirect_uri)
         });
-    if !key_holds_uri {
+    let fits = match &key {
+        Some(key) => crate::reach::admits(&mut *tx, key, user).await?,
+        None => false,
+    };
+    if !fits {
         tx.rollback().await?;
         return Ok(Issue::BadKey);
     }
@@ -264,6 +268,7 @@ mod tests {
             allowed_scopes: vec!["signature".to_owned()],
             created_at: t0(),
             disabled: false,
+            members_only: false,
         })
         .await
         .unwrap();

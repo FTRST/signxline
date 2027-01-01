@@ -98,6 +98,14 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         rights.push("members");
     }
     if step.is_none()
+        && selected.is_some()
+        && Operation::Keys(super::keys::Action::List)
+            .check()
+            .allows(ctx.rights)
+    {
+        rights.push("keys");
+    }
+    if step.is_none()
         && let Some(a) = selected
         && Operation::Brands(super::brands::Action::List)
             .check()
@@ -105,6 +113,9 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         && crate::account_settings::can_brand(ctx.tx, ctx.state, a.id).await?
     {
         rights.push("brands");
+    }
+    if step.is_none() && selected.is_some() {
+        rights.push(Operation::Desktop.name());
     }
     let visit = match (step, selected) {
         (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,

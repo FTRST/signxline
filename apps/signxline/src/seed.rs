@@ -668,6 +668,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                     allowed_scopes: k.allowed_scopes.clone(),
                     created_at: now,
                     disabled: false,
+                    members_only: false,
                 })
                 .await?;
                 Outcome::Created

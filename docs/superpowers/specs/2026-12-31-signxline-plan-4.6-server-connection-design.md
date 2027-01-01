@@ -134,7 +134,7 @@ the 30 days, but a key made without that scope refuses the whole login. Question
 |---|---|
 | Login ID, server address, key ID, account ID and name, the person's name and email address | `connection.json` in the app's data folder |
 | Refresh token, with the server address and key ID it belongs to | The system's password store |
-| Envelopes sent from the app: server, account, envelope ID, time, state of the send (§6.3) | `sent.json`, the same folder |
+| Envelopes sent from the app: server, account, user, envelope ID, time, state of the send (§6.3) | `sent.json`, the same folder |
 | Access token (8 hours), REST address | Memory only |
 | Code, `state`, verifier | Memory, until the login ends |
 
@@ -283,7 +283,7 @@ document can't be closed or replaced, and `may_close` is `false`.
 1. `POST …/envelopes` with status `created`, the document, the signers and their tabs. This
    makes a draft, which mails nobody. If the answer is lost, trying again can leave a second
    draft and nothing worse.
-2. The app writes a record to `sent.json`: server, account, envelope ID, time, *unknown*. If that
+2. The app writes a record to `sent.json`: server, account, user (#182), envelope ID, time, *unknown*. If that
    fails, it stops here and says so.
 3. `PUT …/envelopes/{id}` with status `sent`. A good answer makes the record *sent*. If that can't be
    written, the person is told that the document was sent, and the record stays *unknown* until the
@@ -295,7 +295,7 @@ envelope, now or when the person asks:
 | What it learns | What the app does |
 |---|---|
 | `sent`, `delivered`, `completed`, `declined`, `voided` | It was sent. The record becomes *sent* |
-| In the recycle bin (`deletedDateTime`), not found, not allowed | The outcome stays *unknown*. The page says why and offers the console |
+| In the recycle bin (`deletedDateTime`) as a draft, not found, not allowed | The outcome stays *unknown*. The page says why and offers the console |
 | `created`, and every step 3 for it was refused with an answer from the server | Not sent. The record becomes *draft* |
 | `created`, and the answer to any step 3 for it was lost | Stays *unknown*: the server may still be at it |
 | No answer, `busy`, logged out | Stays *unknown*. "Check again" |
@@ -314,6 +314,13 @@ envelope, now or when the person asks:
   another server or account doesn't matter, and stays.
 - **The app never deletes or recycles a draft.** The server voids a sent envelope that is moved to
   the recycle bin, and a lost answer can't tell the two apart. Drafts can be deleted in the console.
+- **A record without an envelope** (#182). If the server has the envelope no more, or in the recycle
+  bin as a draft, the person can take the record off the list. The app asks the server once more
+  before that. One in the recycle bin that isn't a draft was sent. A record without a user can go
+  only if the server shows the envelope in the recycle bin: it hides what somebody else sent.
+- **Two people with one account** (#182). Each sees only their own records. One from before the user
+  was recorded is shown to everybody of the account: nobody knows whose it is, and a warning too
+  many is better than one too few.
 
 ## 7. Status and download
 
@@ -358,6 +365,7 @@ New commands, each in `build.rs`, `generate_handler!`, the capability file and `
 | `send_document(document, revision, anyway)` | §6.3; sends the entries that Rust holds, if they have that revision |
 | `cancel_send()` | §6.3, during step 1 |
 | `check_send(id)` / `send_draft(id)` | §6.3, for an *unknown* or *draft* record |
+| `forget_send(id)` | §6.3, takes an *unknown* or *draft* record off the list that the server has no more (#182) |
 | `new_sent_list()` | §4, after `sent.json` couldn't be read and the person agreed |
 | `sent(start)` | 25 of the list |
 | `envelope(id)` | One envelope with its signers. Only an ID in `sent.json` |

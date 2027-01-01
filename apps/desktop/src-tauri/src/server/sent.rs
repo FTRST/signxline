@@ -3,7 +3,10 @@ use super::{connection::Record, *};
 use crate::document::Documents;
 use serde::Deserialize;
 use signxline_core::EnvelopeId;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +19,9 @@ pub enum Phase {
 pub struct Row {
     server: Address,
     account: AccountId,
+    /// Who sent it. None in a list from before this was kept.
+    #[serde(default)]
+    pub user: Option<UserId>,
     pub id: EnvelopeId,
     pub at: String,
     pub state: Phase,
@@ -24,8 +30,16 @@ pub struct Row {
     pub refused: bool,
 }
 impl Row {
+    /// Two people can use the same account on this computer. If it isn't known whose a record
+    /// is, everybody of the account sees it: a warning too many is better than one too few.
     pub fn belongs(&self, r: &Record) -> bool {
-        self.server == r.server && self.account == r.account
+        self.server == r.server
+            && self.account == r.account
+            && (self.user.is_none() || r.user.is_none() || self.user == r.user)
+    }
+    /// Whether it is known that this person sent it.
+    pub fn is_of(&self, r: &Record) -> bool {
+        self.belongs(r) && self.user.is_some() && self.user == r.user
     }
 }
 #[derive(Serialize)]
@@ -42,14 +56,26 @@ pub fn now() -> Result<String, Error> {
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| Error::Unexpected)
 }
+/// What lasts until the app ends.
 #[derive(Default)]
-pub struct Origins(HashMap<(String, AccountId, EnvelopeId), (u32, u64)>);
+pub struct Origins {
+    /// The open document that an envelope was made from.
+    made: HashMap<(String, AccountId, EnvelopeId), (u32, u64)>,
+    /// What the server listed as sent by the person of a connection.
+    listed: HashSet<(IntegrationKeyId, EnvelopeId)>,
+}
 impl Origins {
     fn key(row: &Row) -> (String, AccountId, EnvelopeId) {
         (row.server.as_str().into(), row.account, row.id)
     }
+    pub fn list(&mut self, r: &Record, id: EnvelopeId) {
+        self.listed.insert((r.id, id));
+    }
+    pub fn forget(&mut self, row: &Row) {
+        self.made.remove(&Self::key(row));
+    }
     pub fn mark(&mut self, row: &Row, docs: &Documents) {
-        if let Some(origin) = self.0.remove(&Self::key(row)) {
+        if let Some(origin) = self.made.remove(&Self::key(row)) {
             docs.sent(origin)
         }
     }
@@ -63,7 +89,7 @@ impl List {
         let rows: Vec<Row> = files::read(&path)
             .map_err(|_| Error::SentListUnreadable)?
             .unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         if rows.len() > 1000
             || rows.iter().any(|r| {
                 !seen.insert(Origins::key(r))
@@ -86,6 +112,14 @@ impl List {
             .iter()
             .position(|row| row.belongs(r) && row.id == id)
             .ok_or(Error::NotAllowed)
+    }
+    /// The page can name only what it was told of: what is on this list, or was on the
+    /// server's.
+    pub fn known(&self, r: &Record, id: EnvelopeId, origins: &Origins) -> Result<(), Error> {
+        if origins.listed.contains(&(r.id, id)) {
+            return Ok(());
+        }
+        self.index(r, id).map(drop)
     }
     pub fn prepare(&mut self, r: &Record, anyway: bool) -> Result<(), Error> {
         if self.rows.len() >= 1000 {
@@ -121,6 +155,7 @@ impl List {
             Row {
                 server: r.server.clone(),
                 account: r.account,
+                user: r.user,
                 id,
                 at: now()?,
                 state: Phase::Unknown,
@@ -128,7 +163,7 @@ impl List {
             },
         );
         self.save()?;
-        origins.0.insert(Origins::key(&self.rows[0]), origin);
+        origins.made.insert(Origins::key(&self.rows[0]), origin);
         Ok(())
     }
     pub fn finish(
@@ -182,10 +217,29 @@ pub(super) mod tests {
         other.server = Address::parse("https://other.org").unwrap();
         assert!(l.index(&other, l.rows[0].id).is_err());
         l.prepare(&other, false).unwrap();
+        // Two people with the same account, and a list from before the person was kept.
+        let (mut first, mut second) = (r.clone(), r.clone());
+        (first.user, second.user) = (Some(UserId::new()), Some(UserId::new()));
+        for row in &mut l.rows {
+            row.user = first.user
+        }
+        l.save().unwrap();
+        let mut l = List::load(path.clone()).unwrap();
+        assert_eq!(l.prepare(&first, false), Err(Error::Unsettled));
+        l.prepare(&second, false).unwrap();
+        assert!(l.index(&second, l.rows[0].id).is_err());
+        let mut old = serde_json::to_value(&l.rows).unwrap();
+        for row in old.as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("user").unwrap();
+        }
+        std::fs::write(&path, old.to_string()).unwrap();
+        let mut l = List::load(path.clone()).unwrap();
+        assert_eq!(l.prepare(&second, false), Err(Error::Unsettled));
         while l.rows.len() < 1000 {
             l.rows.push(Row {
                 server: r.server.clone(),
                 account: r.account,
+                user: r.user,
                 id: EnvelopeId::new(),
                 at: now().unwrap(),
                 state: Phase::Draft,

@@ -170,6 +170,7 @@ async fn add_key(
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
         disabled: false,
+        members_only: false,
     })
     .await
     .unwrap();
@@ -1993,6 +1994,42 @@ async fn code_redirect_carries_state() {
 }
 
 #[tokio::test]
+async fn loopback_redirect_takes_any_port() {
+    // RFC 8252 §7.3 (D-0460): a native app listens on any free port, so a
+    // registered loopback address matches on every port, and only there.
+    let e = env().await;
+    let registered = "http://127.0.0.1:47811/callback";
+    let key = add_key(&e, "Desktop app", &[registered], false).await;
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let given = "http://127.0.0.1:50123/callback";
+    let step = password_step(&e, &with(params(key, &[]), "redirect_uri", given)).await;
+    let res = post_consent(&e, &step, "allow").await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let loc = location(&res);
+    let rest = loc
+        .strip_prefix("http://127.0.0.1:50123/callback?code=")
+        .unwrap_or_else(|| panic!("the port the app asked for: {loc}"));
+    let (code, _) = rest.split_once("&state=").unwrap();
+    // The code keeps the address with its port: the exchange must send it.
+    let stored = stored_code(&e, code).await.expect("the code is stored");
+    assert_eq!(stored.redirect_uri, given);
+    // Everything but the port stays exact.
+    for uri in [
+        "http://127.0.0.1:50123/callback/",
+        "http://127.0.0.1:50123/other",
+        "http://[::1]:50123/callback",
+        "http://localhost:50123/callback",
+        "https://127.0.0.1:50123/callback",
+        "http://127.0.0.1.evil.example/callback",
+        "http://127.0.0.1:0/callback",
+    ] {
+        let p = with(params(key, &[]), "redirect_uri", uri);
+        let res = send(&e.app, get_auth(&p, &[])).await;
+        assert_error_page(&res, StatusCode::BAD_REQUEST, uri);
+    }
+}
+
+#[tokio::test]
 async fn deleted_key_between_steps_refused() {
     let e = env().await;
     add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
@@ -3004,4 +3041,133 @@ mod federation {
         assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 400);
         assert_eq!(p.counts(), [1, 0, 0]);
     }
+}
+
+/// Makes `key` one of an account's admin: only for the account's members. The
+/// store has no call for that, so this writes the test's own SQLite file.
+async fn members_only(e: &Env, key: IntegrationKeyId) {
+    let url = format!("sqlite://{}", e._dir.path().join("db.sqlite").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let done = sqlx::query("UPDATE integration_key SET members_only = 1 WHERE id = ?")
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "the key's row");
+    pool.close().await;
+}
+
+async fn join(e: &Env, user: UserId) {
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_membership(&signxline_store::Membership {
+        user_id: user,
+        account_id: e.account,
+        is_default: true,
+        profile: signxline_store::Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Anybody with an account can have a key with an address of theirs. It must
+/// not lead other people of the server there.
+#[tokio::test]
+async fn members_only_key_sends_no_stranger_away() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    members_only(&e, key).await;
+    let p = params(key, &[]);
+    for (what, p) in [
+        ("response type", with(p.clone(), "response_type", "token")),
+        ("scope", with(p.clone(), "scope", "extended")),
+        ("PKCE", with(p.clone(), "code_challenge", "short")),
+        ("state", with(p.clone(), "state", &"x".repeat(2000))),
+    ] {
+        let res = send(&e.app, get_auth(&p, &[])).await;
+        assert_error_page(&res, StatusCode::BAD_REQUEST, what);
+    }
+
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let s = start(&e, &p, &[]).await;
+    let res = login(&e, &s, EMAIL, PASSWORD, &[]).await;
+    // The password was right, so there is a login session, but no way on.
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert!(res.headers.get(header::LOCATION).is_none());
+    assert!(res.body.contains("only for members"));
+}
+
+#[tokio::test]
+async fn members_only_key_serves_members() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    members_only(&e, key).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    join(&e, user.id).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    assert_consent_page(&step.res, "a member");
+    let res = post_consent(&e, &step, "allow").await;
+    code_from(&res, "a member");
+
+    // Somebody who left between the steps.
+    let step = password_step(&e, &with(params(key, &[]), "scope", "impersonation")).await;
+    assert_consent_page(&step.res, "another scope");
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_membership(user.id, e.account).await.unwrap());
+    tx.commit().await.unwrap();
+    for decision in ["allow", "deny"] {
+        let res = post_consent(&e, &step, decision).await;
+        assert_error_page(&res, StatusCode::FORBIDDEN, decision);
+    }
+}
+
+#[tokio::test]
+async fn members_only_key_after_logout() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    members_only(&e, key).await;
+    let user = add_user(&e, EMAIL, None, UserStatus::Active).await;
+    let id = key.to_string();
+    let p = [
+        ("client_id", id.as_str()),
+        ("redirect_uri", REDIRECT),
+        ("response_mode", "logout_redirect"),
+    ];
+    let res = send(&e.app, get_logout("/logout", &p, &[])).await;
+    assert_signed_out(&e, &res, "nobody was signed in");
+    for member in [false, true] {
+        if member {
+            join(&e, user.id).await;
+        }
+        let session = live_session(&e, user.id).await;
+        let cookie = session_cookie(&e, session.expose());
+        let res = send(&e.app, get_logout("/logout", &p, &[cookie.as_str()])).await;
+        if member {
+            let to = format!("{REDIRECT}?error=logout_request");
+            assert_logout_redirect(&e, &res, &to, "a member");
+        } else {
+            assert_signed_out(&e, &res, "a stranger");
+        }
+    }
+    // A member who hasn't entered the code yet.
+    enable_totp(&e, user.id).await;
+    let id = random::token();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_login_session(&LoginSession {
+        session_hash: random::hash(id.expose()),
+        user_id: user.id,
+        created_at: t0(),
+        expires_at: t0() + Duration::hours(1),
+        totp_passed: false,
+        totp_failures: 0,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let cookie = session_cookie(&e, id.expose());
+    let res = send(&e.app, get_logout("/logout", &p, &[cookie.as_str()])).await;
+    assert_signed_out(&e, &res, "before the code");
 }

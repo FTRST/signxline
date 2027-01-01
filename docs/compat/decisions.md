@@ -638,7 +638,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   added to its query (after `?`, or `&` when it has a query already), only
   when `response_mode` is `logout_redirect`, `client_id` names
   an integration key and `redirect_uri` is exactly one of that key's
-  registered URIs. In every other case it shows a plain "signed out" page.
+  registered URIs (a loopback address on any port, D-0460). In every other case it shows a plain "signed out" page.
   The variant that sends the browser on to the sign-in page is not
   offered in sub-project 1.
 - **Rationale:** Documented clients that use `logout_redirect` work, and
@@ -4407,6 +4407,24 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   process, an estimate with several. The counts of `/metrics/accounts` stay those of
   each process.
 
+## D-0368: Keys made by an account's admin
+
+- **Basis:** Our choice. With open sign-up anybody can be the admin of an account.
+- **Decision:** Admins make, list and delete keys of their account in the console. Such a
+  key works only for members of that account, and a token from it opens only that
+  account, also for somebody who belongs to several. `/oauth/userinfo` then names only
+  that one, as the default. Keys that the operator makes work for every user, as before.
+- To the JWT grant a user who isn't a member is unknown: `invalid_grant`, as for an ID
+  that doesn't exist. Otherwise a key's owner could ask who has a user here.
+- Until the server knows that the browser belongs to a member, it doesn't send it to an
+  address of such a key: a wrong authorization request and a logout without a member's session
+  end on a page of the server. RFC 6749 would redirect the first. RFC 9700 (4.11.2) warns of
+  such redirects.
+- Deleting a key also ends the access tokens given out, on the next request, and so does
+  leaving the account for that person. Those of a
+  key that the operator disables still run out by themselves.
+- Admins can't change or delete the operator's keys: other accounts may depend on them.
+
 ## D-0440: Original agreements and the sender's notice
 
 - **Basis:** [Plan 4.4](../superpowers/specs/2026-12-30-signxline-plan-4.4-starter-library-design.md)
@@ -4427,6 +4445,29 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   paper and also fit A4. They leave local rules to the people reviewing
   the agreement. They exclude media permission for children, land sales
   and vehicles that need an official form. The editor will handle selection.
+
+## D-0460: Loopback redirect addresses on any port
+
+- **Basis:** signxline's own choice, after RFC 8252 §7.3 (#166).
+- **Status:** Decided (issue #166, follow-up to Plan 4.6).
+- **Context:** A native app, such as the desktop app of Plan 4.6, receives the
+  code on a loopback address and has to take a port that is free. DocuSign's
+  pages say the redirect address must match a registered one
+  (developers.docusign.com `/platform/auth/public-authcode-get-token`, read
+  2027-01-01). signxline compared addresses byte for byte, so the desktop app
+  tried three fixed ports, and a key needed all three registered.
+- **Decision:** A registered `http://127.0.0.1` or `http://[::1]` address, with
+  or without a port, also matches the same address with any port from 1 to
+  65535 (digits, no leading zero) or with none. Scheme, host, path and query
+  still match byte for byte. `localhost` stays exact (RFC 8252 §8.3), as do
+  `https` and every other host. The rule is the same at the sign-in, the
+  consent, the code and the logout redirect. A code keeps the address the app
+  sent, port included, and an exchange that sends `redirect_uri` must send that
+  one (D-0317).
+- **Rationale:** Every address that matched before still matches, so keys
+  registered with fixed ports go on working. Only a program on the user's own
+  computer can listen on a loopback port, and PKCE, which public keys need,
+  keeps a code caught by another local program from being used.
 
 ## D-0461: Revoking a refresh token
 

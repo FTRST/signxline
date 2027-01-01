@@ -149,6 +149,7 @@ async fn redeem(
         }
     };
 
+    let mut memberships = Vec::new();
     let mut failure = code_mismatch(&code, x);
     if failure.is_none() {
         let active = tx
@@ -157,16 +158,17 @@ async fn redeem(
             .is_some_and(|u| u.status == UserStatus::Active);
         let key = tx.get_integration_key(client).await?;
         let key = key.filter(|k| !k.disabled);
-        failure = if !active {
-            Some("user not active")
-        } else if key.is_none() {
-            Some("integration key gone")
-        } else if !key
-            .is_some_and(|k| crate::refresh_grant::scopes_allowed(&code.scopes, &k.allowed_scopes))
-        {
-            Some("scope no longer allowed for the integration key")
-        } else {
-            None
+        failure = match &key {
+            _ if !active => Some("user not active"),
+            None => Some("integration key gone"),
+            Some(k) if !crate::refresh_grant::scopes_allowed(&code.scopes, &k.allowed_scopes) => {
+                Some("scope no longer allowed for the integration key")
+            }
+            Some(k) => {
+                let all = tx.memberships_for_user(code.user_id).await?;
+                memberships = crate::reach::within(k, all);
+                (k.members_only && memberships.is_empty()).then_some(crate::reach::NOT_A_MEMBER)
+            }
         };
     }
     if let Some(reason) = failure {
@@ -175,7 +177,6 @@ async fn redeem(
         return Ok(Err(refused(client, OAuthError::InvalidGrant, reason)));
     }
 
-    let memberships = tx.memberships_for_user(code.user_id).await?;
     tx.insert_refresh_token(&RefreshToken {
         token_hash: random::hash(x.refresh.expose()),
         family_id: code.refresh_family_id,

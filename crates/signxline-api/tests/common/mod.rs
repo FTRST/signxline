@@ -459,8 +459,8 @@ impl Env {
     /// A token for `user` with `scopes`, naming `account`, issued now and
     /// valid for an hour, signed by the live key as the server signs one.
     pub async fn token(&self, user: &User, account: AccountId, scopes: &[&str]) -> String {
-        self.token_for(user, account, scopes, IntegrationKeyId::new())
-            .await
+        let key = self.integration_key().await;
+        self.token_for(user, account, scopes, key).await
     }
 
     /// A new integration key of account A.
@@ -475,6 +475,7 @@ impl Env {
             allowed_scopes: vec!["signature".into()],
             created_at: self.clock.now(),
             disabled: false,
+            members_only: false,
         })
         .await
         .unwrap();
@@ -2064,6 +2065,9 @@ fault_tx! {
     accept_totp_step(user: UserId, step: u64) -> Result<bool, StoreError>;
     insert_integration_key(key: &IntegrationKey) -> Result<(), StoreError>;
     get_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
+    public_integration_keys(account: AccountId) -> Result<Vec<IntegrationKey>, StoreError>;
+    account_integration_keys(account: AccountId) -> Result<Vec<IntegrationKey>, StoreError>;
+    client_secrets(key: IntegrationKeyId) -> Result<Vec<(uuid::Uuid, OffsetDateTime)>, StoreError>;
     hold_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
     delete_integration_key(id: IntegrationKeyId) -> Result<bool, StoreError>;
     set_integration_key_disabled(id: IntegrationKeyId, disabled: bool) -> Result<bool, StoreError>;
