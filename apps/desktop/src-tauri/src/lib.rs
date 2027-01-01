@@ -213,6 +213,7 @@ pub fn configure<R: Runtime>(
             server::commands::cancel_send,
             server::commands::cancel_download,
             server::commands::check_send,
+            server::commands::forget_send,
             server::commands::send_draft,
             server::commands::new_sent_list,
             server::commands::sent,

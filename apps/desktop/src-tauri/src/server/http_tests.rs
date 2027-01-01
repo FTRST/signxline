@@ -90,7 +90,7 @@ async fn userinfo(server: &TcpListener, ids: &[AccountId]) {
     reply(
         s,
         200,
-        &serde_json::json!({"accounts":accounts,"name":"person","email":"private@example.org"})
+        &serde_json::json!({"accounts":accounts,"name":"person","email":"private@example.org","sub":UserId::new()})
             .to_string(),
     )
     .await;
@@ -192,12 +192,23 @@ async fn login_account_choice_restart_and_disconnect() {
         }
     }
     drop(c);
+    // A file from before the user was kept gets it from the server.
+    let path = dir.path().join("connection.json");
+    let file = || {
+        let text = std::fs::read_to_string(&path).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let mut old = file();
+    assert!(old["user"].is_string());
+    old.as_object_mut().unwrap().remove("user");
+    std::fs::write(&path, old.to_string()).unwrap();
     let c = app(&dir, store.clone());
     let flow = async {
         rotate(&server).await;
         userinfo(&server, &ids).await;
     };
     let target = tokio::join!(c.target(), flow).0.unwrap();
+    assert!(file()["user"].is_string());
     assert_eq!(target.account, ids[1]);
     assert_eq!(target.rest.as_str(), format!("{}/", origin(&server)));
     assert!(c.disconnect().await.unwrap().current.is_none());
@@ -527,9 +538,12 @@ async fn send_restart_retry_and_download() {
         assert!(req.starts_with(&format!("GET {root}/{id} ")));
         reply(s, 200, &check("created")).await;
     };
+    // As if the connection was from before the user was kept.
+    let user = op.r.user.take();
     let outcome = tokio::join!(op.upload("{}".into(), &stop, (1, 1)), flow)
         .0
         .unwrap();
+    assert!(user.is_some() && op.list.rows[0].user == user);
     assert!(outcome.state == Phase::Unknown);
     op.list = List::load(path.clone()).unwrap();
     for code in [400, 503] {
@@ -549,6 +563,53 @@ async fn send_restart_retry_and_download() {
         let result = tokio::join!(op.retry(id, true), flow).0.unwrap();
         assert!(result.state == Phase::Unknown);
     }
+    // While the server has it, it stays on the list. One in the recycle bin, or that the server
+    // doesn't know, can be taken off. No answer changes nothing.
+    let mut deleted: serde_json::Value = serde_json::from_str(&check("created")).unwrap();
+    deleted["deletedDateTime"] = json!("2027-01-01T00:00:00Z");
+    for (code, body, gone) in [
+        (
+            200,
+            format!(r#"{{"envelopes":[{}]}}"#, check("created")),
+            false,
+        ),
+        (503, String::new(), false),
+        (200, json!({"envelopes":[deleted]}).to_string(), true),
+        (200, r#"{"envelopes":[]}"#.to_owned(), true),
+    ] {
+        let flow = async {
+            let (s, req) = receive(&server).await;
+            assert!(req.starts_with(&format!("GET {root}?envelope_ids={id} ")));
+            reply(s, code, &body).await;
+        };
+        let result = tokio::join!(op.forget(id), flow).0;
+        assert_eq!(result.is_ok(), gone, "{code} {body}");
+        let saved = List::load(path.clone()).unwrap();
+        assert_eq!(saved.rows.len(), usize::from(!gone));
+        if gone {
+            assert_eq!(op.forget(id).await, Err(Error::NotAllowed));
+            op.list.prepare(&op.r, false).unwrap();
+            op.list.add(&op.r, id, (1, 1), op.origins).unwrap();
+        }
+    }
+    // Without a user, it can be somebody else's, whose envelopes the server hides.
+    let user = op.list.rows[0].user.take();
+    assert!(user.is_some());
+    let flow = async {
+        let (s, _) = receive(&server).await;
+        reply(s, 200, r#"{"envelopes":[]}"#).await;
+    };
+    assert_eq!(tokio::join!(op.forget(id), flow).0, Err(Error::NotAllowed));
+    op.list.rows[0].user = user;
+    // One that was sent is void in the recycle bin.
+    deleted["status"] = json!("voided");
+    let flow = async {
+        let (s, _) = receive(&server).await;
+        reply(s, 200, &json!({"envelopes":[deleted]}).to_string()).await;
+    };
+    assert_eq!(tokio::join!(op.forget(id), flow).0, Err(Error::StillThere));
+    assert!(List::load(path.clone()).unwrap().rows[0].state == Phase::Sent);
+    op.list.rows[0].state = Phase::Unknown;
     let flow = async {
         let (s, req) = receive(&server).await;
         assert!(req.starts_with(&format!("GET {root}?envelope_ids={id} ")));
@@ -577,6 +638,7 @@ async fn send_restart_retry_and_download() {
         (&json!(1), &json!(false))
     );
     assert!(List::load(path).unwrap().rows[0].state == Phase::Sent);
+    assert_eq!(op.forget(id).await, Err(Error::AlreadySent));
 
     // One that answers for the sender. Its list has what this computer doesn't know.
     let other = EnvelopeId::new();

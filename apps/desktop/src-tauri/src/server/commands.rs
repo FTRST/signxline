@@ -352,6 +352,24 @@ pub(crate) async fn check_send<R: Runtime>(
 }
 
 #[tauri::command]
+pub(crate) async fn forget_send<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), Error> {
+    async {
+        let s = app.state::<Server>();
+        let c = s.connection.as_ref().ok_or(Error::File)?;
+        let docs = app.state::<Documents>();
+        let mut origins = s.lock()?;
+        let guard = c.begin_send().await?;
+        let mut op = session(c, &mut origins, &docs).await?;
+        if op.r.id != guard.0 {
+            return Err(Error::LoggedOut);
+        }
+        op.forget(uuid(&id)?).await
+    }
+    .await
+    .inspect_err(|e| client::report("forget_send", e))
+}
+
+#[tauri::command]
 pub(crate) async fn send_draft<R: Runtime>(
     app: AppHandle<R>,
     id: String,

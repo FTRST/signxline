@@ -445,6 +445,7 @@ impl TestApp {
             | "cancel_send"
             | "cancel_download"
             | "check_send"
+            | "forget_send"
             | "send_draft"
             | "new_sent_list"
             | "sent"
@@ -496,7 +497,8 @@ fn call(
 fn args(command: &str) -> Value {
     match command {
         "connect" => json!({"server":"invalid","key":"invalid"}),
-        "choose_account" | "check_send" | "send_draft" | "envelope" | "download" => {
+        "choose_account" | "check_send" | "forget_send" | "send_draft" | "envelope"
+        | "download" => {
             json!({"id":"../invalid"})
         }
         "sent" => json!({"start":0}),
@@ -1260,7 +1262,13 @@ fn server_commands_keep_the_login_private_and_limit_ids() {
         *app.opened.lock().unwrap(),
         ["https://example.org/console/"]
     );
-    for command in ["envelope", "download", "check_send", "send_draft"] {
+    for command in [
+        "envelope",
+        "download",
+        "check_send",
+        "forget_send",
+        "send_draft",
+    ] {
         for bad in ["../other", id] {
             assert_eq!(
                 app.call(command, json!({"id":bad})),

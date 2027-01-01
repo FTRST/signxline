@@ -7,8 +7,8 @@ use super::{
 use crate::document::Documents;
 use reqwest::Method;
 use serde::{Deserialize, de::DeserializeOwned};
-use signxline_core::{EnvelopeId, UserId};
-use std::collections::HashMap;
+use signxline_core::EnvelopeId;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::Notify;
 
 /// The most on a page of the list, and in one question about envelopes.
@@ -240,6 +240,13 @@ impl Session<'_> {
         if created.status != Status::Created {
             return Err(Error::Unexpected);
         }
+        // The server may have said only now who this is.
+        if self.r.user.is_none()
+            && let Some(now) = self.c.state().await?.current
+            && now.id == self.r.id
+        {
+            self.r.user = now.user
+        }
         self.list.add(&self.r, created.id, origin, self.origins)?;
         self.put(0, true).await
     }
@@ -375,17 +382,18 @@ impl Session<'_> {
         pdf(a)
     }
     /// Asks for `ids`, which are on the list of this computer. Returns whether a record
-    /// of the list changed.
+    /// of the list changed, and which of them the server has, also in the recycle bin.
     async fn read(
         &mut self,
         ids: &[EnvelopeId],
         answers: &mut HashMap<EnvelopeId, Summary>,
-    ) -> Result<bool, Error> {
+    ) -> Result<(bool, HashSet<EnvelopeId>), Error> {
         #[derive(Deserialize)]
         struct Batch {
             envelopes: Vec<Envelope>,
         }
         let mut changed = false;
+        let mut found = HashSet::new();
         for chunk in ids.chunks(PAGE) {
             let filter = chunk
                 .iter()
@@ -399,7 +407,9 @@ impl Session<'_> {
                 if !chunk.contains(&e.envelope_id) {
                     return Err(Error::Unexpected);
                 }
-                if e.available() {
+                // The server voids what was sent when it goes to the recycle bin, and leaves a
+                // draft a draft. So the status still tells whether it was sent.
+                if e.available() || e.status != Status::Created {
                     let i = self.list.index(&self.r, e.envelope_id)?;
                     let row = &mut self.list.rows[i];
                     let resolved = decide(row.state == Phase::Draft || row.refused, Some(e.status));
@@ -410,11 +420,38 @@ impl Session<'_> {
                         }
                         changed = true;
                     }
+                }
+                found.insert(e.envelope_id);
+                if e.available() {
                     answers.insert(e.envelope_id, e.into());
                 }
             }
         }
-        Ok(changed)
+        Ok((changed, found))
+    }
+    /// Takes a record off the list whose outcome nobody can learn any more, because the server
+    /// doesn't have the envelope, or has it in the recycle bin.
+    pub async fn forget(&mut self, id: EnvelopeId) -> Result<(), Error> {
+        let i = self.list.index(&self.r, id)?;
+        if self.list.rows[i].state == Phase::Sent {
+            return Err(Error::AlreadySent);
+        }
+        let mut answers = HashMap::new();
+        let (changed, found) = self.read(&[id], &mut answers).await?;
+        if changed {
+            self.list.save()?
+        }
+        if answers.contains_key(&id) || self.list.rows[i].state == Phase::Sent {
+            return Err(Error::StillThere);
+        }
+        // The server hides what somebody else sent. They still need the warning.
+        if !found.contains(&id) && !self.list.rows[i].is_of(&self.r) {
+            return Err(Error::NotAllowed);
+        }
+        let row = self.list.rows.remove(i);
+        self.list.save()?;
+        self.origins.forget(&row);
+        Ok(())
     }
     /// What this person sent, from any program, newest first. `None` if the server can't
     /// tell.
@@ -446,7 +483,7 @@ impl Session<'_> {
         let mut answers = HashMap::new();
         // Resolve unsettled records first, since they may enter this page.
         let unsettled = of(&self.list, &self.r, false);
-        if self.read(&unsettled, &mut answers).await? {
+        if self.read(&unsettled, &mut answers).await?.0 {
             self.list.save()?
         }
         let Some(listed) = self.everywhere(start).await? else {

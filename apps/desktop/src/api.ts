@@ -452,6 +452,8 @@ export const sendDocument = (document: number, revision: number, anyway: boolean
   invoke<SendOutcome>("send_document", { document, revision, anyway });
 export const cancelSend = () => invoke<void>("cancel_send");
 export const checkSend = (id: string) => invoke<SendOutcome>("check_send", { id });
+// Only what the server doesn’t have any more. Throws `stillThere` if it does.
+export const forgetSend = (id: string) => invoke<void>("forget_send", { id });
 export const sendDraft = (id: string) => invoke<SendOutcome>("send_draft", { id });
 
 export const sentPage = (start: number) => invoke<SentPage>("sent", { start });

@@ -19,7 +19,7 @@ const stateOf = (item: SentItem) => (confirmed.has(item.id) ? "sent" : item.stat
 // A reading from before the send still has a draft.
 const sentText = (status: EnvelopeStatus) =>
   status === "created" ? s.state.sent : s.status[status];
-async function read(start = page.value?.start ?? 0, check?: string) {
+async function read(start = page.value?.start ?? 0, check?: string, forget?: string) {
   if (busy.value) return;
   busy.value = true;
   error.value = "";
@@ -30,6 +30,15 @@ async function read(start = page.value?.start ?? 0, check?: string) {
       result = await api.checkSend(check);
       note.value = check + " " + outcome(result);
       if (result.state === "sent") confirmed.add(check);
+      emit("settled");
+    }
+    if (forget) {
+      await api.forgetSend(forget);
+      note.value = forget + " " + s.forgotten;
+      if (page.value) {
+        const unsettled = page.value.unsettled.filter((item) => item.id !== forget);
+        page.value = { ...page.value, unsettled };
+      }
       emit("settled");
     }
     if (reset.value) {
@@ -100,7 +109,10 @@ onMounted(() => read());
             <template v-if="stateOf(item) !== 'sent'">
               <p>{{ s.state[item.state] }}</p>
               <button @click="read(page.start, item.id)">{{ s.check }}</button>
-              <button @click="selected = item.id">{{ s.draft }}</button>
+              <button v-if="item.envelope" @click="selected = item.id">{{ s.draft }}</button>
+              <button v-else @click="read(page.start, undefined, item.id)">
+                {{ s.forgetOne }}
+              </button>
             </template>
             <p v-if="stateOf(item) === 'sent' && item.envelope?.sent">
               {{ s.time }} {{ when(item.envelope.sent) }}
