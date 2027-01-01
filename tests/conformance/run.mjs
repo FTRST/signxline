@@ -163,7 +163,17 @@ async function prepare(languages) {
     if (name === "zeroauthy" && !languages.includes("node")) continue;
     if (!(await imageId(image))) {
       console.log(`${name}: fetching the image`);
-      await run("docker", ["pull", image], { timeout: 1_800_000 });
+      // A registry fails now and then.
+      for (const wait of [10_000, 30_000, undefined]) {
+        try {
+          await run("docker", ["pull", image], { timeout: 1_800_000 });
+          break;
+        } catch (error) {
+          if (!wait) throw error;
+          console.log(`${name}: ${error.message}. Trying again.`);
+          await new Promise(resolve => setTimeout(resolve, wait));
+        }
+      }
     }
   }
   if (languages.some(language => LANGUAGES.includes(language))) await prepareValidators();

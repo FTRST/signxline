@@ -154,7 +154,8 @@ async fn first_list() {
     let refused = send(&app, "/oauth/login", other, Some(&crossed), None).await;
     assert!(refused.status().is_client_error());
     assert!(!refused.headers().contains_key("set-cookie"));
-    assert_eq!(counts(&e).await, (2, 0, 0));
+    // The two are the integration keys of the tokens above.
+    assert_eq!(counts(&e).await, (2, 0, 2));
     let mut tx = e.store.begin().await.unwrap();
     for (page, binding) in [(&html, pre), (&second, other)] {
         assert!(
@@ -170,7 +171,7 @@ async fn first_list() {
     tx.rollback().await.unwrap();
     for replay in [false, true] {
         let r = send(&app, "/oauth/login", pre, Some(&form), None).await;
-        assert_eq!(counts(&e).await, (1, 1, 0));
+        assert_eq!(counts(&e).await, (1, 1, 2));
         if replay {
             assert!(r.status().is_client_error());
             assert!(!r.headers().contains_key("set-cookie"));
