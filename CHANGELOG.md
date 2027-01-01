@@ -14,6 +14,10 @@ The desktop app has versions and releases of its own.
 - In the console, admins can manage brands and senders can choose a draft’s brand.
 - A bulk list can name a signing group in place of a person.
 - Each copy of a bulk list can ask for a phone check with its own number.
+- The API's envelope list can be limited to one sender (`user_id`, `user_filter=sender`,
+  or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
+  refused; before, all of these were ignored.
+- The API and webhooks give the reason of a recipient who declined (`declinedReason`).
 
 ### Fixed
 
