@@ -34,6 +34,17 @@ pub(crate) struct Line {
     pub height: f32,
     pub baseline: f32,
     pub pieces: Vec<Piece>,
+    /// A line that is one picture (#116): no pieces, its height the
+    /// picture's, its baseline the picture's bottom.
+    pub picture: Option<LinePicture>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct LinePicture {
+    /// Its place in the layout's pictures.
+    pub index: usize,
+    pub width: f32,
+    /// No `alt`: drawn as an artifact.
+    pub decorative: bool,
 }
 #[derive(Clone)]
 pub(crate) struct Piece {
@@ -471,6 +482,7 @@ fn finish(
         height: baseline + below,
         baseline,
         pieces,
+        picture: None,
     }))
 }
 

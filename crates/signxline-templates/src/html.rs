@@ -216,6 +216,24 @@ fn html_blocks(out: &mut String, f: &Filled, blocks: &[FilledBlock]) -> Result<(
                 out.push_str("<hr>");
                 continue;
             }
+            Image { attrs } => {
+                out.push_str("<img alt=\"");
+                if let Some(alt) = &attrs.alt {
+                    escape(out, alt);
+                }
+                let _ = write!(
+                    out,
+                    "\" width=\"{}\" height=\"{}\" src=\"data:{};base64,",
+                    attrs.width,
+                    attrs.height,
+                    attrs.format.content_type()
+                );
+                // Base64 is letters, digits, `+`, `/` and `=`; escaped all
+                // the same, since the stored document is read back.
+                escape(out, &attrs.data);
+                out.push_str("\">");
+                continue;
+            }
         };
         if tag != "ol" {
             open(out, tag, None);
@@ -271,13 +289,18 @@ fn html_inlines(out: &mut String, f: &Filled, inlines: &[FilledInline]) {
 /// (`{"field": <ID>}` for one of the signer's fields). `None` when `field`
 /// gives no node for a spot or the document is malformed: the caller then
 /// shows the document's pages.
+///
+/// A picture is `{"type": "image", "ref": <n>, ...}`: `n` counts the
+/// pictures of the document from 0 in the order they are written, the number
+/// the signing app fetches it by.
 pub fn reflow_tree(filled: &Filled, field: impl Fn(&Spot) -> Option<Value>) -> Option<Value> {
-    tree_blocks(&filled.body, &field).map(Value::Array)
+    tree_blocks(&filled.body, &field, &mut 0).map(Value::Array)
 }
 
 fn tree_blocks(
     blocks: &[FilledBlock],
     field: &impl Fn(&Spot) -> Option<Value>,
+    pictures: &mut usize,
 ) -> Option<Vec<Value>> {
     use Block::*;
     let mut out = vec![];
@@ -328,16 +351,24 @@ fn tree_blocks(
                 (kind, Some(content))
             }
             KeepTogether { content } => {
-                out.extend(tree_blocks(content, field)?);
+                out.extend(tree_blocks(content, field, pictures)?);
                 continue;
             }
             PageBreak => continue,
             HorizontalRule => ("horizontalRule", None),
+            Image { attrs } => {
+                node.insert("ref".into(), (*pictures).into());
+                *pictures += 1;
+                node.insert("width".into(), attrs.width.into());
+                node.insert("height".into(), attrs.height.into());
+                node.insert("alt".into(), attrs.alt.clone().unwrap_or_default().into());
+                ("image", None)
+            }
         };
         if let Some(children) = children {
             node.insert(
                 "content".into(),
-                Value::Array(tree_blocks(children, field)?),
+                Value::Array(tree_blocks(children, field, pictures)?),
             );
         }
         node.insert("type".into(), kind.into());

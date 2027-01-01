@@ -1388,3 +1388,263 @@ fn a_row_covered_from_above_is_kept() {
     let fonts = signxline_fonts::Fonts::load(None).unwrap();
     render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
 }
+
+/// A `data:` URL of a `w` × `h` PNG.
+fn png_url(w: u32, h: u32) -> String {
+    use base64::Engine;
+    let image =
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([9, 99, 199])));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    )
+}
+
+fn figure(doc: &HtmlDocument) -> Vec<Figure> {
+    fn walk(blocks: &[FilledBlock], out: &mut Vec<Figure>) {
+        for b in blocks {
+            match b {
+                Block::Image { attrs } => out.push(attrs.clone()),
+                Block::BulletList { content }
+                | Block::OrderedList { content, .. }
+                | Block::ListItem { content }
+                | Block::Table { content }
+                | Block::TableRow { content }
+                | Block::TableCell { content, .. }
+                | Block::TableHeader { content, .. }
+                | Block::KeepTogether { content } => walk(content, out),
+                _ => (),
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(&doc.filled.body, &mut out);
+    out
+}
+
+#[test]
+fn pictures_are_blocks_of_their_own() {
+    let src = png_url(30, 20);
+    // In a paragraph, a picture ends the text before it and starts a block.
+    let doc = read(&format!(
+        "<p>Before <img src=\"{src}\" alt=\" Our logo \"> after</p>"
+    ))
+    .unwrap();
+    assert!(doc.filled.has_pictures());
+    let out = html(&doc.filled).unwrap();
+    assert!(
+        out.starts_with("<div lang=\"en\"><p>Before</p><img alt=\"Our logo\" width=\"30\" height=\"20\" src=\"data:image/png;base64,"),
+        "{out}"
+    );
+    assert!(out.ends_with("\"><p>after</p></div>"), "{out}");
+    let f = &figure(&doc)[0];
+    assert_eq!(
+        (f.format, f.pixel_width, f.pixel_height, f.alt.as_deref()),
+        (PictureFormat::Png, 30, 20, Some("Our logo"))
+    );
+    // The ratio is kept from one of width and height.
+    let doc = read(&format!("<p><img src=\"{src}\" width=\"90\"></p>")).unwrap();
+    assert_eq!((figure(&doc)[0].width, figure(&doc)[0].height), (90, 60));
+    let doc = read(&format!("<p><img src=\"{src}\" height=\"10\"></p>")).unwrap();
+    assert_eq!((figure(&doc)[0].width, figure(&doc)[0].height), (15, 10));
+    let doc = read(&format!(
+        "<p><img src=\"{src}\" width=\"5\" height=\"50\"></p>"
+    ))
+    .unwrap();
+    assert_eq!((figure(&doc)[0].width, figure(&doc)[0].height), (5, 50));
+    // Kept from the ratio past 10000, both shrink together.
+    let tall = png_url(1, 400);
+    let doc = read(&format!("<p><img src=\"{tall}\" width=\"100\"></p>")).unwrap();
+    assert_eq!(
+        (figure(&doc)[0].width, figure(&doc)[0].height),
+        (25, 10_000)
+    );
+    // Without alt, or with a blank one, it only decorates.
+    let doc = read(&format!("<p><img src=\"{src}\" alt=\"  \"></p>")).unwrap();
+    assert_eq!(figure(&doc)[0].alt, None);
+    assert!(html(&doc.filled).unwrap().contains("<img alt=\"\" width"));
+    // In a list item and a table cell, and alone in an element
+    // removeEmptyTags names.
+    let doc = read(&format!(
+        "<ul><li><img src=\"{src}\">x</li></ul><table><tr><td><img src=\"{src}\"></td></tr></table>"
+    ))
+    .unwrap();
+    assert_eq!(figure(&doc).len(), 2);
+    let doc = read_html(
+        &format!("<p>a</p><div><img src=\"{src}\"></div>"),
+        &HtmlSettings {
+            remove_empty_tags: vec!["div".into()],
+            ..settings()
+        },
+        &[signer("1", "Signer")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(figure(&doc).len(), 1);
+    // Without pictures, nothing changes.
+    assert!(!read("<p>a</p>").unwrap().filled.has_pictures());
+    // The signing app's tree numbers them in order.
+    let doc = read(&format!(
+        "<p><img src=\"{src}\" alt=\"A\"></p><ul><li><img src=\"{src}\" width=\"6\"></li></ul>"
+    ))
+    .unwrap();
+    let tree = reflow_tree(&doc.filled, |_| None).unwrap();
+    assert_eq!(
+        tree[0],
+        serde_json::json!({"type": "image", "ref": 0, "width": 30, "height": 20, "alt": "A"})
+    );
+    assert_eq!(
+        tree[1]["content"][0]["content"][0],
+        serde_json::json!({"type": "image", "ref": 1, "width": 6, "height": 4, "alt": ""})
+    );
+}
+
+#[test]
+fn pictures_refused_by_name() {
+    let src = png_url(4, 4);
+    refused("<p><img></p>", "<img> needs a src");
+    refused(
+        "<p><img src=\"https://example.com/a.png\"></p>",
+        "must be a data: URL of a PNG, JPEG or GIF",
+    );
+    refused(
+        "<p><img src=\"data:image/png;base64,%%\"></p>",
+        "isn't valid base64",
+    );
+    refused(
+        &format!(
+            "<p><img src=\"{}\"></p>",
+            src.replace("image/png", "image/jpeg")
+        ),
+        "can't be read as the format",
+    );
+    for bad in ["0", "10001", "1.5", "+4", "12px", ""] {
+        refused(
+            &format!("<p><img src=\"{src}\" width=\"{bad}\"></p>"),
+            "The attribute width of <img> must be a whole number",
+        );
+        refused(
+            &format!("<p><img src=\"{src}\" height=\"{bad}\"></p>"),
+            "The attribute height of <img> must be a whole number",
+        );
+    }
+    refused(
+        &format!("<p><img src=\"{src}\" alt=\"{}\"></p>", "a".repeat(201)),
+        "at most 200 characters",
+    );
+    refused(
+        &format!("<p><img src=\"{src}\" alt=\"a\u{202e}b\"></p>"),
+        "without control or direction characters",
+    );
+    for style in [
+        "width: 10px",
+        "MAX-WIDTH:100%",
+        "transform: scale(2)",
+        "object-fit: cover",
+    ] {
+        refused(
+            &format!("<p><img src=\"{src}\" style=\"{style}\"></p>"),
+            "of <img> isn't read: size it with its width and height attributes",
+        );
+    }
+    refused(
+        &format!("<h1>T <img src=\"{src}\"></h1>"),
+        "<img> can't be inside a heading",
+    );
+    refused(
+        &format!("<p><img src=\"{src}\" data-ds-type=\"text\"></p>"),
+        "A field can't be on <img>",
+    );
+    for t in ["map", "picture"] {
+        refused(
+            &format!("<p>a<{t}>x</{t}></p>"),
+            "use <img> with a data: URL",
+        );
+    }
+    // 100 pictures are read; the 101st is a limit.
+    let many = format!("<p><img src=\"{src}\"></p>").repeat(100);
+    assert_eq!(figure(&read(&many).unwrap()).len(), 100);
+    let p = problems(read(&format!("{many}<p><img src=\"{src}\"></p>")));
+    assert!(
+        p.contains("/html[1]/body[1]/p[101]/img[1] limit The source has more than 100 images."),
+        "{p}"
+    );
+    // A picture too large is a limit found from its header.
+    refused(
+        &format!("<p><img src=\"{}\"></p>", png_url(4097, 1)),
+        "larger than 4096 pixels a side",
+    );
+}
+
+#[test]
+fn pictures_lay_out() {
+    let src = png_url(30, 20);
+    let doc = read(&format!(
+        "<p>a</p><p><img src=\"{src}\" alt=\"Logo\"></p><ul><li><img src=\"{src}\"></li></ul>\
+         <table><tr><td>x <img src=\"{src}\"> y</td><td>z</td></tr></table>"
+    ))
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+/// The spot below a picture, the PDF's Figure tags' alt texts, and for each
+/// picture drawn on page 1 whether it is drawn as an artifact.
+fn below_picture(attrs: &str) -> (PlacedSpot, Vec<String>, Vec<bool>) {
+    let src = png_url(40, 30);
+    let doc = read(&format!(
+        "<p><img src=\"{src}\" {attrs}></p><p><input data-ds-type=\"text\" name=\"t\"></p>"
+    ))
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    let pdf = lopdf::Document::load_mem(&r.pdf).unwrap();
+    let alts = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter(|d| d.get(b"S").ok().and_then(|s| s.as_name().ok()) == Some(b"Figure"))
+        .map(|d| {
+            let alt = d.get(b"Alt").unwrap().as_str().unwrap();
+            String::from_utf8_lossy(alt).into_owned()
+        })
+        .collect();
+    let page = *pdf.get_pages().get(&1).unwrap();
+    let content = lopdf::content::Content::decode(&pdf.get_page_content(page)).unwrap();
+    let (mut open, mut drawn) = (vec![], vec![]);
+    for op in content.operations {
+        match op.operator.as_str() {
+            "BDC" | "BMC" => open.push(op.operands[0].as_name().unwrap().to_vec()),
+            "EMC" => {
+                open.pop();
+            }
+            "Do" => drawn.push(open.last().map(Vec::as_slice) == Some(b"Artifact")),
+            _ => (),
+        }
+    }
+    (r.spots.into_iter().next().unwrap(), alts, drawn)
+}
+
+#[test]
+fn pictures_are_drawn_at_their_size_or_smaller() {
+    // Letter, one-inch margins: a column 468 points wide, 648 high.
+    let (spot, alts, drawn) = below_picture("width=\"400\" height=\"300\" alt=\"Logo\"");
+    assert_eq!(spot.page, 1);
+    assert!((372..402).contains(&spot.y), "{spot:?}");
+    assert_eq!(alts, vec!["Logo".to_owned()]);
+    assert_eq!(drawn, vec![false], "a Figure's content");
+    // Wider than the column: 468 × 234.
+    let (spot, _, _) = below_picture("width=\"2000\" height=\"1000\"");
+    assert!((306..336).contains(&spot.y), "{spot:?}");
+    // Taller than a page: 324 × 648, and the text goes on the next page.
+    let (spot, _, _) = below_picture("width=\"1000\" height=\"2000\"");
+    assert_eq!(spot.page, 2);
+    assert!(spot.y < 110, "{spot:?}");
+    // Without alt, a picture is no Figure: it only decorates.
+    let (_, alts, drawn) = below_picture("");
+    assert!(alts.is_empty());
+    assert_eq!(drawn, vec![true], "drawn as an artifact");
+}

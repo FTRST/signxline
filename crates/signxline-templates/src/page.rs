@@ -1,6 +1,6 @@
 use crate::{
     RenderError::Invalid,
-    line::{Line, Style, lines},
+    line::{Line, LinePicture, Style, lines},
     *,
 };
 use krilla::tagging::{ListNumbering, TableHeaderScope, Tag, TagGroup};
@@ -22,6 +22,8 @@ pub(crate) struct Layout<'a> {
     pub h: f32,
     pub margin: f32,
     pub style: Style,
+    /// The pictures, in the order they are laid out (#116).
+    pub pictures: Vec<krilla::image::Image>,
     /// Lines that are still allowed: 500 pages of the smallest ones, in twelve
     /// columns. More can't fit, and would only take memory.
     lines: usize,
@@ -82,6 +84,13 @@ impl Band {
             .iter()
             .any(|r| r.line.pieces.iter().any(|p| p.spot.is_some()))
     }
+}
+/// A picture's size on the page: the size asked for, made smaller, keeping
+/// its ratio, to fit `width` and `height`.
+pub(crate) fn fit(f: &Figure, width: f32, height: f32) -> (f32, f32) {
+    let (w, h) = (f.width as f32, f.height as f32);
+    let scale = (width / w).min(height / h).min(1.);
+    (w * scale, h * scale)
 }
 fn number(mut n: usize, style: &str) -> Result<String> {
     if n == 0 {
@@ -147,6 +156,8 @@ fn check(body: &[FilledBlock], roles: &[Role]) -> Result<()> {
     let mut blocks = 20_000usize;
     let mut bytes = 2 * 1024 * 1024usize;
     let mut inlines = 100_000usize;
+    let mut pictures = picture::MAX_PICTURES;
+    let mut kept = picture::MAX_KEPT.div_ceil(3) * 4;
     let mut stack = vec![(body, 1)];
     while let Some((children, depth)) = stack.pop() {
         if depth > 32 {
@@ -188,6 +199,21 @@ fn check(body: &[FilledBlock], roles: &[Role]) -> Result<()> {
                 | TableCell { content, .. }
                 | TableHeader { content, .. } => stack.push((content, depth + 1)),
                 PageBreak | HorizontalRule => (),
+                Image { attrs } => {
+                    pictures = pictures.checked_sub(1).ok_or(Invalid)?;
+                    kept = kept.checked_sub(attrs.data.len()).ok_or(Invalid)?;
+                    let side = 1..=picture::MAX_SIDE;
+                    if !side.contains(&attrs.pixel_width)
+                        || !side.contains(&attrs.pixel_height)
+                        || !(1..=10_000).contains(&attrs.width)
+                        || !(1..=10_000).contains(&attrs.height)
+                        || attrs.alt.as_ref().is_some_and(|s| {
+                            s.is_empty() || s.chars().count() > 200 || !parse::safe(s, false)
+                        })
+                    {
+                        return Err(Invalid);
+                    }
+                }
             }
         }
     }
@@ -234,6 +260,7 @@ impl<'a> Layout<'a> {
             h,
             margin,
             style,
+            pictures: vec![],
             lines: 500 * 72 * 12,
         };
         let area = Area {
@@ -364,7 +391,7 @@ impl<'a> Layout<'a> {
                         let ListItem { content } = item else {
                             return Err(Invalid);
                         };
-                        if !matches!(content.first(), Some(Paragraph { .. })) {
+                        if !matches!(content.first(), Some(Paragraph { .. } | Image { .. })) {
                             return Err(Invalid);
                         }
                         let li = self.node(list, TagGroup::new(Tag::LI));
@@ -427,6 +454,47 @@ impl<'a> Layout<'a> {
                 Table { content } if !a.cell && a.depth == 0 => {
                     let table = self.node(parent, TagGroup::new(Tag::Table));
                     self.table(content, a, table, &mut out)?;
+                }
+                Image { attrs } => {
+                    let (width, height) = fit(attrs, a.width, self.h - 2. * self.margin);
+                    let tag = match &attrs.alt {
+                        Some(alt) => {
+                            self.node(parent, TagGroup::new(Tag::Figure(Some(alt.clone()))))
+                        }
+                        None => parent,
+                    };
+                    let bytes = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        &attrs.data,
+                    )
+                    .map_err(|_| Invalid)?;
+                    let data = std::sync::Arc::new(bytes).into();
+                    // PDF/A doesn't allow a picture to be smoothed.
+                    let image = match attrs.format {
+                        PictureFormat::Png => krilla::image::Image::from_png(data, false),
+                        PictureFormat::Jpeg => krilla::image::Image::from_jpeg(data, false),
+                    }
+                    .map_err(|_| Invalid)?;
+                    if image.size() != (attrs.pixel_width, attrs.pixel_height) {
+                        return Err(Invalid);
+                    }
+                    self.pictures.push(image);
+                    let mut band = Band::default();
+                    band.add(Run {
+                        x: a.x,
+                        line: Line {
+                            height,
+                            baseline: height,
+                            pieces: vec![],
+                            picture: Some(LinePicture {
+                                index: self.pictures.len() - 1,
+                                width,
+                                decorative: attrs.alt.is_none(),
+                            }),
+                        },
+                        tag,
+                    });
+                    out.push(band);
                 }
                 _ => return Err(Invalid),
             }

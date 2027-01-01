@@ -152,3 +152,18 @@ fn schema_integer() {
         assert_eq!(signxline_templates::schema_check(&v).is_ok(), valid);
     }
 }
+
+#[test]
+fn a_native_template_has_no_pictures() {
+    // Pictures come only from HTML sources (#116): the template format
+    // doesn't take the resolved document's image block.
+    use serde_json::{Value, json};
+    let mut v: Value = serde_json::from_str(include_str!("files/base.json")).unwrap();
+    assert!(signxline_templates::parse(v.to_string().as_bytes()).is_ok());
+    v["body"]["content"].as_array_mut().unwrap().push(json!({
+        "type": "image",
+        "attrs": {"format": "png", "data": "", "pixelWidth": 1, "pixelHeight": 1,
+                  "width": 1, "height": 1, "alt": null}
+    }));
+    assert!(signxline_templates::parse(v.to_string().as_bytes()).is_err());
+}

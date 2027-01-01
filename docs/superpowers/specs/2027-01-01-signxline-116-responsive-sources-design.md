@@ -125,8 +125,27 @@ reflowed view of the signing page.
   left, before any pixel is decoded. The media type is matched without regard
   to case, `image/jpg` is read as `image/jpeg`, and `;base64` must be the only
   parameter. A PNG or GIF is written again as an 8-bit PNG (RGB, or RGBA when
-  the picture has alpha), a JPEG as a JPEG at quality 90. The reader doesn't
-  call it yet.
+  the picture has alpha), a JPEG as a JPEG at quality 90.
+- Built (the reader and the PDF): `Block::Image { attrs: Figure }` in the
+  resolved document (format, the rewritten bytes in base64, pixel size, the
+  size asked for in points, `alt`), and `Filled::has_pictures` makes it
+  version 2. The reader reads `src`, `alt`, `width` and `height` on `<img>`
+  and nothing else of it; a blank `alt` is no `alt`. Our choices beyond §3.1:
+  a size kept from the ratio that passes 10000 shrinks both sides together;
+  the rewritten bytes of all pictures are at most 8 MiB (`Limit`), since they
+  can be larger than the source's and are kept in the document row; the
+  style properties that size a picture (`width`, `height`, their `min`/`max`
+  and logical forms, `aspect-ratio`, `object-fit`, `object-position`,
+  `transform`, `scale`, `zoom`, `clip`, `clip-path`) are refused on `<img>`
+  by name instead of the plain `px` form being read, so one way sizes a
+  picture. An `<img>` inside a heading stays refused (a heading holds no
+  block); in a paragraph, list item or table cell it is a block of its own.
+  `removeEmptyTags` counts an `<img>` as content. The layout makes the
+  picture smaller, keeping its ratio, to fit its column and one page, draws
+  it without smoothing (PDF/A forbids it) and tags it `Figure` with its
+  `alt`, or as an artifact without one. The reflowed tree and `html()` write
+  the node of §3.3. Still to build: the image route, the signing app's
+  node, CSS `url(…)` refusals (§3.4).
 
 ### 3.3 Where the bytes are kept and how they are shown
 

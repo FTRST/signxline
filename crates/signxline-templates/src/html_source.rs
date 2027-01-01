@@ -460,6 +460,8 @@ enum Class {
     Cell(bool),
     Caption,
     Rule,
+    /// `img`: a picture of its own, between blocks (#116).
+    Picture,
     Break,
     Mark(Mark),
     /// Inline text kept, without a mark.
@@ -513,7 +515,8 @@ fn class(tag: &str) -> Class {
         _ if FORM_TAGS.contains(&tag) => {
             Refused("is a form control: give it a data-ds-type to make it a field")
         }
-        "img" | "map" | "area" | "picture" => Refused("is an image, and images aren't kept"),
+        "img" => Picture,
+        "map" | "area" | "picture" => Refused("isn't kept: use <img> with a data: URL"),
         "ruby" | "rp" | "rt" | "menuitem" => Refused("isn't kept"),
         "script" => Refused("is a script"),
         _ => Refused("isn't among the tags an HTML source can use"),
@@ -1008,6 +1011,31 @@ impl Place {
     }
 }
 
+/// Style properties that would size an `<img>` another way than its
+/// attributes: refused on it, since dropping them would change the picture.
+const IMAGE_SIZING: &[&str] = &[
+    "width",
+    "height",
+    "max-width",
+    "max-height",
+    "min-width",
+    "min-height",
+    "inline-size",
+    "block-size",
+    "max-inline-size",
+    "max-block-size",
+    "min-inline-size",
+    "min-block-size",
+    "aspect-ratio",
+    "object-fit",
+    "object-position",
+    "transform",
+    "scale",
+    "zoom",
+    "clip-path",
+    "clip",
+];
+
 const CSS_WIDE: &[&str] = &["inherit", "initial", "unset", "revert", "revert-layer"];
 
 const FONT_SIZE_WORDS: &[&str] = &[
@@ -1160,7 +1188,7 @@ fn counted(body: &[FilledBlock]) -> (usize, usize) {
                 | TableHeader { content, .. }
                 | TableCell { content, .. }
                 | KeepTogether { content } => stack.push(content),
-                PageBreak | HorizontalRule => (),
+                PageBreak | HorizontalRule | Image { .. } => (),
             }
         }
     }
@@ -1194,6 +1222,11 @@ struct Reader<'a> {
     /// its radios is checked (#116).
     groups: BTreeMap<String, RadioGroup>,
     spots: usize,
+    /// The pictures so far, the bytes they take decoded and the bytes kept
+    /// of them (#116).
+    pictures: usize,
+    decoded: u64,
+    kept: usize,
     budget: Rc<Budget>,
 }
 
@@ -1268,6 +1301,9 @@ fn read(
         generated: BTreeMap::new(),
         groups: BTreeMap::new(),
         spots: 0,
+        pictures: 0,
+        decoded: 0,
+        kept: 0,
         budget: budget.clone(),
     };
     let language = r.language();
@@ -1645,6 +1681,13 @@ impl Reader<'_> {
                 .problems
                 .add(path, Code::Invalid, &format!("<{tag}> {why}."));
         }
+        if spot && tag == "img" {
+            return self.problems.add(
+                path,
+                Code::Invalid,
+                "A field can't be on <img>: put it on a <span> in the text.",
+            );
+        }
         if spot && matches!(class(&tag), Class::Ignored | Class::Empty) {
             // Such a tag is passed over, and a field on it would be lost.
             return self.problems.add(
@@ -1685,6 +1728,7 @@ impl Reader<'_> {
                 self.children(node, path, flow, &inner, place)
             }
             Break => flow.hard_break(),
+            Picture => self.picture(&attrs, path, flow, place),
             Paragraph => {
                 let place = Place {
                     pre: place.pre || tag == "pre",
@@ -1778,7 +1822,10 @@ impl Reader<'_> {
             match &self.nodes[c].data {
                 Data::Text(t) if !t.trim_matches(is_space).is_empty() => return true,
                 Data::Element { name, attrs } => {
-                    if &*name.local == "ds-signature" || attr(attrs, "data-ds-type").is_some() {
+                    if &*name.local == "ds-signature"
+                        || &*name.local == "img"
+                        || attr(attrs, "data-ds-type").is_some()
+                    {
                         return true;
                     }
                     stack.extend(&self.nodes[c].children)
@@ -1822,6 +1869,8 @@ impl Reader<'_> {
                     ok = false
                 }
                 "colspan" | "rowspan" => (),
+                // Read by `picture`.
+                "src" | "alt" | "width" | "height" if tag == "img" => (),
                 "start" | "type" | "reversed" if tag == "ol" => (),
                 "value" | "type" if tag == "li" => {
                     self.problems.add(
@@ -1968,6 +2017,145 @@ impl Reader<'_> {
             }
         }
         ok
+    }
+
+    /// An `<img>`: decoded and written again by [`picture::read_data_url`],
+    /// then a block of its own where it stands (spec §3).
+    fn picture(&mut self, attrs: &[Attribute], path: &str, flow: &mut Flow, place: Place) {
+        use crate::picture::{self, PictureProblem};
+        if place.heading {
+            return self
+                .problems
+                .add(path, Code::Invalid, "<img> can't be inside a heading.");
+        }
+        if self.pictures >= picture::MAX_PICTURES {
+            return self
+                .problems
+                .add(path, Code::Limit, "The source has more than 100 images.");
+        }
+        self.pictures += 1;
+        let mut ok = true;
+        let mut size = |name: &str| match attr(attrs, name) {
+            None => None,
+            Some(v) => match v.parse::<u32>() {
+                Ok(n) if (1..=10_000).contains(&n) && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(n)
+                }
+                _ => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "The attribute {name} of <img> must be a whole number of pixels from 1 to 10000."
+                        ),
+                    );
+                    ok = false;
+                    None
+                }
+            },
+        };
+        let (width, height) = (size("width"), size("height"));
+        let alt = attr(attrs, "alt")
+            .map(|a| a.trim_matches(is_space))
+            .filter(|a| !a.is_empty());
+        if alt.is_some_and(|a| a.chars().count() > 200 || !crate::parse::safe(a, false)) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "The attribute alt of <img> must be at most 200 characters, without control or direction characters.",
+            );
+            ok = false
+        }
+        if let Some(style) = attr(attrs, "style") {
+            for d in declarations(style).unwrap_or_default() {
+                let prop = d
+                    .split_once(':')
+                    .map_or("", |(p, _)| p)
+                    .trim()
+                    .to_ascii_lowercase();
+                if IMAGE_SIZING.contains(&prop.as_str()) {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "The style {prop} of <img> isn't read: size it with its width and height attributes."
+                        ),
+                    );
+                    ok = false
+                }
+            }
+        }
+        let Some(src) = attr(attrs, "src") else {
+            return self.problems.add(
+                path,
+                Code::Invalid,
+                "<img> needs a src: a data: URL of a PNG, JPEG or GIF image.",
+            );
+        };
+        if !ok {
+            return;
+        }
+        let room = picture::MAX_DECODED - self.decoded;
+        let p = match picture::read_data_url(src, room) {
+            Ok(p) => p,
+            Err(e) => {
+                let (code, why) = match e {
+                    PictureProblem::NotData => (
+                        Code::Invalid,
+                        "The src of <img> must be a data: URL of a PNG, JPEG or GIF image in base64.",
+                    ),
+                    PictureProblem::NotBase64 => {
+                        (Code::Invalid, "The data: URL of <img> isn't valid base64.")
+                    }
+                    PictureProblem::TooLarge => (
+                        Code::Limit,
+                        "The image is larger than 4096 pixels a side or 16 million pixels, or the source's images take more than 64 MiB once decoded.",
+                    ),
+                    PictureProblem::Unreadable => (
+                        Code::Invalid,
+                        "The image can't be read as the format its data: URL names.",
+                    ),
+                };
+                return self.problems.add(path, code, why);
+            }
+        };
+        self.decoded += p.decoded();
+        self.kept += p.bytes.len();
+        if self.kept > picture::MAX_KEPT {
+            return self.problems.add(
+                path,
+                Code::Limit,
+                "The source's images take more than 8 MiB once written again.",
+            );
+        }
+        let ratio = |n: u32, from: u32, to: u32| {
+            ((u64::from(n) * u64::from(to) + u64::from(from) / 2) / u64::from(from)).max(1)
+        };
+        let (w, h) = match (width, height) {
+            (Some(w), Some(h)) => (u64::from(w), u64::from(h)),
+            (Some(w), None) => (u64::from(w), ratio(w, p.width, p.height)),
+            (None, Some(h)) => (ratio(h, p.height, p.width), u64::from(h)),
+            (None, None) => (u64::from(p.width), u64::from(p.height)),
+        };
+        // A size kept from the ratio can pass 10000: both shrink together.
+        let over = w.max(h);
+        let (w, h) = if over > 10_000 {
+            ((w * 10_000 / over).max(1), (h * 10_000 / over).max(1))
+        } else {
+            (w, h)
+        };
+        flow.flush();
+        flow.blocks.push(Block::Image {
+            attrs: crate::Figure {
+                format: p.format,
+                data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &p.bytes),
+                pixel_width: p.width,
+                pixel_height: p.height,
+                width: w as u32,
+                height: h as u32,
+                alt: alt.map(str::to_owned),
+            },
+        });
     }
 
     fn generated_label(&mut self, kind: SpotKind) -> String {

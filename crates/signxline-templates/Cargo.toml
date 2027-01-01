@@ -12,7 +12,7 @@ base64.workspace = true
 html5ever.workspace = true
 icu_segmenter = "2.4"
 image.workspace = true
-krilla.workspace = true
+krilla = { workspace = true, features = ["raster-images"] }
 serde.workspace = true
 serde_json.workspace = true
 signxline-core.workspace = true

@@ -205,6 +205,28 @@ pub enum Block<I = Inline> {
     },
     PageBreak,
     HorizontalRule,
+    /// The resolved document only: a picture of an HTML source (#116).
+    Image {
+        attrs: Figure,
+    },
+}
+
+/// A picture of an HTML source, as the render worker wrote it again
+/// (#116, spec §3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Figure {
+    pub format: crate::PictureFormat,
+    /// The bytes the worker wrote, in base64.
+    pub data: String,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    /// The size asked for, in points; the layout makes it smaller to fit its
+    /// column and one page.
+    pub width: u32,
+    pub height: u32,
+    /// `None` for a picture that only decorates.
+    pub alt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

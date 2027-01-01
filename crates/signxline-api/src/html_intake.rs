@@ -42,13 +42,13 @@ use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
 /// The newest version of the stored resolved document (`reflow_document`)
-/// this server reads. Version 2 has merged cells, list, note and radio fields (#116); a document without
+/// this server reads. Version 2 has merged cells, list, note and radio fields and pictures (#116); a document without
 /// them is still written as version 1, so a server older than them reads it.
 pub const REFLOW_VERSION: u8 = 2;
 
 /// The version a resolved document is stored with: the oldest that holds it.
 fn stored_version(filled: &signxline_templates::Filled) -> u8 {
-    if filled.has_merged_cells() || filled.has_new_field_kinds() {
+    if filled.has_merged_cells() || filled.has_new_field_kinds() || filled.has_pictures() {
         2
     } else {
         1
@@ -936,6 +936,10 @@ mod tests {
             "<p><input type=\"radio\" data-ds-type=\"radioGroup\" name=\"g\" value=\"a\"></p>",
         );
         assert_eq!(stored_version(&radio), 2);
+        let picture = read(
+            "<p><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\"></p>",
+        );
+        assert_eq!(stored_version(&picture), 2);
         for (version, filled, ok) in [
             (1, &plain, true),
             (2, &merged, true),

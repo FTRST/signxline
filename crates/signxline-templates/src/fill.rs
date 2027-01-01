@@ -46,7 +46,31 @@ impl Filled {
                     | Table { content }
                     | TableRow { content }
                     | KeepTogether { content } => stack.push(content),
-                    PageBreak | HorizontalRule => (),
+                    PageBreak | HorizontalRule | Image { .. } => (),
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the document has a picture. Servers older than #116 can't
+    /// read such a document.
+    pub fn has_pictures(&self) -> bool {
+        let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
+        while let Some(blocks) = stack.pop() {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    Image { .. } => return true,
+                    TableHeader { content, .. }
+                    | TableCell { content, .. }
+                    | BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => stack.push(content),
+                    Heading { .. } | Paragraph { .. } | PageBreak | HorizontalRule => (),
                 }
             }
         }
@@ -73,7 +97,11 @@ impl Filled {
                     | Table { content }
                     | TableRow { content }
                     | KeepTogether { content } => stack.push(content),
-                    Heading { .. } | Paragraph { .. } | PageBreak | HorizontalRule => (),
+                    Heading { .. }
+                    | Paragraph { .. }
+                    | PageBreak
+                    | HorizontalRule
+                    | Image { .. } => (),
                 }
             }
         }
@@ -188,7 +216,7 @@ fn charge(body: &[Block], values: &Values, used: &mut Budget, path: &str) -> Res
             | KeepTogether { content } => {
                 charge(content, values, used, &format!("{path}/content/{i}"))?
             }
-            PageBreak | HorizontalRule => (),
+            PageBreak | HorizontalRule | Image { .. } => (),
         }
     }
     Ok(())
@@ -266,6 +294,9 @@ fn blocks(src: &[Block], values: &Values) -> Vec<FilledBlock> {
             },
             PageBreak => PageBreak,
             HorizontalRule => HorizontalRule,
+            Image { attrs } => Image {
+                attrs: attrs.clone(),
+            },
         })
         .collect()
 }

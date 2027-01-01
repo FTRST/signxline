@@ -2,9 +2,6 @@
 //! limits set before decoding, then written again, so that only bytes this
 //! code wrote reach the PDF, the store and the browser.
 
-// The reader takes these up in the next step of #116.
-#![allow(dead_code)]
-
 use std::io::Cursor;
 
 use base64::Engine;
@@ -18,6 +15,8 @@ pub(crate) const MAX_PIXELS: u64 = 16_000_000;
 pub(crate) const MAX_DECODED: u64 = 64 * 1024 * 1024;
 /// Most pictures in one source.
 pub(crate) const MAX_PICTURES: usize = 100;
+/// Most bytes of all the pictures of one source once written again.
+pub(crate) const MAX_KEPT: usize = 8 * 1024 * 1024;
 /// The quality a JPEG is written again at.
 const JPEG_QUALITY: u8 = 90;
 

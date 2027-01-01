@@ -8,7 +8,7 @@ use krilla::{
     Document, SerializeSettings,
     color::rgb,
     configure::{Archival, ConfigurationBuilder},
-    geom::{PathBuilder, Point, Rect},
+    geom::{PathBuilder, Point, Rect, Size, Transform},
     metadata::{DateTime, Metadata},
     page::PageSettings,
     paint::Fill,
@@ -292,6 +292,24 @@ fn write(
             }
             let base = place.baseline;
             for r in &band.runs {
+                if let Some(picture) = r.line.picture {
+                    let image = layout.pictures.get(picture.index).ok_or(Invalid)?.clone();
+                    let top = base - r.line.baseline;
+                    if place.repeat || picture.decorative {
+                        artifact(&mut s, ArtifactType::Layout)
+                    } else {
+                        layout.nodes[r.tag]
+                            .group
+                            .push(s.start_tagged(ContentTag::Other))
+                    }
+                    s.push_transform(&Transform::from_translate(r.x, top));
+                    s.draw_image(
+                        image,
+                        Size::from_wh(picture.width, r.line.height).ok_or(Invalid)?,
+                    );
+                    s.pop();
+                    s.end_tagged();
+                }
                 for p in &r.line.pieces {
                     let x = r.x + p.x;
                     if let Some(a) = &p.spot {
