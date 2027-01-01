@@ -30,6 +30,9 @@ that a key is for an account's members only, or that a brand is for some groups 
   or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
   refused; before, all of these were ignored.
 - The API and webhooks give the reason of a recipient who declined (`declinedReason`).
+- HTML sources (`documents[].htmlDefinition`) can hold pictures as `data:` PNG,
+  JPEG or GIF, merged table cells, and drop-down lists, radio groups and notes.
+  Signers see them in the text view too.
 
 ### Fixed
 

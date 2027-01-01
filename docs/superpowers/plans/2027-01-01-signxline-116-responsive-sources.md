@@ -110,9 +110,9 @@ and vitest for the signing app. No new package in `Cargo.lock`.
 
 `docs/compat/decisions.md`, `docs/compat/matrix.md`, `CHANGELOG.md` (§9)
 
-- [ ] Amend D-0241, D-0244, D-0246 and D-0249 as §9 says, or take a new block if the maintainer answers question 1 that way.
-- [ ] The matrix's responsive-signing row no longer lists the five refusals.
-- [ ] A test already pins each old refusal's absence; check that none of the old messages is left in the code.
+- [x] Amend D-0241, D-0244, D-0246 and D-0249 as §9 says, or take a new block if the maintainer answers question 1 that way. (Amended in place; a new block if question 1 is answered that way.)
+- [x] The matrix's responsive-signing row no longer lists the five refusals. CHANGELOG's Unreleased list names them.
+- [x] A test already pins each old refusal's absence; check that none of the old messages is left in the code. (Checked: "images aren't kept" and "a merged cell would vanish" are gone.)
 
 ### Task 10: the rolling-upgrade fence
 
