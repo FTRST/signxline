@@ -708,6 +708,11 @@ fn radio_fields() {
     refused(&radio("name=\"g\""), "A radio's value must be");
     refused(&radio("name=\"g\" value=\" \""), "A radio's value must be");
     refused(
+        &radio(&format!("name=\"g\" value=\"{}\"", "a".repeat(101))),
+        "A radio's value must be",
+    );
+    assert!(read(&radio(&format!("name=\"g\" value=\"{}\"", "a".repeat(100)))).is_ok());
+    refused(
         &radio("name=\"g\" value=\"a\" maxlength=\"3\""),
         "maxlength isn't taken by a radio",
     );
@@ -1686,4 +1691,58 @@ fn pictures_are_drawn_at_their_size_or_smaller() {
     let (_, alts, drawn) = below_picture("");
     assert!(alts.is_empty());
     assert_eq!(drawn, vec![true], "drawn as an artifact");
+}
+
+/// A PNG of two rows of noise, one after the other: small as sent, since
+/// the sender's encoder finds each row again, but written again by the
+/// worker's encoder it is about as large as its pixels.
+fn noisy_png_url(w: u32, h: u32) -> String {
+    use base64::Engine;
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut seed: u32 = 7;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 24) as u8
+    };
+    let rows: Vec<Vec<u8>> = (0..2)
+        .map(|_| (0..w * 3).map(|_| noise()).collect())
+        .collect();
+    let raw: Vec<u8> = (0..h)
+        .flat_map(|y| rows[(y % 2) as usize].clone())
+        .collect();
+    let mut out = std::io::Cursor::new(Vec::new());
+    PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::NoFilter)
+        .write_image(&raw, w, h, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    )
+}
+
+#[test]
+fn pictures_of_a_source_share_their_limits() {
+    // 64 MiB of decoded pixels for the whole source: four pictures of
+    // 2048 x 2048 take it all, a fifth is a limit.
+    let big = format!("<p><img src=\"{}\"></p>", png_url(2048, 2048));
+    assert_eq!(figure(&read(&big.repeat(4)).unwrap()).len(), 4);
+    let p = problems(read(&big.repeat(5)));
+    assert!(
+        p.contains("/html[1]/body[1]/p[5]/img[1] limit The image is larger than 4096 pixels a side or 16 million pixels, or the source's images take more than 64 MiB once decoded."),
+        "{p}"
+    );
+    // 8 MiB of rewritten bytes for the whole source: one noisy picture of
+    // about 3 MiB passes, the third is a limit.
+    let noisy = format!("<p><img src=\"{}\"></p>", noisy_png_url(1024, 1024));
+    assert!(noisy.len() < 200_000, "{}", noisy.len());
+    let one = figure(&read(&noisy).unwrap());
+    let kept = one[0].data.len() * 3 / 4;
+    assert!((2_900_000..4_100_000).contains(&kept), "{kept}");
+    assert_eq!(figure(&read(&noisy.repeat(2)).unwrap()).len(), 2);
+    let p = problems(read(&noisy.repeat(3)));
+    assert!(
+        p.contains("/html[1]/body[1]/p[3]/img[1] limit The source's images take more than 8 MiB once written again."),
+        "{p}"
+    );
 }
