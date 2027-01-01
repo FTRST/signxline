@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit,
+    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_desktop,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
@@ -7143,6 +7143,68 @@ async fn text_review() {
         times.push(row["when"].as_str().unwrap());
     }
     assert_eq!(times, ["now", "later", "end", "end"]);
+}
+
+/// Every member sees the keys that the desktop app can use, and no others.
+async fn console_desktop() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let read = async |path: &str| -> Value {
+        let r = send(&app, path, &c, None, Some(&s)).await;
+        assert_eq!(r.status(), 200);
+        serde_json::from_str(&body(r).await).unwrap()
+    };
+    let all = [47811, 47812, 47813].map(|p| format!("http://127.0.0.1:{p}/callback"));
+    let add = async |account, name: &str, uris: &[String], scope: &str| {
+        let id = signxline_core::IntegrationKeyId::new();
+        let mut tx = e.store.begin().await.unwrap();
+        tx.insert_integration_key(&signxline_store::IntegrationKey {
+            id,
+            account_id: account,
+            name: name.into(),
+            redirect_uris: uris.to_vec(),
+            allowed_scopes: vec![scope.into()],
+            created_at: e.clock.now(),
+            disabled: false,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    for role in [Builtin::Viewer, Builtin::Sender, Builtin::Admin] {
+        e.add_member(e.sender_a.id, e.a.id, role).await;
+        let session = read("/console/api/session").await;
+        assert!(
+            session["rights"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("desktop"))
+        );
+        let got = read("/console/api/desktop").await;
+        assert_eq!(got["keys"], json!([]));
+        assert_eq!(got["admin"], role == Builtin::Admin);
+        assert_eq!(got["callbacks"], json!(all));
+    }
+    add(e.a.id, "Two addresses", &all[..2], "signature").await;
+    add(e.a.id, "Scope", &all, "impersonation").await;
+    add(e.b.id, "Other account", &all, "signature").await;
+    let secret = add(e.a.id, "Secret", &all, "signature").await;
+    let disabled = add(e.a.id, "Disabled", &all, "signature").await;
+    let id = add(e.a.id, "Desktop app", &all, "signature").await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.add_client_secret(secret, uuid::Uuid::new_v4(), [3; 32], e.clock.now())
+        .await
+        .unwrap();
+    tx.set_integration_key_disabled(disabled, true)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let got = read("/console/api/desktop").await;
+    assert_eq!(got["keys"], json!([{"id":id,"name":"Desktop app"}]));
+    let r = send(&app, "/console/api/desktop?x=1", &c, None, Some(&s)).await;
+    assert_eq!(r.status(), 400);
 }
 
 async fn console_brands() {

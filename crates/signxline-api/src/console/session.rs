@@ -106,6 +106,9 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     {
         rights.push("brands");
     }
+    if step.is_none() && selected.is_some() {
+        rights.push(Operation::Desktop.name());
+    }
     let visit = match (step, selected) {
         (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,
         _ => None,

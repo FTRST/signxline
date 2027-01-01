@@ -2,6 +2,17 @@
 
 Sign in at `/console/` and choose the account you want to work in.
 
+## Connect the desktop app
+
+Every member who signs in directly sees **Connect the desktop app**. It shows the
+address of the server and the integration key to enter in the app. A console visit
+opened by another application leaves it out.
+
+The page finds the key by itself: one of this account that is enabled, has the scope
+`signature`, has no client secret, and allows the three addresses on which the app
+waits for the login. If there is none, administrators see the command with which the
+server operator makes it.
+
 ## Manage people
 
 Only account administrators see **Manage people**. It is available when you sign in

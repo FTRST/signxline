@@ -29,9 +29,8 @@ pub(super) const OTHER: &[&str] = &[
 
 pub(super) fn offered(rights: signxline_core::rights::Rights, action: &str) -> bool {
     match action {
-        "list" | "logout" | "switch" | "history" | "download" | "snapshot" | "pages" => {
-            Operation::List.check()
-        }
+        "list" | "desktop" | "logout" | "switch" | "history" | "download" | "snapshot"
+        | "pages" => Operation::List.check(),
         "members" => Operation::Members(super::members::Action::List).check(),
         "files" => Operation::Upload(None).check(),
         "create" => Operation::Create.check(),
@@ -94,7 +93,7 @@ impl Entry {
             self.target(id)?
         }
         self.require(match op {
-            Members(_) | Brands(_) => {
+            Members(_) | Brands(_) | Desktop => {
                 return if self == Self::Normal {
                     Ok(())
                 } else {

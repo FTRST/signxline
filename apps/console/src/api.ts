@@ -481,7 +481,17 @@ export async function brandRequest(path = "", method = "GET", revision?: string,
   return response;
 }
 
-export async function settingsRequest(right: "brands" | "members", path: string, method = "GET",
+export interface Desktop {
+  keys: { id: string; name: string }[]; admin: boolean; callbacks: string[]; scope: string;
+}
+
+export async function desktop(): Promise<Desktop> {
+  const response = await settingsRequest("desktop", "desktop");
+  await check(response);
+  return response.json();
+}
+
+export async function settingsRequest(right: "brands" | "members" | "desktop", path: string, method = "GET",
   revision?: string, body?: File | string) {
   if (!current?.rights.includes(right) || current.visit) throw new LostSession();
   const headers = new Headers(envelopeHeaders());

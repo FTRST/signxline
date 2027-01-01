@@ -2113,6 +2113,24 @@ impl Tx for PgTx {
         .transpose()
     }
 
+    async fn public_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTEGRATION_KEY_COLUMNS} FROM integration_key k
+             WHERE account_id = $1 AND disabled = FALSE AND NOT EXISTS
+                 (SELECT 1 FROM integration_key_secret s WHERE s.integration_key_id = k.id)
+             ORDER BY created_at, id"
+        )))
+        .bind(account.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(integration_key_row)
+        .collect()
+    }
+
     async fn hold_integration_key(
         &mut self,
         key: IntegrationKeyId,
