@@ -12,6 +12,7 @@ The desktop app has versions and releases of its own.
 ### Added
 
 - In the console, admins can manage brands and senders can choose a draft’s brand.
+- A bulk list can name a signing group in place of a person.
 
 ### Fixed
 

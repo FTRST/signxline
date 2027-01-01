@@ -393,6 +393,14 @@ pub(crate) fn bad_group(reason: &str) -> ApiError {
     }
 }
 
+pub(crate) const OFF: &str = "Signing groups are turned off.";
+pub(crate) const NO_GROUP: &str = "The signing group does not exist.";
+pub(crate) const NO_MEMBERS: &str = "The signing group has no members.";
+
+pub(crate) fn twice() -> ApiError {
+    bad_group("The group occurs twice at one routing order.")
+}
+
 pub(crate) async fn lookup(
     tx: &mut dyn Tx,
     state: &ApiState,
@@ -401,12 +409,12 @@ pub(crate) async fn lookup(
     sending: bool,
 ) -> Result<Result<Group, &'static str>, ApiError> {
     if !allow_signing_groups(tx, state, account).await? {
-        return Ok(Err("Signing groups are turned off."));
+        return Ok(Err(OFF));
     }
     Ok(
         match tx.signing_group(account, id).await.map_err(store_error)? {
-            None => Err("The signing group does not exist."),
-            Some(g) if sending && g.members.is_empty() => Err("The signing group has no members."),
+            None => Err(NO_GROUP),
+            Some(g) if sending && g.members.is_empty() => Err(NO_MEMBERS),
             Some(g) => Ok(g),
         },
     )
@@ -439,7 +447,7 @@ pub(crate) fn unique<'a>(
         if let Some(id) = r.group_id()
             && !seen.insert((r.routing_order, id))
         {
-            return Err(bad_group("The group occurs twice at one routing order."));
+            return Err(twice());
         }
     }
     Ok(())
