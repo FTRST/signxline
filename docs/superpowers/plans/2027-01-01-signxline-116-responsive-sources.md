@@ -141,7 +141,7 @@ and vitest for the signing app. No new package in `Cargo.lock`.
   to the room on its line, down to 24 points, and its tab takes that width
   (D-0246 amended). Checked once by hand against the real file: created
   without the formula tabs, refused naming `formulaTabs` with them.
-- [ ] Signing app e2e: a list and a radio group work by keyboard in the reflowed view.
+- [x] Signing app e2e: a list and a radio group work by keyboard in the reflowed view (`reflow.spec.ts`, "a drop-down and a radio group of an HTML source answer the keyboard"; run on the fork's Actions, browsers don't start on the Mac).
 
 ### Task 12: rebase, review rounds and the pull request
 

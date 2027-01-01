@@ -126,3 +126,52 @@ test("Finish stays where it is while the signature's image loads", async ({ page
   await expect.poll(loaded).toBe(true);
   expect(await place()).toEqual(before);
 });
+
+// #116: a drop-down and a radio group of an HTML source are chosen with the keyboard in the text
+// view, the pages show the same choice, and the envelope's form data holds it once finished.
+test("a drop-down and a radio group of an HTML source answer the keyboard", async ({ page, server }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const radio = (value: string) =>
+    `<p><input type="radio" data-ds-type="radioGroup" name="pay" value="${value}"> by ${value}</p>`;
+  const html = "<h1>Order</h1><p>Colour: <select data-ds-type=\"list\" name=\"colour\">" +
+    "<option value=\"r\">Red</option><option value=\"g\">Green</option></select></p>" +
+    radio("Card") + radio("Bank") + "<p><ds-signature></ds-signature></p>";
+  const envelope = await server.send({ html });
+  await page.goto(await envelope.mail());
+  await review(page);
+  const text = page.locator("[data-reflow='1']");
+  const list = text.getByRole("combobox");
+  await list.focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(list).toHaveValue("1");
+  const radios = text.getByRole("radio");
+  await expect(radios).toHaveCount(2);
+  await radios.first().focus();
+  await page.keyboard.press("Space");
+  await expect(radios.first()).toBeChecked();
+  // The arrow moves to the next radio of the group, in the next line, and chooses it.
+  await page.keyboard.press("ArrowDown");
+  await expect(radios.last()).toBeChecked();
+  await expect(radios.last()).toBeFocused();
+  await expect(radios.first()).not.toBeChecked();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("status").filter({ hasText: "Saved" })).toBeVisible();
+  // The pages show the same choices.
+  await button(page, "Page view of Agreement").click();
+  const sheet = page.locator(".sheet");
+  await expect(sheet.getByRole("combobox")).toHaveValue("1");
+  await expect(sheet.getByRole("radio").last()).toBeChecked();
+  await button(page, "Text view of Agreement").click();
+  await expect(list).toHaveValue("1");
+  await text.getByRole("button", { name: /^Sign / }).click();
+  await page.getByLabel("Your name").fill("Test Signer");
+  await button(page, "Adopt").click();
+  await button(page, "Finish").click();
+  await done(page);
+  await expect.poll(() => envelope.status()).toBe("completed");
+  const items = await envelope.formData();
+  const item = (name: string) => items.find((i: { name: string }) => i.name === name);
+  expect(item("colour")).toMatchObject({ listSelectedValue: "g" });
+  expect(item("pay")).toMatchObject({ value: "Bank" });
+});
