@@ -66,13 +66,14 @@ function reload() {
   resetSettings();
   return run(load);
 }
-/** Returns the answer, with the list as it is after the change. */
-async function change(path: string, method: string, body?: object) {
+/** Then shows `next` of the answer, unless the person has gone elsewhere. */
+async function change(path: string, method: string, body?: object, next?: (answer: { secret: string }) => Draft) {
   const form = settings.value;
   form.unsure = true;
   const answer = await (await keyRequest(path, method, body)).json();
-  if (settings.value === form) resetSettings();
-  return answer;
+  if (settings.value !== form) return;
+  resetSettings();
+  if (next) settings.value = { draft: next(answer) };
 }
 function make(d: Draft & { kind: "key" }) {
   return run(async () => {
@@ -91,8 +92,7 @@ function addRsa(d: Draft & { kind: "rsa" }) {
 }
 function addSecret(k: IntegrationKey) {
   return run(async () => {
-    const { secret } = await change("/" + k.id + "/secrets", "POST");
-    settings.value = { draft: { kind: "secret", id: k.id, name: k.name, secret } };
+    await change("/" + k.id + "/secrets", "POST", undefined, ({ secret }) => ({ kind: "secret", id: k.id, name: k.name, secret }));
     await load();
   });
 }
@@ -104,6 +104,9 @@ function remove(path: string, question: string, done: string) {
     await load();
   });
 }
+/** What a screen reader says for the key. Two can have the same name. */
+const label = (k: IntegrationKey) => visible(k.name)
+  + (rows.value!.filter(r => visible(r.name) === visible(k.name)).length > 1 ? " " + k.id.slice(0, 8) : "");
 const day = (at: string) => new Date(at).toLocaleDateString("en", { dateStyle: "medium" });
 onMounted(async () => {
   const unsure = settings.value.unsure;
@@ -118,7 +121,7 @@ onMounted(async () => {
       : draft ? "New client secret" : "Integration keys" }}</h2>
     <p role="status">{{ busy ? "Working…" : status }}</p>
     <p v-if="error" id="key-error" tabindex="-1" role="alert">{{ error }}
-      <button v-if="!draft" @click="reload">Load again</button>
+      <button v-if="draft?.kind !== 'secret'" @click="reload">Load again</button>
     </p>
     <fieldset :disabled="busy">
       <form v-if="draft?.kind === 'key'" @submit.prevent="make(draft)">
@@ -126,14 +129,14 @@ onMounted(async () => {
         <p id="name-help">People see it when they log in through the application.</p>
         <label>Redirect addresses, one on each line
           <textarea v-model="draft.uris" rows="3" spellcheck="false" aria-describedby="uris-help" /></label>
-        <p id="uris-help">Where the application gets people back after the login. Use https, or http on localhost or 127.0.0.1.
+        <p id="uris-help">Where people return to after the login. Use https, or http on localhost or 127.0.0.1.
           Addresses can’t be changed later.</p>
         <div role="group" aria-labelledby="scopes">
           <p id="scopes">The application may</p>
-          <label v-for="s in scopes" :key="s.name"><input v-model="draft.scopes" type="checkbox" :value="s.name" />
-            {{ s.label }} <code>{{ s.name }}</code></label>
+          <label v-for="s in scopes" :key="s.name" class="choice"><input v-model="draft.scopes" type="checkbox" :value="s.name" />
+            <span>{{ s.label }} <code>{{ s.name }}</code></span></label>
         </div>
-        <button>Make key</button>
+        <button>Make key</button>{{ " " }}
         <button type="button" @click="reload">Cancel</button>
       </form>
       <form v-else-if="draft?.kind === 'rsa'" @submit.prevent="addRsa(draft)">
@@ -141,7 +144,7 @@ onMounted(async () => {
         <label>RSA public key in PEM form
           <textarea v-model="draft.pem" required rows="8" spellcheck="false" aria-describedby="pem-help" /></label>
         <p id="pem-help">Starts with <code>-----BEGIN PUBLIC KEY-----</code>. Keep the private key to yourself.</p>
-        <button>Add public key</button>
+        <button>Add public key</button>{{ " " }}
         <button type="button" @click="reload">Cancel</button>
       </form>
       <template v-else-if="draft?.kind === 'secret'">
@@ -169,17 +172,17 @@ onMounted(async () => {
               <template v-for="(c, n) in group.rows" :key="c.id">
                 <dt>{{ group.name }} {{ group.rows.length > 1 ? n + 1 : "" }}</dt>
                 <dd>added {{ day(c.created) }}<template v-if="group.path === 'rsa'">, key ID <code>{{ c.id }}</code></template>{{ " " }}
-                  <button v-if="!k.operator" :aria-label="`Remove ${group.name.toLowerCase()} ${n + 1} of ${visible(k.name)}`"
+                  <button v-if="!k.operator" :aria-label="`Remove ${group.name.toLowerCase()} ${n + 1} of ${label(k)}`"
                     @click="remove(`/${k.id}/${group.path}/${c.id}`, `Remove this ${group.name.toLowerCase()}? Applications that use it can’t log in with it any more.`, group.name + ' removed.')">Remove</button></dd>
               </template>
             </template>
           </dl>
           <template v-if="!k.operator">
-            <button :aria-label="'Add client secret to ' + visible(k.name)" @click="addSecret(k)">Add client secret</button>{{ " " }}
-            <button :aria-label="'Add public key to ' + visible(k.name)"
+            <button :aria-label="'Add client secret to ' + label(k)" @click="addSecret(k)">Add client secret</button>{{ " " }}
+            <button :aria-label="'Add public key to ' + label(k)"
               @click="open({ kind: 'rsa', id: k.id, name: k.name, pem: '' })">Add public key</button>{{ " " }}
-            <button :aria-label="'Delete ' + visible(k.name)"
-              @click="remove('/' + k.id, `Delete “${visible(k.name)}”? Applications that use it stop working at once.`, 'Key deleted.')">Delete</button>
+            <button :aria-label="'Delete ' + label(k)"
+              @click="remove('/' + k.id, `Delete “${label(k)}”? Applications that use it stop working at once.`, 'Key deleted.')">Delete</button>
           </template>
         </section>
         <p>An application on a web server needs a client secret. One that works while people are away needs a public key. An app
@@ -196,6 +199,8 @@ code { overflow-wrap: anywhere; }
 dd code, #secret { user-select: all; }
 label, textarea { display: block; max-width: 100%; }
 label { margin-block: .4rem; }
+.choice { display: flex; align-items: center; gap: .5rem; }
+.choice input { flex: none; margin: 0; }
 textarea { box-sizing: border-box; width: 40rem; font-family: monospace; }
 dd { margin: 0; }
 </style>

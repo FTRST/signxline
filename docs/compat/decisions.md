@@ -4420,7 +4420,8 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   address of such a key: a wrong authorization request and a logout without a member's session
   end on a page of the server. RFC 6749 would redirect the first. RFC 9700 (4.11.2) warns of
   such redirects.
-- Deleting a key also ends the access tokens given out, on the next request. Those of a
+- Deleting a key also ends the access tokens given out, on the next request, and so does
+  leaving the account for that person. Those of a
   key that the operator disables still run out by themselves.
 - Admins can't change or delete the operator's keys: other accounts may depend on them.
 

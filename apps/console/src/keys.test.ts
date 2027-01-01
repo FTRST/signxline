@@ -2,7 +2,7 @@ import { createApp, nextTick } from "vue";
 import { afterEach, expect, it, vi } from "vitest";
 import Keys from "./Keys.vue";
 import { accept, clearSession, type Session } from "./api";
-import { dirty, resetSettings } from "./queue";
+import { dirty, resetSettings, settings } from "./queue";
 
 const key = { id: "k1", name: "Shop", redirectUris: ["https://a.test/cb"], scopes: ["signature"], created: "2027-01-01T10:00:00Z",
   disabled: false, operator: false, secrets: [{ id: "s1", created: "2027-01-01T10:00:00Z" }], rsa: [] };
@@ -120,4 +120,40 @@ it("says when nobody knows whether a change was made", async () => {
   mount();
   await idle();
   expect(root.querySelector("[role=alert]")!.textContent).toContain("may already have been made");
+});
+
+it("offers to look first when a new key may already be there", async () => {
+  await page(list(), new Response(null, { status: 502 }), list(key), list(key));
+  await press("New key");
+  type("input", "Shop");
+  root.querySelector("form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+  await idle();
+  unmount();
+  mount();
+  await idle();
+  expect(root.querySelector("input")!.value).toBe("Shop");
+  expect(root.querySelector("[role=alert]")!.textContent).toContain("may already have been made");
+  vi.stubGlobal("confirm", () => true);
+  await press("Load again");
+  expect(root.querySelector("form")).toBeNull();
+  expect(button("Delete Shop")).toBeDefined();
+});
+
+it("doesn't put a late secret into another page", async () => {
+  let answer = (_: Response) => {};
+  const fetch = await page(list(key));
+  fetch.mockReturnValueOnce(new Promise(r => { answer = r; }));
+  button("Add client secret to Shop").click();
+  await nextTick();
+  unmount();
+  resetSettings("Groups");
+  answer(Response.json({ id: "s2", secret: "hush" }));
+  await new Promise(r => setTimeout(r));
+  expect(settings.value).toEqual({ part: "Groups" });
+});
+
+it("tells keys with the same name apart", async () => {
+  await page(list({ ...key, id: "11111111-a" }, { ...key, id: "22222222-b" }));
+  expect(button("Delete Shop 11111111")).toBeDefined();
+  expect(button("Remove client secret 1 of Shop 22222222")).toBeDefined();
 });

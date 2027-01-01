@@ -797,6 +797,14 @@ async fn members_only_key_opens_its_account_only() {
     assert_eq!(accounts[0]["account_id"], own.to_string());
     assert_eq!(accounts[0]["is_default"], true);
 
+    // Who leaves the account isn't the application's business any more.
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_membership(user.id, own).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(get("/oauth/userinfo").await.0, StatusCode::UNAUTHORIZED);
+    add_member(&e, user.id, own, false).await;
+    assert_eq!(get(&probe(own)).await.0, StatusCode::OK);
+
     let mut tx = e.store.begin().await.unwrap();
     assert!(tx.delete_integration_key(c.client_id).await.unwrap());
     tx.commit().await.unwrap();

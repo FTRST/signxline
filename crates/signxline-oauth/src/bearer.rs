@@ -229,7 +229,7 @@ async fn authenticate(state: &OAuthState, token: &str) -> Result<Principal, Auth
 
 /// The user `id` and the user's memberships that the token's `key` may be used
 /// in, in one transaction that ends before this returns. `None` when the key has
-/// been deleted: its tokens end with it. Those of a disabled key run out.
+/// been deleted or is no longer for this user: its tokens end with that. Those of a disabled key run out.
 async fn read_user(
     store: &dyn Store,
     id: UserId,
@@ -247,6 +247,9 @@ async fn read_user(
         Vec::new()
     };
     tx.rollback().await?;
+    if key.members_only && accounts.is_empty() {
+        return Ok(None);
+    }
     Ok(Some((user, accounts)))
 }
 

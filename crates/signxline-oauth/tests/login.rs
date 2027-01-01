@@ -3058,7 +3058,9 @@ async fn members_only_key_sends_no_stranger_away() {
     add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
     let s = start(&e, &p, &[]).await;
     let res = login(&e, &s, EMAIL, PASSWORD, &[]).await;
-    assert_error_page(&res, StatusCode::FORBIDDEN, "a stranger");
+    // The password was right, so there is a login session, but no way on.
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.body);
+    assert!(res.headers.get(header::LOCATION).is_none());
     assert!(res.body.contains("only for members"));
 }
 
@@ -3114,4 +3116,22 @@ async fn members_only_key_after_logout() {
             assert_signed_out(&e, &res, "a stranger");
         }
     }
+    // A member who hasn't entered the code yet.
+    enable_totp(&e, user.id).await;
+    let id = random::token();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_login_session(&LoginSession {
+        session_hash: random::hash(id.expose()),
+        user_id: user.id,
+        created_at: t0(),
+        expires_at: t0() + Duration::hours(1),
+        totp_passed: false,
+        totp_failures: 0,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let cookie = session_cookie(&e, id.expose());
+    let res = send(&e.app, get_logout("/logout", &p, &[cookie.as_str()])).await;
+    assert_signed_out(&e, &res, "before the code");
 }

@@ -82,7 +82,7 @@ async fn answer(
 }
 
 /// A browser can lose the login cookie while retaining its console grant.
-/// Returns whose sessions ended.
+/// Returns whose sessions ended, of those who had passed their second factor.
 async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<Vec<UserId>, StoreError> {
     let session = CookieKind::Session.read(headers, state.dev_http);
     let console = crate::console::credential(headers);
@@ -105,7 +105,11 @@ async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<Vec<User
     let mut users = Vec::new();
     for binding in bindings {
         let session = tx.get_login_session(binding, state.clock.now()).await?;
-        users.extend(session.map(|s| s.user_id));
+        if let Some(s) = session
+            && (s.totp_passed || tx.get_totp(s.user_id).await?.is_none())
+        {
+            users.push(s.user_id);
+        }
         tx.delete_login_session(binding).await?;
     }
     tx.commit().await?;
