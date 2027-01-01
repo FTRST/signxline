@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State as Shared};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use signxline_api::html_intake::{LaidSpot, ReadReflow, stored_reflow};
@@ -57,27 +58,7 @@ pub(crate) async fn reflow(
     let Some(reflow) = &row.reflow else {
         return Err(not_found());
     };
-    let fault = |e| {
-        tracing::error!(error = %e, "reading a reflowed document");
-        Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
-    };
-    let envelope = &s.fresh.envelope;
-    let mut tx = crate::session::member_tx(&state, &s.writer).await?;
-    let stored = tx
-        .document_reflow(
-            envelope.account_id,
-            &s.writer.viewer(),
-            envelope.id,
-            p.doc,
-            signxline_store::EnvelopeKind::Envelope,
-        )
-        .await
-        .map_err(fault)?;
-    tx.rollback().await.map_err(fault)?;
-    let Some(stored) = stored else {
-        return Err(not_found());
-    };
-    let read = stored_reflow(&stored.document)?;
+    let read = stored(&state, &s, p.doc).await?;
     let Some(blocks) = tree(&s.fresh, &s.recipient, &visible.fields, p.doc, &read) else {
         tracing::info!(document = p.doc, "the fields moved from the reflow's spots");
         return Err(not_found());
@@ -87,6 +68,73 @@ pub(crate) async fn reflow(
     // The text is read out in its own language, which can differ from the page's.
     answer["language"] = json!(read.filled.language);
     Ok(Json(json!({ "reflow": answer })))
+}
+
+/// The resolved document stored for document `doc` of the signer's
+/// envelope; 404 when there is none.
+async fn stored(state: &SigningState, s: &Signer, doc: u32) -> Result<ReadReflow, Error> {
+    let fault = |e| {
+        tracing::error!(error = %e, "reading a reflowed document");
+        Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    let envelope = &s.fresh.envelope;
+    let mut tx = crate::session::member_tx(state, &s.writer).await?;
+    let stored = tx
+        .document_reflow(
+            envelope.account_id,
+            &s.writer.viewer(),
+            envelope.id,
+            doc,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .map_err(fault)?;
+    tx.rollback().await.map_err(fault)?;
+    let Some(stored) = stored else {
+        return Err(not_found());
+    };
+    Ok(stored_reflow(&stored.document)?)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Picture {
+    doc: u32,
+    n: usize,
+}
+
+/// `GET /signing/api/sessions/{id}/documents/{doc}/reflow/images/{n}`
+/// (#116, spec §3.3): picture `n` of the reflowed tree (its `ref`), with the
+/// same access as the tree. The bytes are the ones the render worker wrote
+/// again, never the sender's, under a fixed content type.
+pub(crate) async fn picture(
+    Shared(state): Shared<Arc<SigningState>>,
+    s: Signer,
+    Path(p): Path<Picture>,
+) -> Result<Response, Error> {
+    readable(&s)?;
+    let visible = visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
+    visible.require_visible(p.doc)?;
+    let row = visible
+        .documents
+        .iter()
+        .find(|d| d.document_id == p.doc)
+        .ok_or_else(not_found)?;
+    if row.reflow.is_none() {
+        return Err(not_found());
+    }
+    let read = stored(&state, &s, p.doc).await?;
+    let figure = *read.filled.pictures().get(p.n).ok_or_else(not_found)?;
+    let Some(bytes) = figure.bytes() else {
+        tracing::error!(document = p.doc, "a stored picture is not base64");
+        return Err(Error::Fault(StatusCode::INTERNAL_SERVER_ERROR));
+    };
+    let headers = [
+        (header::CONTENT_TYPE, figure.format.content_type()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_DISPOSITION, "inline"),
+        (header::CACHE_CONTROL, "private, no-store"),
+    ];
+    Ok((headers, bytes).into_response())
 }
 
 fn same_place(tab: &TabRow, spot: &LaidSpot) -> bool {

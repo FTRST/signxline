@@ -31,7 +31,8 @@ onMounted(async () => {
   <Shell>
     <section v-if="tree" class="reflow">
       <div :lang="tree.language" :dir="direction(tree.language)">
-        <Blocks :blocks="tree.blocks">
+        <!-- The sample has no pictures, so no document to fetch them from. -->
+        <Blocks :blocks="tree.blocks" :document="1">
           <template #field="{ id }">
             <input v-model="values[id]" :aria-label="`Field ${id}`" />
           </template>

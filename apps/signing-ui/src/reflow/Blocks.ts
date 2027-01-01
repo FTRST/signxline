@@ -2,7 +2,7 @@
 // is always text here. Headings start below the document's own heading.
 
 import { h, type FunctionalComponent, type Slot, type VNode } from "vue";
-import type { Block, Inline } from "../api.ts";
+import { reflowImage, type Block, type Inline } from "../api.ts";
 import { isBlock, otherKind } from "./tree.ts";
 
 const TAGS: Record<string, string> = {
@@ -38,22 +38,29 @@ function inline(node: Inline, field: Slot | undefined): VNode | string {
 
 // A header cell names its column in a row of header cells only; beside
 // other cells it names its row, as the PDF layout tags it.
-function block(node: Block, field: Slot | undefined, scope = "col"): VNode {
+function block(node: Block, field: Slot | undefined, document: number, scope = "col"): VNode {
   const style = node.align ? { textAlign: node.align } : undefined;
   const children = () => (node.content ?? []).map(child =>
-    isBlock(child) ? block(child, field) : inline(child, field));
+    isBlock(child) ? block(child, field, document) : inline(child, field));
   switch (node.type) {
     case "heading":
       return h(`h${(node.level ?? 1) + 2}`, { style }, children());
     case "horizontalRule":
       return h("hr");
+    // Only the bytes the server wrote again, from its own address; an empty
+    // alt leaves a picture that only decorates out of what is read aloud.
+    case "image":
+      return h("img", {
+        class: "picture", src: reflowImage(document, node.ref ?? 0),
+        alt: node.alt ?? "", width: node.width, height: node.height,
+      });
     case "table":
       return h("div", { class: "table" }, [h("table", [h("tbody", children())])]);
     case "tableRow": {
       const cells = node.content ?? [];
       const inner = cells.every(c => isBlock(c) && c.type === "tableHeader") ? "col" : "row";
       return h("tr", { style }, cells.map(child =>
-        isBlock(child) ? block(child, field, inner) : inline(child, field)));
+        isBlock(child) ? block(child, field, document, inner) : inline(child, field)));
     }
     case "tableHeader":
       return h("th", { scope, colspan: node.colspan, rowspan: node.rowspan }, children());
@@ -66,8 +73,8 @@ function block(node: Block, field: Slot | undefined, scope = "col"): VNode {
   }
 }
 
-/** The blocks; the slot `field` draws a field of the signer by its ID. */
-const Blocks: FunctionalComponent<{ blocks: Block[] }> = (props, { slots }) =>
-  props.blocks.map(node => block(node, slots.field));
-Blocks.props = ["blocks"];
+/** The blocks of `document`; the slot `field` draws a field of the signer by its ID. */
+const Blocks: FunctionalComponent<{ blocks: Block[]; document: number }> = (props, { slots }) =>
+  props.blocks.map(node => block(node, slots.field, props.document));
+Blocks.props = ["blocks", "document"];
 export default Blocks;

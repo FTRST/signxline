@@ -157,6 +157,24 @@ test("wider screens than maxScreenWidth open the pages; the choice lasts for the
   expect(again.place.querySelector("[data-reflow] input")).toBeTruthy();
 });
 
+test("a picture is fetched by its number, at its size, with its text", async () => {
+  const { place } = await open(390, html(), tree([
+    { type: "paragraph", content: [{ field: "Town" }, { field: "Agree" }] },
+    { type: "image", ref: 0, width: 300, height: 200, alt: "Our logo" },
+    { type: "table", content: [{ type: "tableRow", content: [
+      { type: "tableCell", content: [{ type: "image", ref: 1, width: 6, height: 5, alt: "" }] }] }] },
+  ]));
+  const text = place.querySelector<HTMLElement>("[data-reflow='7']")!;
+  const images = [...text.querySelectorAll("img")];
+  expect(images.map(i => [i.getAttribute("src"), i.getAttribute("alt"), i.getAttribute("width"), i.getAttribute("height")]))
+    .toEqual([
+      [`${SESSION}/documents/7/reflow/images/0`, "Our logo", "300", "200"],
+      // Without text it only decorates: an empty alt leaves it out of what is read aloud.
+      [`${SESSION}/documents/7/reflow/images/1`, "", "6", "5"],
+    ]);
+  expect(images.every(i => i.classList.contains("picture"))).toBe(true);
+});
+
 // Lets the open app's next request be answered too.
 function serveMore(answer: { body: unknown }) {
   const before = globalThis.fetch;
@@ -178,7 +196,14 @@ const both = (...more: Block[]) => tree([{ type: "paragraph", content: [{ field:
 
 test.each([
   ["the server has no text view", refused(404, "")],
-  ["a node the page doesn't know", both({ type: "image", content: [] })],
+  ["a node the page doesn't know", both({ type: "video", content: [] })],
+  ["a picture with content", both({ type: "image", ref: 0, width: 3, height: 2, alt: "", content: [] })],
+  ["a picture without a number", both({ type: "image", width: 3, height: 2, alt: "" })],
+  ["a picture numbered below zero", both({ type: "image", ref: -1, width: 3, height: 2, alt: "" })],
+  ["a picture wider than 10000", both({ type: "image", ref: 0, width: 10001, height: 2, alt: "" })],
+  ["a picture without a height", both({ type: "image", ref: 0, width: 3, alt: "" })],
+  ["a picture without its text", both({ type: "image", ref: 0, width: 3, height: 2 })],
+  ["a picture in a paragraph", both({ type: "paragraph", content: [{ type: "image", ref: 0, width: 3, height: 2, alt: "" } as never] })],
   ["a field the page doesn't carry", both({ type: "paragraph", content: [{ field: "Elsewhere" }] })],
   ["a field of the signer missing", tree([{ type: "paragraph", content: [{ field: "Town" }] }])],
   ["a heading level out of range", both({ type: "heading", level: 4, content: [] })],
@@ -242,9 +267,14 @@ test("a field that gets the focus in the text comes into view", async () => {
   const { place } = await open(390, html(), tree());
   const seen = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
   const town = place.querySelector<HTMLInputElement>('[data-reflow] [data-field="Town"] input')!;
+  // Vue drops an event stamped in the millisecond its handler was attached
+  // (it takes it for the event that drew the handler): let the clock move
+  // past the drawing first, as it always has when a person focuses a field.
+  const drawn = Date.now();
+  await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(drawn));
   town.focus();
-  await new Promise(resolve => setTimeout(resolve, 10));
-  expect(seen).toHaveBeenCalledWith({ block: "center" });
+  // It centres on a later turn of the event loop: wait for it, not for a time.
+  await vi.waitFor(() => expect(seen).toHaveBeenCalledWith({ block: "center" }));
   expect(seen.mock.contexts[0]).toBe(town.closest("[data-field] > span"));
 });
 

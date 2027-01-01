@@ -178,6 +178,13 @@ export interface Block {
   colspan?: number;
   /** How many rows a cell spans, when more than one. */
   rowspan?: number;
+  /** A picture (#116): its number in the document, fetched by `reflowImage`. */
+  ref?: number;
+  /** A picture's size in CSS pixels, before it is made to fit the screen. */
+  width?: number;
+  height?: number;
+  /** What a picture shows; empty for one that only decorates. */
+  alt?: string;
   content?: (Block | Inline)[];
 }
 
@@ -408,6 +415,10 @@ export const decline = (reason: string): Promise<State> => post("/decline", { re
 /** A document's text view. It fails if the document has none for this signer. */
 export const reflowTree = (document: number): Promise<{ reflow: Reflow }> =>
   get(`/documents/${document}/reflow`);
+
+/** Picture `n` of a document's text view. */
+export const reflowImage = (document: number, n: number) =>
+  session + `/documents/${document}/reflow/images/${n}`;
 
 function pagePath(document: number, page: number) {
   return `/documents/${document}/pages/${page}`;

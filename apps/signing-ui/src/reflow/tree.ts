@@ -6,7 +6,7 @@ import { t, type Key } from "../strings.ts";
 
 const WITH_INLINES = new Set(["heading", "paragraph"]);
 /** What may stand in the document, in a list item and in a cell. */
-const FLOW = ["heading", "paragraph", "bulletList", "orderedList", "table", "horizontalRule"];
+const FLOW = ["heading", "paragraph", "bulletList", "orderedList", "table", "horizontalRule", "image"];
 const WITH_BLOCKS: Record<string, string[]> = {
   bulletList: ["listItem"],
   orderedList: ["listItem"],
@@ -44,12 +44,23 @@ function inline(node: unknown, fields: Set<string>): boolean {
   return typeof node.other === "string";
 }
 
+const size = (n: unknown) => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= 10000;
+
+/** A picture: its number, a size the server could have written, and its text. */
+function picture(node: Record<string, unknown>): boolean {
+  return node.content === undefined && node.align === undefined &&
+    Number.isInteger(node.ref) && (node.ref as number) >= 0 &&
+    size(node.width) && size(node.height) &&
+    typeof node.alt === "string" && node.alt.length <= 200;
+}
+
 function block(node: unknown, fields: Set<string>, allowed: string[]): boolean {
   if (!isObject(node) || typeof node.type !== "string") return false;
   const { type, content } = node;
   if (!allowed.includes(type)) return false;
   if (node.align !== undefined && !ALIGN.has(node.align as string)) return false;
   if (type === "horizontalRule") return content === undefined;
+  if (type === "image") return picture(node);
   if (!Array.isArray(content)) return false;
   if (type === "heading" && ![1, 2, 3].includes(node.level as number)) return false;
   for (const span of [node.colspan, node.rowspan]) {

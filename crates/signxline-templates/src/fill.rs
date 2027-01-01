@@ -53,6 +53,32 @@ impl Filled {
         false
     }
 
+    /// The document's pictures in the order they are written, the order
+    /// `reflow_tree` numbers them in (`ref`): the signing app fetches
+    /// picture `n` of the reflowed view as `pictures()[n]`.
+    pub fn pictures(&self) -> Vec<&Figure> {
+        fn walk<'a>(blocks: &'a [FilledBlock], out: &mut Vec<&'a Figure>) {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    Image { attrs } => out.push(attrs),
+                    TableHeader { content, .. }
+                    | TableCell { content, .. }
+                    | BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => walk(content, out),
+                    Heading { .. } | Paragraph { .. } | PageBreak | HorizontalRule => (),
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&self.body, &mut out);
+        out
+    }
+
     /// Whether the document has a picture. Servers older than #116 can't
     /// read such a document.
     pub fn has_pictures(&self) -> bool {

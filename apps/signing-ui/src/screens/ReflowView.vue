@@ -57,7 +57,7 @@ onMounted(async () => {
     <h2>{{ name }}</h2>
     <div v-if="tree" class="text" :lang="tree.language" :dir="direction(tree.language)">
       <p v-if="tree.headerLabel" class="label">{{ tree.headerLabel }}</p>
-      <Blocks :blocks="tree.blocks">
+      <Blocks :blocks="tree.blocks" :document="document">
         <template #field="{ id, option }"><slot name="field" :id="id" :option="option" /></template>
       </Blocks>
     </div>
@@ -87,6 +87,8 @@ onMounted(async () => {
   border-bottom: 0;
 }
 .reflow :deep(table) { border-collapse: collapse; }
+/* A picture is made smaller to fit the screen, keeping its shape. */
+.reflow :deep(.picture) { display: block; max-width: 100%; height: auto; }
 .reflow :deep(:is(th, td)) {
   border: 1px solid var(--border);
   padding: 0.25rem 0.5rem;

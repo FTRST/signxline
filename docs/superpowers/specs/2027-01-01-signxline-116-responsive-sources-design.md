@@ -144,8 +144,15 @@ reflowed view of the signing page.
   picture smaller, keeping its ratio, to fit its column and one page, draws
   it without smoothing (PDF/A forbids it) and tags it `Figure` with its
   `alt`, or as an artifact without one. The reflowed tree and `html()` write
-  the node of §3.3. Still to build: the image route, the signing app's
-  node, CSS `url(…)` refusals (§3.4).
+  the node of §3.3. The image route and the signing app's node are built
+  too: `Filled::pictures()` lists the pictures in the order the tree numbers
+  them, the route answers picture `n` of a document the signer may read in
+  the reflow step (404 past the last one, for a document without a reflow
+  or one the signer can't see), and the app draws `<img class="picture">`
+  from that route with `alt`, `width` and `height`, made smaller to fit the
+  screen. The app refuses an `image` node with content, a number below
+  zero, a size outside 1–10000 or no `alt` string (the pages show instead).
+  Still to build: CSS `url(…)` refusals (§3.4).
 
 ### 3.3 Where the bytes are kept and how they are shown
 

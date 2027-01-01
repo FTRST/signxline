@@ -1403,25 +1403,7 @@ fn png_url(w: u32, h: u32) -> String {
 }
 
 fn figure(doc: &HtmlDocument) -> Vec<Figure> {
-    fn walk(blocks: &[FilledBlock], out: &mut Vec<Figure>) {
-        for b in blocks {
-            match b {
-                Block::Image { attrs } => out.push(attrs.clone()),
-                Block::BulletList { content }
-                | Block::OrderedList { content, .. }
-                | Block::ListItem { content }
-                | Block::Table { content }
-                | Block::TableRow { content }
-                | Block::TableCell { content, .. }
-                | Block::TableHeader { content, .. }
-                | Block::KeepTogether { content } => walk(content, out),
-                _ => (),
-            }
-        }
-    }
-    let mut out = vec![];
-    walk(&doc.filled.body, &mut out);
-    out
+    doc.filled.pictures().into_iter().cloned().collect()
 }
 
 #[test]
@@ -1499,6 +1481,9 @@ fn pictures_are_blocks_of_their_own() {
         tree[1]["content"][0]["content"][0],
         serde_json::json!({"type": "image", "ref": 1, "width": 6, "height": 4, "alt": ""})
     );
+    // pictures() keeps the same order, the one the route fetches by.
+    let widths: Vec<u32> = doc.filled.pictures().iter().map(|f| f.width).collect();
+    assert_eq!(widths, [30, 6]);
 }
 
 #[test]

@@ -229,6 +229,16 @@ pub struct Figure {
     pub alt: Option<String>,
 }
 
+impl Figure {
+    /// The bytes the worker wrote; `None` when `data` isn't base64.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.data)
+            .ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Heading {

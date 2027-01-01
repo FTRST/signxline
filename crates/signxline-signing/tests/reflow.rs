@@ -13,6 +13,7 @@ on_both_databases! {
     sized_fields_keep_their_tree,
     notes_show_to_their_own_signer,
     radios_are_one_field_of_their_group,
+    pictures_are_fetched_by_their_number,
 }
 
 use axum::http::{Method, StatusCode};
@@ -712,4 +713,95 @@ async fn radios_are_one_field_of_their_group() {
         "{}",
         got.body
     );
+}
+
+/// A `data:` URL of a `w` × `h` PNG.
+fn png_url(w: u32, h: u32) -> String {
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    let mut w8 = e.write_header().unwrap();
+    w8.write_image_data(&vec![7; (w * h * 3) as usize]).unwrap();
+    w8.finish().unwrap();
+    format!("data:image/png;base64,{}", STANDARD.encode(out))
+}
+
+/// GET `path` of the session, answered as bytes.
+async fn raw(s: &Signing, b: &Browser, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = axum::http::Request::builder()
+        .uri(format!("/signing/api/sessions/{}{path}", b.id))
+        .header(axum::http::header::USER_AGENT, "Test browser")
+        .header(axum::http::header::HOST, common::HOST)
+        .header(axum::http::header::COOKIE, &b.cookie)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let got = s.request_raw(req).await;
+    let (status, headers) = (got.status(), got.headers().clone());
+    let bytes = axum::body::to_bytes(got.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+/// Pictures of an HTML source (#116, spec §3.3): the tree numbers them, and
+/// the signing app fetches each by its number, as the bytes the worker wrote
+/// again with a fixed content type, with the same access as the tree.
+async fn pictures_are_fetched_by_their_number() {
+    let s = signing().await;
+    let source = format!(
+        "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p><img src=\"{}\" alt=\"Logo\"></p><ul><li><img src=\"{}\" width=\"6\"></li></ul>\
+<p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>",
+        png_url(3, 2),
+        png_url(5, 4)
+    );
+    let id = draft_with(
+        &s,
+        json!({"documents": [{"documentId": "1", "name": "Terms",
+            "htmlDefinition": {"source": source}}]}),
+    )
+    .await;
+    send(&s, id).await;
+    let token = s.invitation().await;
+    let early = s.enter("link", &token).await;
+    let before = call(&s, &early, "/documents/1/reflow/images/0").await;
+    assert_eq!(before.error(), "wrong_step", "{before:?}");
+    let b = fields_step_at(&s, &token).await;
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let mut images = Vec::new();
+    nodes(&got.body["reflow"]["blocks"], "ref", &mut images);
+    assert_eq!(
+        images,
+        vec![
+            &json!({"type": "image", "ref": 0, "width": 3, "height": 2, "alt": "Logo"}),
+            &json!({"type": "image", "ref": 1, "width": 6, "height": 5, "alt": ""}),
+        ],
+        "{}",
+        got.body
+    );
+    // The tree holds no picture bytes: they come from the route.
+    assert!(!got.body.to_string().contains("base64"), "{}", got.body);
+    for (n, width) in [(0, 3), (1, 5)] {
+        let (status, headers, bytes) =
+            raw(&s, &b, &format!("/documents/1/reflow/images/{n}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/png");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["content-disposition"], "inline");
+        assert_eq!(headers["cache-control"], "private, no-store");
+        let info = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(info.info().width, width);
+    }
+    for path in [
+        "/documents/1/reflow/images/2",
+        "/documents/2/reflow/images/0",
+        "/documents/9/reflow/images/0",
+    ] {
+        let (status, _, _) = raw(&s, &b, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 }
