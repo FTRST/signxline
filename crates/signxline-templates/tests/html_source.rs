@@ -387,7 +387,10 @@ fn field_elements() {
         "<span data-ds-type=\"radioGroup\"></span>",
         "\"radioGroup\"",
     );
-    refused("<span data-ds-type=\"list\"></span>", "\"list\"");
+    refused(
+        "<span data-ds-type=\"list\"></span>",
+        "A list field is a <select>",
+    );
     refused("<span data-ds-type=\"note\"></span>", "\"note\"");
     refused(
         "<ds-signature data-ds-type=\"text\"></ds-signature>",
@@ -517,6 +520,103 @@ fn field_attributes() {
     );
     shown(
         "<table><tr><th>h</th></tr><tr><th><input data-ds-type=\"text\"></th><td>x</td></tr></table>",
+    );
+}
+
+/// #116, spec §5.1: a `<select data-ds-type="list">` is a drop-down whose
+/// `<option>`s are its items; its options are never read as text.
+#[test]
+fn list_fields() {
+    let doc = read(
+        "<p>Colour: <select data-ds-type=\"list\" name=\"colour\" title=\"Pick one\">\
+         <option value=\"r\">Red</option>\n  <option value=\"g\" selected>  Dark\n green </option>\
+         </select> done</p>",
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>Colour: <span data-ds-type=\"list\" data-ds-role=\"Signer\" data-tab-label=\"colour\">Pick one</span> done</p></div>"
+    );
+    let t = &doc.tabs[0];
+    assert_eq!((t.spot.as_str(), t.kind), ("colour", SpotKind::List));
+    let items: Vec<_> = t
+        .input
+        .list_items
+        .iter()
+        .map(|i| (i.text.as_deref(), i.value.as_deref(), i.selected.as_deref()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (Some("Red"), Some("r"), None),
+            (Some("Dark green"), Some("g"), Some("true"))
+        ]
+    );
+    assert_eq!(t.input.required.as_deref(), Some("true"));
+    assert!(doc.filled.has_new_field_kinds());
+    assert!(
+        !read("<p><span data-ds-type=\"text\"></span></p>")
+            .unwrap()
+            .filled
+            .has_new_field_kinds()
+    );
+    // A list in a table cell is found too.
+    assert!(read(
+        "<table><tr><td><select data-ds-type=\"list\"><option value=\"a\">A</option></select></td></tr></table>"
+    )
+    .unwrap()
+    .filled
+    .has_new_field_kinds());
+    let opt = |o: &str| format!("<p><select data-ds-type=\"list\">{o}</select></p>");
+    refused(&opt(""), "1 to 100 options");
+    refused(
+        &opt(&"<option value=\"v\">t</option>".repeat(101)),
+        "1 to 100 options",
+    );
+    read(&opt(&"<option value=\"v\">t</option>".repeat(100))).unwrap();
+    refused(
+        &opt("<option value=\"a\" selected>A</option><option value=\"b\" selected>B</option>"),
+        "At most one option",
+    );
+    refused(&opt("<option>A</option>"), "needs a value");
+    refused(&opt("<option value=\"\">A</option>"), "needs a value");
+    refused(
+        &opt("<option value=\"a\"> </option>"),
+        "text must be 1 to 100",
+    );
+    refused(
+        &opt(&format!("<option value=\"a\">{}</option>", "x".repeat(101))),
+        "text must be 1 to 100",
+    );
+    read(&opt(&format!(
+        "<option value=\"{0}\">{0}</option>",
+        "x".repeat(100)
+    )))
+    .unwrap();
+    refused(
+        &opt(&format!("<option value=\"{}\">A</option>", "x".repeat(101))),
+        "needs a value",
+    );
+    refused(
+        &opt("<option value=\"a\" style=\"display:none\">A</option>"),
+        "takes only value and selected: style",
+    );
+    refused(
+        &opt("<optgroup label=\"g\"><option value=\"a\">A</option></optgroup>"),
+        "<optgroup> isn't read",
+    );
+    refused(&opt("hello<option value=\"a\">A</option>"), "not text");
+    for a in ["value=\"a\"", "checked", "maxlength=\"3\""] {
+        refused(
+            &format!(
+                "<p><select data-ds-type=\"list\" {a}><option value=\"a\">A</option></select></p>"
+            ),
+            "isn't taken by a list field",
+        );
+    }
+    refused(
+        "<p><input data-ds-type=\"list\"></p>",
+        "A list field is a <select>",
     );
 }
 

@@ -80,6 +80,16 @@ test("a document from HTML opens as text on a phone, each field in its line", as
   expect(buttons(place)).toContain("Page view of order.html");
 });
 
+test("a list field of an HTML source is a drop-down in its line (#116)", async () => {
+  const size = { ...field("Size", "list", 200), options: [{ text: "Small", value: "s" }, { text: "Large", value: "l" }] };
+  const blocks: Block[] = [{ type: "paragraph", content: [{ text: "Size: " }, { field: "Size" }, { text: " " }, { other: "list" }] }];
+  const { place } = await open(390, html([size]), tree(blocks));
+  const text = place.querySelector<HTMLElement>("[data-reflow]")!;
+  const options = [...text.querySelectorAll('[data-field="Size"] select option')].map(o => o.textContent?.trim());
+  expect(options).toEqual(expect.arrayContaining(["Small", "Large"]));
+  expect(text.querySelector(".other")?.textContent).toBe("Field for another signer: List");
+});
+
 test("one value whichever way the document is shown", async () => {
   const { place, calls } = await open(390, html(), tree(), { status: 204 });
   const town = place.querySelector<HTMLInputElement>('[data-reflow] [data-field="Town"] input')!;

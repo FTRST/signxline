@@ -340,6 +340,8 @@ pub enum SpotKind {
     /// The resolved document only: a native template has no number spot.
     Number,
     Checkbox,
+    /// The resolved document only: a drop-down of an HTML source (#116).
+    List,
 }
 
 pub type Marks = Vec<Mark>;

@@ -41,13 +41,17 @@ use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
 /// The newest version of the stored resolved document (`reflow_document`)
-/// this server reads. Version 2 has merged cells (#116); a document without
+/// this server reads. Version 2 has merged cells and list fields (#116); a document without
 /// them is still written as version 1, so a server older than them reads it.
 pub const REFLOW_VERSION: u8 = 2;
 
 /// The version a resolved document is stored with: the oldest that holds it.
 fn stored_version(filled: &signxline_templates::Filled) -> u8 {
-    if filled.has_merged_cells() { 2 } else { 1 }
+    if filled.has_merged_cells() || filled.has_new_field_kinds() {
+        2
+    } else {
+        1
+    }
 }
 
 /// The page of an HTML source. The public pages say nothing of it: our
@@ -85,6 +89,7 @@ pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
         TabType::Text => SpotKind::Text,
         TabType::Number => SpotKind::Number,
         TabType::Checkbox => SpotKind::Checkbox,
+        TabType::List => SpotKind::List,
         _ => return None,
     })
 }
@@ -102,6 +107,7 @@ pub fn tab_type(kind: SpotKind) -> TabType {
         SpotKind::Text => TabType::Text,
         SpotKind::Number => TabType::Number,
         SpotKind::Checkbox => TabType::Checkbox,
+        SpotKind::List => TabType::List,
     }
 }
 
@@ -741,7 +747,14 @@ mod tests {
             page: html_page(),
             remove_empty_tags: Vec::new(),
         };
-        signxline_templates::read_html(source, &settings, &[], &[])
+        let signer = signxline_templates::HtmlRecipient {
+            id: "1".into(),
+            role_name: None,
+            signer: true,
+            names: None,
+            roles: None,
+        };
+        signxline_templates::read_html(source, &settings, &[signer], &[])
             .unwrap()
             .filled
     }
@@ -752,6 +765,9 @@ mod tests {
         let merged =
             read("<table><tr><td>a</td><td>b</td></tr><tr><td colspan=\"2\">c</td></tr></table>");
         assert_eq!((stored_version(&plain), stored_version(&merged)), (1, 2));
+        let list =
+            read("<p><select data-ds-type=\"list\"><option value=\"a\">A</option></select></p>");
+        assert_eq!(stored_version(&list), 2);
         for (version, filled, ok) in [
             (1, &plain, true),
             (2, &merged, true),

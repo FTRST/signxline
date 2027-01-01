@@ -11,7 +11,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, QualName, ns, parse_document};
 use serde::{Deserialize, Serialize};
-use signxline_core::tabs::TabInput;
+use signxline_core::tabs::{ListItemInput, TabInput};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,6 +155,18 @@ struct TabWire {
     locked: Option<String>,
     max_length: Option<String>,
     input_recipient_id: Option<String>,
+    /// A list field's options (#116).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    list_items: Vec<ItemWire>,
+}
+
+/// An item of a list field on the wire.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemWire {
+    text: Option<String>,
+    value: Option<String>,
+    selected: Option<String>,
 }
 
 impl From<HtmlTab> for TabWire {
@@ -174,6 +186,15 @@ impl From<HtmlTab> for TabWire {
             locked: input.locked,
             max_length: input.max_length,
             input_recipient_id: input.recipient_id,
+            list_items: input
+                .list_items
+                .into_iter()
+                .map(|i| ItemWire {
+                    text: i.text,
+                    value: i.value,
+                    selected: i.selected,
+                })
+                .collect(),
         }
     }
 }
@@ -195,6 +216,15 @@ impl From<TabWire> for HtmlTab {
                 locked: w.locked,
                 max_length: w.max_length,
                 recipient_id: w.input_recipient_id,
+                list_items: w
+                    .list_items
+                    .into_iter()
+                    .map(|i| ListItemInput {
+                        text: i.text,
+                        value: i.value,
+                        selected: i.selected,
+                    })
+                    .collect(),
                 ..Default::default()
             },
         }
@@ -569,7 +599,7 @@ fn logged(name: &str, list: &[&str], other: &str) -> String {
     if list.contains(&name) { name } else { other }.to_owned()
 }
 
-const KINDS: [SpotKind; 10] = [
+const KINDS: [SpotKind; 11] = [
     SpotKind::Sign,
     SpotKind::Initial,
     SpotKind::Date,
@@ -580,6 +610,7 @@ const KINDS: [SpotKind; 10] = [
     SpotKind::Text,
     SpotKind::Number,
     SpotKind::Checkbox,
+    SpotKind::List,
 ];
 
 /// Attributes that change what a field's tab does, refused as JSON tabs
@@ -606,6 +637,11 @@ const SPOT_ATTRS: [&str; 11] = [
     "readonly",
     "maxlength",
 ];
+
+/// The options of a list field, and the characters of each one's text and
+/// value: our choice, as `listItems` has no documented limit (#116).
+const MAX_LIST_ITEMS: usize = 100;
+const MAX_LIST_TEXT: usize = 100;
 
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
@@ -1497,7 +1533,11 @@ impl Reader<'_> {
             );
         }
         if spot {
-            self.spot(&tag, &attrs, path, flow, place);
+            self.spot(node, &tag, &attrs, path, flow, place);
+            // A list's options are read as its items, never as text.
+            if tag == "select" && attr(&attrs, "data-ds-type") == Some("list") {
+                return;
+            }
             // `<ds-signature/>` isn't self-closing in HTML: what follows it
             // became its child. It stays after the field, as written.
             return self.children(node, path, flow, marks, place);
@@ -1928,7 +1968,16 @@ impl Reader<'_> {
         }
     }
 
-    fn spot(&mut self, tag: &str, attrs: &[Attribute], path: &str, flow: &mut Flow, place: Place) {
+    #[allow(clippy::too_many_arguments)]
+    fn spot(
+        &mut self,
+        node: usize,
+        tag: &str,
+        attrs: &[Attribute],
+        path: &str,
+        flow: &mut Flow,
+        place: Place,
+    ) {
         let kind = match (tag, attr(attrs, "data-ds-type")) {
             ("ds-signature", None | Some("sign")) => SpotKind::Sign,
             (_, Some(k)) if tag != "ds-signature" => match KINDS.iter().find(|x| x.name() == k) {
@@ -1951,6 +2000,13 @@ impl Reader<'_> {
         };
         let role = self.spot_recipient(attrs, path);
         let mut ok = role.is_some();
+        let mut list_items = Vec::new();
+        if kind == SpotKind::List {
+            match self.list_items(node, tag, attrs, path) {
+                Some(items) => list_items = items,
+                None => ok = false,
+            }
+        }
         let name = attr(attrs, "name");
         let title = attr(attrs, "title");
         if name.is_some_and(|n| !(1..=60).contains(&n.chars().count()) || n.len() > MAX_SPOT_ID) {
@@ -2026,6 +2082,7 @@ impl Reader<'_> {
             locked: flag("readonly"),
             max_length: attr(attrs, "maxlength").map(str::to_owned),
             recipient_id: Some(role.clone()),
+            list_items,
             ..Default::default()
         };
         self.out_tabs.push(HtmlTab {
@@ -2044,6 +2101,146 @@ impl Reader<'_> {
             width,
         };
         self.place_spot(spot, path, flow, place)
+    }
+
+    /// The items of a `list` field: the `<option>` children of its
+    /// `<select>` (#116, spec §5.1). `None` when a problem was added.
+    fn list_items(
+        &mut self,
+        node: usize,
+        tag: &str,
+        attrs: &[Attribute],
+        path: &str,
+    ) -> Option<Vec<ListItemInput>> {
+        if tag != "select" {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A list field is a <select> with <option> children.",
+            );
+            return None;
+        }
+        let mut ok = true;
+        for a in ["value", "checked", "maxlength"] {
+            if attr(attrs, a).is_some() {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!("{a} isn't taken by a list field: mark the chosen <option> selected."),
+                );
+                ok = false;
+            }
+        }
+        let mut items = Vec::new();
+        let mut n = 0;
+        for c in self.nodes[node].children.clone() {
+            match &self.nodes[c].data {
+                Data::Text(t) if t.trim_matches(is_space).is_empty() => (),
+                Data::Text(_) => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        "A list field holds only <option> elements, not text.",
+                    );
+                    ok = false;
+                }
+                Data::Element { name, attrs } if &*name.local == "option" => {
+                    n += 1;
+                    let p = element(path, "option", n);
+                    let attrs = attrs.clone();
+                    match self.list_item(c, &attrs, &p) {
+                        Some(item) => items.push(item),
+                        None => ok = false,
+                    }
+                }
+                Data::Element { name, .. } => {
+                    let why = if &*name.local == "optgroup" {
+                        "<optgroup> isn't read in a list field: put its options in the <select>."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "A list field holds only <option> elements: <{}> isn't one.",
+                            name.local
+                        )
+                    };
+                    self.problems.add(path, Code::Invalid, &why);
+                    ok = false;
+                }
+                Data::Document | Data::Other => (),
+            }
+        }
+        if !(1..=MAX_LIST_ITEMS).contains(&n) {
+            self.problems.add(
+                path,
+                Code::Limit,
+                &format!("A list field has 1 to {MAX_LIST_ITEMS} options."),
+            );
+            ok = false;
+        }
+        if items.iter().filter(|i| i.selected.is_some()).count() > 1 {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "At most one option of a list field can be selected.",
+            );
+            ok = false;
+        }
+        ok.then_some(items)
+    }
+
+    /// One `<option>` of a list: its text and `value`, each 1 to 100
+    /// characters, and whether it is `selected`.
+    fn list_item(&mut self, node: usize, attrs: &[Attribute], path: &str) -> Option<ListItemInput> {
+        let mut ok = true;
+        for a in attrs {
+            if !matches!(&*a.name.local, "value" | "selected") {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "An <option> of a list field takes only value and selected: {} isn't read.",
+                        a.name.local
+                    ),
+                );
+                ok = false;
+            }
+        }
+        let mut text = String::new();
+        for c in &self.nodes[node].children {
+            match &self.nodes[*c].data {
+                Data::Text(t) => text.push_str(t),
+                _ => ok = false,
+            }
+        }
+        let text = text
+            .split(is_space)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fits =
+            |s: &str| !s.is_empty() && s.chars().count() <= MAX_LIST_TEXT && spot_label_ok(s);
+        if !fits(&text) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                &format!("An <option>'s text must be 1 to {MAX_LIST_TEXT} characters, without control or direction characters."),
+            );
+            ok = false;
+        }
+        let value = attr(attrs, "value");
+        if !value.is_some_and(fits) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                &format!("An <option> needs a value of 1 to {MAX_LIST_TEXT} characters, without control or direction characters."),
+            );
+            ok = false;
+        }
+        ok.then(|| ListItemInput {
+            text: Some(text),
+            value: value.map(str::to_owned),
+            selected: attr(attrs, "selected").map(|_| "true".to_owned()),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

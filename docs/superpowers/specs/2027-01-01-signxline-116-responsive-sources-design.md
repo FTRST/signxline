@@ -208,6 +208,19 @@ fields off is refused as for JSON.
   whose `listItems` it keeps.
 - PDF and view: drawn as a box with the chosen text (empty until chosen).
   The view offers the list as a `select`, the same control the pages use.
+- Built: spot kind `list` (`SpotKind::List`, the resolved document only;
+  the template format's schema still refuses it). The option text is read
+  with its spaces collapsed as a browser shows it; an `<option>` takes only
+  `value` and `selected`, and any other attribute (`style`, `label`,
+  `disabled`, …) is refused by name, since options are never read as text.
+  Text beside the options and tags other than `<option>` are refused;
+  `value`, `checked` and `maxlength` on the `select` are refused by name (the
+  chosen option carries `selected`). `data-ds-type="list"` on anything but a
+  `<select>` is refused. The PDF draws the underline of a text field (the
+  list tab itself is drawn by the tab rules, as on pages), and the reflowed
+  view shows the signer's `select`; another signer's list is
+  `{"other": "list"}`, named "List". A document with a list spot is stored
+  as version 2.
 
 ### 5.2 `radioGroup` (one choice of several)
 

@@ -24,6 +24,35 @@ pub struct Filled {
 }
 
 impl Filled {
+    /// Whether a spot has a kind servers older than #116 don't know.
+    pub fn has_new_field_kinds(&self) -> bool {
+        let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
+        while let Some(blocks) = stack.pop() {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    Heading { content, .. } | Paragraph { content, .. } => {
+                        if content.iter().any(|i| {
+                            matches!(i, FilledInline::Spot { attrs } if attrs.kind == SpotKind::List)
+                        }) {
+                            return true;
+                        }
+                    }
+                    TableHeader { content, .. }
+                    | TableCell { content, .. }
+                    | BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => stack.push(content),
+                    PageBreak | HorizontalRule => (),
+                }
+            }
+        }
+        false
+    }
+
     /// Whether a cell spans more than one column or row. Servers older than merged
     /// cells can't lay such a document out (#116).
     pub fn has_merged_cells(&self) -> bool {

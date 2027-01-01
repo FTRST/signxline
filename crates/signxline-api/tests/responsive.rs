@@ -455,6 +455,57 @@ async fn markers_place_request_tabs() {
     assert_eq!(e.envelope_count().await, 2);
 }
 
+/// #116, spec §5.1: a `<select data-ds-type="list">` becomes a list tab
+/// with its options as items, a `listTabs` item is placed by its marker with
+/// its own items, and the resolved document is stored as version 2.
+#[tokio::test]
+async fn list_fields_become_list_tabs() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = draft(html_doc(json!({
+        "source": "<p>Size: <select data-ds-type=\"list\" name=\"size\">\
+            <option value=\"s\">Small</option><option value=\"l\" selected>Large</option>\
+            </select></p><p>Colour: {{\"tabLabel\": \"colour\"}}</p>",
+    })));
+    body["recipients"]["signers"][0]["tabs"] = json!({"listTabs": [{
+        "documentId": "1", "tabLabel": "colour",
+        "listItems": [{"text": "Red", "value": "r"}, {"text": "Blue", "value": "b"}],
+    }]});
+    let id = envelope_id(&create(&e, &token, &body).await);
+    let tabs = tabs_of(&e, &token, id).await;
+    let lists = tabs["listTabs"].as_array().expect("list tabs");
+    assert_eq!(lists.len(), 2, "{tabs}");
+    let by_label = |l: &str| {
+        lists
+            .iter()
+            .find(|t| t["tabLabel"] == l)
+            .unwrap_or_else(|| panic!("{l}: {tabs}"))
+    };
+    let size = by_label("size");
+    let items: Vec<_> = size["listItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["text"].clone(), i["value"].clone(), i["selected"].clone()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (json!("Small"), json!("s"), json!("false")),
+            (json!("Large"), json!("l"), json!("true"))
+        ],
+        "{tabs}"
+    );
+    assert_eq!(size["value"], "l", "{tabs}");
+    let colour = by_label("colour");
+    assert_eq!(colour["listItems"][1]["text"], "Blue", "{tabs}");
+    assert_eq!(colour["pageNumber"], "1", "{tabs}");
+    let stored = reflow_of(&e, id).await.expect("the resolved document");
+    let stored: Value = serde_json::from_slice(&stored.document).unwrap();
+    assert_eq!(stored["version"], 2);
+    assert_eq!(stored["spots"].as_array().unwrap().len(), 2, "{stored}");
+}
+
 /// The reader's refusals name the tag; a tab rule's refusal of a field made
 /// by a tag names the field in the source.
 #[tokio::test]

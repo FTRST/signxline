@@ -22,6 +22,7 @@ impl SpotKind {
             Self::Text => "text",
             Self::Number => "number",
             Self::Checkbox => "checkbox",
+            Self::List => "list",
         }
     }
 }
