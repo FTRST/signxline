@@ -240,6 +240,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "group_brands",
         sql: include_str!("../../migrations/sqlite/0036_group_brands.sql"),
     },
+    Migration {
+        version: 37,
+        name: "reflow_v2",
+        sql: include_str!("../../migrations/sqlite/0037_reflow_v2.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers

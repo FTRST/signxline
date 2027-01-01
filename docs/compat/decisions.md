@@ -3260,7 +3260,10 @@ explicit opt-out.
     inch, and it is made smaller to fit its column and one page. The
     styles that size a picture are refused on `<img>` by name, so one way
     sizes it. An image inside a paragraph, list item or cell starts a block
-    of its own there; inside a heading, or carrying a field, it is refused.
+    of its own there (the PDF and the text view show the same; nothing is
+    lost, and true inline pictures would be a change of their own, agreed
+    with the maintainer on #116); inside a heading, or carrying a field, it
+    is refused.
     A style that shows a picture (`url(…)`, `image-set(…)`, `element(…)`,
     …, whatever the property) is refused by name, since dropping it would
     hide a picture; gradients are dropped like any other look.
@@ -3349,7 +3352,7 @@ explicit opt-out.
 ## D-0244: The phone-friendly view
 
 - **Basis:** signxline's own signing page.
-- **Status:** Built in Plan 2.4.
+- **Status:** Built in Plan 2.4; the tree's pictures, cell spans and list, radio and note spots added for issue #116.
 - **Decision:** The signing app fetches a JSON tree for each document when it
   is opened and draws it with its own components, never the sender's markup.
   It honours `maxScreenWidth` and the toggle. Another recipient's field shows
@@ -3396,7 +3399,7 @@ explicit opt-out.
 
 - **Basis:** DocuSign's guide describes field tags and JSON markers. Many
   details are not described.
-- **Status:** Built in Plan 2.4.
+- **Status:** Built in Plan 2.4; list, radioGroup and note fields and the narrowing of wide fields added for issue #116.
 - **Decision:** Take fields from `data-ds-type` tags in thirteen kinds and from
   `{{"tabLabel": ...}}` and `{{"groupName": ..., "value": ...}}` markers
   that a request tab names. A request tab on an
@@ -3470,7 +3473,7 @@ explicit opt-out.
 ## D-0249: Storage of a reflowed document
 
 - **Basis:** signxline's own storage.
-- **Status:** Built in Plan 2.4.
+- **Status:** Built in Plan 2.4; version 2 of the stored document and its migration added for issue #116.
 - **Decision:** One migration adds nullable `reflow_kind`,
   `reflow_document`, `reflow_max_screen_width`, `reflow_toggle`,
   `reflow_header_label` and `reflow_remove_empty_tags` to `document`; the
@@ -3479,7 +3482,11 @@ explicit opt-out.
   - **Issue #116.** Pictures are kept inside the stored resolved document,
     as base64 of the rewritten bytes; no new column or table. A document
     with pictures, merged cells, or list, radio or note spots is stored as
-    version 2, and every other document as version 1, as before.
+    version 2, and every other document as version 1, as before. A server
+    older than #116 answers `500` for a version-2 document, so a migration
+    of its own that changes no table is marked `oldest-server: this`: all
+    servers stop once for the upgrade instead of failing a signer midway
+    (maintainer, #116).
 - **Rationale:** Older documents read NULL and behave as before. Servers older
   than the migration must not replace such a document, so it is marked
   `oldest-server: this`.

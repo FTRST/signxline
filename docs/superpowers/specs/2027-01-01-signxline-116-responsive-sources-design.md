@@ -1,11 +1,10 @@
 # Responsive signing: images, merged cells, and list, radioGroup and note fields in HTML sources (#116)
 
-Status: draft of 2027-01-01. The decisions in §9 are the builder's. The
-maintainer hasn't seen them yet, and the claim on #116 is confirmed (label
-`claimed`, 2026-12-31). §10 lists what the maintainer should look at
-first.
+Status: agreed with the maintainer on #116 (2027-01-01 22:24 UTC); §10
+records his answers. The claim on #116 is confirmed (label `claimed`,
+2026-12-31).
 
-Sources: main at 6060eb75; the Plan 2.4 design
+Sources: main at c269ff16; the Plan 2.4 design
 (`2026-12-27-signxline-plan-2.4-responsive-signing-design.md`, §4, §4.1, §6,
 §8), D-0241, D-0244, D-0246, D-0249; the public pages
 [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive.md)
@@ -362,9 +361,12 @@ fields off is refused as for JSON.
   reflow fetch and the previews (`stored_reflow`), and its layout code would
   never have made one. To keep a rolling upgrade from mixing them, one
   migration with no table change (`SELECT 1;`) carries `-- oldest-server:
-  this` (number taken at merge). Question 2 in §10 asks whether the
-  maintainer prefers that, or a version-2 document that an older server
-  falls back from (it can't: old code is fixed), or no fence at all.
+  this` (number taken at merge; `0037_reflow_v2` at c269ff16). Agreed
+  (§10, answer 2): a `500` in the middle of signing is worse than stopping
+  all servers once, and `0035` on main already asks for that in the next
+  release. The migration stays one of its own, since #116 may land in a
+  later release; its comment says it changes no table, and the changelog's
+  "Upgrade" section has a line for it.
 - No new column or table.
 
 ## 7. Security
@@ -403,7 +405,7 @@ fields off is refused as for JSON.
 ## 9. Decisions
 
 No new IDs: Plan 2.4's block (D-0240 to D-0249) is full, so these amend its
-entries in place (question 1 in §10).
+entries in place, and each entry's `Status` line names #116 (§10, answer 1).
 
 | Amends | Choice |
 |---|---|
@@ -413,16 +415,16 @@ entries in place (question 1 in §10).
 | D-0244 | The reflowed tree gains `image` (with a fetch route) and cell spans; another recipient's note shows as `{"other": "note"}`. |
 | D-0249 | Images kept inside the stored resolved document; version 2 only for documents that use the new parts; a fence migration with `oldest-server: this`. |
 
-## 10. For the maintainer first
+## 10. The maintainer's answers (#116, 2027-01-01)
 
-1. **Decision IDs.** Plan 2.4's block is full. Is amending D-0241, D-0244,
-   D-0246 and D-0249 in place right, or do you want a new block for #116?
-2. **Rolling upgrade.** An old server answers 500 for a version-2 resolved
-   document. Is an empty migration with `oldest-server: this` the right
-   fence, or do you accept that, during an upgrade, an old process can fail
-   the reflow fetch of a new document (the app then shows the pages)?
-3. **Images inline.** An image inside a paragraph starts its own block (one
-   line lower than the text beside it). Is that acceptable, or should small
-   inline images (icons) stay refused until the layout has inline pictures?
-4. **One PR.** The five parts touch the same reader, layout and view. Is one
-   PR for all five right, as AGENTS.md says, even though it will be large?
+1. **Decision IDs:** amend D-0241, D-0244, D-0246 and D-0249 in place,
+   naming #116 in each `Status` line. Done.
+2. **Rolling upgrade:** the migration marked `-- oldest-server: this`, a
+   migration of its own, its comment saying it changes no table, and a line
+   in the changelog's "Upgrade" section. Done (`0037_reflow_v2`, §6).
+3. **An image inside a paragraph:** a block of its own is acceptable; the
+   matrix row says so, so senders know before they try. Real inline
+   pictures can be a ticket of their own. Done (D-0241, matrix row).
+4. **One pull request:** yes, all five parts in one.
+
+The other choices of §9 are accepted as they are.
