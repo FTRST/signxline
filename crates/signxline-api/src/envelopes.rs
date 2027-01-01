@@ -704,7 +704,15 @@ pub(crate) fn transition_error(e: TransitionError) -> ApiError {
 
 /// A store error: a server fault. Store errors carry no request value.
 pub fn store_error(e: StoreError) -> ApiError {
-    ApiError::internal("store", &e)
+    match e {
+        // Another writer held the database for the whole wait: `503` with
+        // `Retry-After`, as when no render slot is free (#118).
+        StoreError::Busy(_) => {
+            tracing::warn!(error = %e, "the database stayed busy");
+            ApiError::Busy
+        }
+        e => ApiError::internal("store", &e),
+    }
 }
 
 /// Why a create failed, and so whether its blobs are deleted.
@@ -1040,7 +1048,7 @@ async fn account_rules(
     state: &ApiState,
     account: AccountId,
 ) -> Result<(Rules, AccountFields), ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let read = rules_and_fields(&mut *tx, state, account).await?;
     tx.rollback().await.map_err(store_error)?;
     Ok(read)
@@ -1747,7 +1755,12 @@ pub async fn get_envelope(
     let with_tabs = includes.recipients && includes_tabs(query.include.as_deref());
 
     crate::timers::expire_for_read(&state, &caller, envelope_id).await?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let writer = caller.writer();
+    let mut tx = crate::signing_groups::begin_observed(
+        &state,
+        &[Target::new(&state, &writer, envelope_id, None)],
+    )
+    .await?;
     let row = tx
         .get_envelope(
             caller.account.id,
@@ -1758,9 +1771,6 @@ pub async fn get_envelope(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    let writer = caller.writer();
-    crate::signing_groups::observe(&mut *tx, &Target::new(&state, &writer, envelope_id, None))
-        .await?;
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
     let policy = tx
         .workflow(caller.account.id, envelope_id)
@@ -2310,8 +2320,9 @@ impl Gathered {
         Err(ApiError::Busy)
     }
 
+    /// Only reads, so it takes no write lock (#118).
     async fn read_once(target: &Target<'_>) -> Result<Option<Self>, ApiError> {
-        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let mut tx = target.state.store.begin_read().await.map_err(store_error)?;
         let rows = Self::read_in(&mut *tx, target).await?;
         tx.rollback().await.map_err(store_error)?;
         Ok(rows)
@@ -2846,6 +2857,21 @@ mod tests {
     use super::{Bytes, Received, release_uploads, send_budget, transition_error};
     use crate::config::ApiConfig;
     use crate::error::ApiError;
+
+    /// A database that stayed busy is `503` with `Retry-After`; other faults
+    /// stay `500` (#118).
+    #[test]
+    fn a_busy_store_is_503() {
+        use axum::response::IntoResponse;
+        use signxline_store::StoreError;
+        let busy = super::store_error(StoreError::Busy("database is locked".into()));
+        assert_eq!(busy, ApiError::Busy);
+        let r = busy.into_response();
+        assert_eq!(r.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[axum::http::header::RETRY_AFTER], "5");
+        let other = super::store_error(StoreError::Db("disk I/O error".into()));
+        assert_eq!(other, ApiError::Internal);
+    }
 
     #[test]
     fn transition_errors_map_to_codes() {

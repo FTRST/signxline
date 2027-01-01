@@ -819,7 +819,7 @@ pub(crate) async fn read(
     state: &ApiState,
     caller: &Caller,
 ) -> Result<Map<String, Value>, ApiError> {
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let current = Current::read(&mut *tx, state, caller.account.id).await?;
     tx.rollback().await.map_err(store_error)?;
     Ok(current.answer(caller.viewer.is_admin()))

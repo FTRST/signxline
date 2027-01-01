@@ -55,6 +55,10 @@ pub enum AuthError {
     /// configuration. `500` with an empty body.
     #[error("the server could not check the request's credentials")]
     ServerError,
+    /// The store stayed locked for the whole wait (issue #118): `503` with
+    /// `Retry-After` and an empty body.
+    #[error("the store was busy")]
+    Busy,
 }
 
 impl IntoResponse for AuthError {
@@ -67,8 +71,14 @@ impl IntoResponse for AuthError {
             ),
             AuthError::UserAuthenticationFailed => (StatusCode::UNAUTHORIZED, None),
             AuthError::ServerError => (StatusCode::INTERNAL_SERVER_ERROR, None),
+            AuthError::Busy => (StatusCode::SERVICE_UNAVAILABLE, None),
         };
         let mut res = status.into_response();
+        if self == AuthError::Busy {
+            let crate::limits::RetryAfter(secs) = crate::limits::BUSY_RETRY;
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
         if let Some(challenge) = challenge {
             res.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
@@ -221,7 +231,7 @@ async fn read_user(
     store: &dyn Store,
     id: UserId,
 ) -> Result<(Option<User>, Vec<Membership>), StoreError> {
-    let mut tx = store.begin().await?;
+    let mut tx = store.begin_read().await?;
     let user = tx.get_user(id).await?;
     let accounts = if user.is_some() {
         tx.memberships_for_user(id).await?
@@ -235,7 +245,11 @@ async fn read_user(
 /// Logs why a check could not be made, then refuses with `500`. The
 /// error texts of the store and the signing keys name key IDs and database
 /// errors, never a token, a header or a path value.
-pub(crate) fn server_error(what: &str, error: &dyn std::error::Error) -> AuthError {
+pub(crate) fn server_error(what: &str, error: &(dyn std::error::Error + 'static)) -> AuthError {
+    if crate::limits::is_busy(error) {
+        tracing::warn!(source = what, "the store stayed locked");
+        return AuthError::Busy;
+    }
     tracing::error!(source = what, error = %error, "credential check failed");
     AuthError::ServerError
 }

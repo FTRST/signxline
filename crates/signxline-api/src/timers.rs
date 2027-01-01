@@ -229,6 +229,17 @@ pub(crate) async fn expire_for_read(
     id: signxline_core::EnvelopeId,
 ) -> Result<(), ApiError> {
     let account = caller.account.id;
+    // Most reads find nothing due: look without the write lock first (#118).
+    let mut read = state.store.begin_read().await.map_err(store_error)?;
+    let policy = read.workflow(account, id).await.map_err(store_error)?;
+    // After the wait for a connection, during which the deadline can pass.
+    let now = crate::write::millis(now_millis(&*state.oauth.clock));
+    let due = policy
+        .is_some_and(|p| p.failure_code.is_none() && p.expires_at.is_some_and(|at| at <= now));
+    read.rollback().await.map_err(store_error)?;
+    if !due {
+        return Ok(());
+    }
     let mut tx = state.store.begin().await.map_err(store_error)?;
     if tx
         .workflow(account, id)

@@ -326,6 +326,24 @@ impl Limiter {
     }
 }
 
+/// The wait a client is told when the store stayed locked for its whole
+/// wait (issue #118): `503` with this `Retry-After`, as the API answers.
+pub(crate) const BUSY_RETRY: RetryAfter = RetryAfter(5);
+
+/// Whether `error` is the store's [`StoreError::Busy`]: the database stayed
+/// locked for the whole wait, so the request may succeed a moment later.
+///
+/// [`StoreError::Busy`]: signxline_store::StoreError::Busy
+pub(crate) fn is_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::signing::KeyError;
+    use signxline_store::StoreError;
+    matches!(error.downcast_ref(), Some(StoreError::Busy(_)))
+        || matches!(
+            error.downcast_ref(),
+            Some(KeyError::Store(StoreError::Busy(_)))
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -582,5 +600,41 @@ mod tests {
             .unwrap();
         let shown = format!("{l:?}");
         assert!(!shown.contains("ada"), "{shown}");
+    }
+
+    /// A store that stayed locked is `503` with `Retry-After` on every kind
+    /// of answer (issue #118); any other store error stays `500`.
+    #[test]
+    fn a_busy_store_is_503() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use signxline_store::StoreError;
+
+        let busy = StoreError::Busy("database is locked".into());
+        let other = StoreError::Db("disk I/O error".into());
+        assert!(super::is_busy(&busy));
+        assert!(!super::is_busy(&other));
+        let keys = crate::signing::KeyError::Store(StoreError::Busy("database is locked".into()));
+        assert!(super::is_busy(&keys));
+        let answers = [
+            (
+                crate::bearer::server_error("t", &busy).into_response(),
+                crate::bearer::server_error("t", &other).into_response(),
+            ),
+            (
+                crate::pages::server_error("t", &busy).into_response(),
+                crate::pages::server_error("t", &other).into_response(),
+            ),
+            (
+                crate::code_grant::server_error("t", &busy).into_response(),
+                crate::code_grant::server_error("t", &other).into_response(),
+            ),
+        ];
+        for (busy, other) in answers {
+            assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(busy.headers()[header::RETRY_AFTER], "5");
+            assert_eq!(other.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(other.headers().get(header::RETRY_AFTER).is_none());
+        }
     }
 }

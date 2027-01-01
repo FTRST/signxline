@@ -25,6 +25,9 @@ pub enum OAuthError {
     /// `temporarily_unavailable`, the nearest registered code (RFC 6749
     /// §4.1.2.1).
     TooManyRequests(RetryAfter),
+    /// The store stayed locked for the whole wait (issue #118): `503` with
+    /// `Retry-After`, and `temporarily_unavailable` as for a rate limit.
+    Busy,
     ServerError,
 }
 
@@ -46,6 +49,7 @@ impl OAuthError {
             OAuthError::InvalidScope => "invalid_scope",
             OAuthError::ConsentRequired => "consent_required",
             OAuthError::TooManyRequests(_) => "temporarily_unavailable",
+            OAuthError::Busy => "temporarily_unavailable",
             OAuthError::ServerError => "server_error",
         }
     }
@@ -67,6 +71,7 @@ impl OAuthError {
                 "The user has not consented to the scopes this grant needs."
             }
             OAuthError::TooManyRequests(_) => "Too many requests. Try again later.",
+            OAuthError::Busy => "The server is busy. Try again in a few seconds.",
             OAuthError::ServerError => "The server could not complete the request.",
         }
     }
@@ -78,6 +83,7 @@ impl OAuthError {
         match self {
             OAuthError::InvalidClient => StatusCode::UNAUTHORIZED,
             OAuthError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            OAuthError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             OAuthError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
         }
@@ -105,7 +111,12 @@ impl IntoResponse for OAuthError {
                 HeaderValue::from_static(r#"Basic realm="signxline""#),
             );
         }
-        if let OAuthError::TooManyRequests(RetryAfter(secs)) = self {
+        let wait = match self {
+            OAuthError::TooManyRequests(wait) => Some(wait),
+            OAuthError::Busy => Some(crate::limits::BUSY_RETRY),
+            _ => None,
+        };
+        if let Some(RetryAfter(secs)) = wait {
             res.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }

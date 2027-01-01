@@ -98,7 +98,7 @@ pub use tabs::{
 pub trait Store: Send + Sync {
     /// Open envelopes with all recipients done acting and no live completion job.
     async fn completable(&self, limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError> {
-        self.begin().await?.completion_candidates(limit).await
+        self.begin_read().await?.completion_candidates(limit).await
     }
 
     fn driver(&self) -> Driver;
@@ -126,6 +126,15 @@ pub trait Store: Send + Sync {
     }
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError>;
+
+    /// A transaction that only reads: a statement in it that writes fails at
+    /// once, and so do row locks (`FOR UPDATE`) on PostgreSQL. On SQLite it
+    /// doesn't wait for the write lock or for this process's writers: it reads
+    /// beside a writer, as the database was at its first read. Use it where
+    /// nothing is written; a method that may write needs [`begin`](Self::begin).
+    async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        self.begin().await
+    }
 
     async fn ping(&self) -> Result<(), StoreError>;
 

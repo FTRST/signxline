@@ -1469,6 +1469,20 @@ macro_rules! fault_store {
                 }))
             }
 
+            /// The inner store's own, so that the tests read as the server
+            /// does: on SQLite beside a writer, and refusing writes.
+            async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+                self.faults.pause("begin").await;
+                self.faults.pause("begin").await;
+                let inner = self.inner.begin_read().await?;
+                Ok(Box::new(FaultTx {
+                    read_version: false,
+                    inner,
+                    faults: self.faults.clone(),
+                    prep_writes: 0,
+                }))
+            }
+
             $(
                 async fn $name(&self, $($arg: $ty),*) -> $ret {
                     self.inner.$name($($arg),*).await

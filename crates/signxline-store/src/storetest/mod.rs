@@ -63,6 +63,7 @@ const CASES: &[(&str, Case)] = cases![
     template_rows_are_kept,
     templates_are_listed,
     account_roundtrip,
+    read_transaction_beside_a_writer,
     account_rename_keeps_settings,
     account_settings_are_locked,
     account_lock_lets_envelopes_through,
@@ -370,6 +371,31 @@ async fn account_roundtrip(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     assert_eq!(tx.get_account(a.id).await.unwrap(), Some(a.clone()));
     assert_eq!(tx.get_account(AccountId::new()).await.unwrap(), None);
+    tx.rollback().await.unwrap();
+}
+
+/// A read transaction starts and reads while a writer holds its transaction
+/// open, sees only what was committed, and refuses to write (#118).
+async fn read_transaction_beside_a_writer(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (a, b, c) = (account("A"), account("B"), account("C"));
+    put_account(&store, &a).await;
+    let mut writer = store.begin().await.unwrap();
+    writer.upsert_account(&b).await.unwrap();
+    let mut read = store.begin_read().await.unwrap();
+    assert_eq!(read.get_account(a.id).await.unwrap(), Some(a.clone()));
+    assert_eq!(read.get_account(b.id).await.unwrap(), None);
+    writer.commit().await.unwrap();
+    // Last: on PostgreSQL a failed statement ends the transaction.
+    let write = read.upsert_account(&c).await;
+    assert!(
+        matches!(write, Err(StoreError::Db(_))),
+        "a write in a read transaction: {write:?}"
+    );
+    drop(read);
+    let mut tx = store.begin_read().await.unwrap();
+    assert_eq!(tx.get_account(b.id).await.unwrap(), Some(b));
+    assert_eq!(tx.get_account(c.id).await.unwrap(), None);
     tx.rollback().await.unwrap();
 }
 

@@ -330,6 +330,11 @@ async fn waiting_requests() {
             let (s, b, id) = setup().await;
             let c = fields(&s, &b).await;
             set_policy(&s, id, false, 1_800_000_000_001).await;
+            if op == "get" {
+                // A read before the deadline takes no lock (#118): this one
+                // starts once it has passed, so it locks to expire.
+                s.advance(time::Duration::MILLISECOND);
+            }
             let request = async {
                 if op == "finish" {
                     let r = call(

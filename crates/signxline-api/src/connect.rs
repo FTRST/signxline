@@ -800,7 +800,7 @@ pub async fn list_configs(
     caller: Caller,
 ) -> Result<Json<ConfigResults>, ApiError> {
     admin_only(&caller)?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let rows = tx.connect_configs(caller.account.id).await;
     results(&rows.map_err(store_error)?)
 }
@@ -813,7 +813,7 @@ pub async fn get_config(
 ) -> Result<Json<ConfigResults>, ApiError> {
     admin_only(&caller)?;
     let id = path_number(&params, "connectId")?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let row = tx.get_connect_config(caller.account.id, id).await;
     let row = row
         .map_err(store_error)?
@@ -898,7 +898,7 @@ pub async fn list_secrets(
     caller: Caller,
 ) -> Result<Json<Secrets>, ApiError> {
     admin_only(&caller)?;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let keys = tx.hmac_keys(caller.account.id).await.map_err(store_error)?;
     let secrets = keys.into_iter().map(|key| key.prefix).collect();
     Ok(Json(Secrets { secrets }))

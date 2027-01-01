@@ -233,7 +233,7 @@ impl TokenKeys {
     /// the stored row on every call.
     pub async fn signer(&self) -> Result<Signer, KeyError> {
         let key = {
-            let mut tx = self.store.begin().await?;
+            let mut tx = self.store.begin_read().await?;
             let key = tx.live_signing_key(KeyPurpose::Token).await?;
             tx.rollback().await?;
             key
@@ -294,7 +294,8 @@ impl TokenKeys {
     }
 
     async fn load_set(&self, now: OffsetDateTime) -> Result<KeySet, KeyError> {
-        let mut tx = self.store.begin().await?;
+        // Every request with a token comes here once the set is old (#118).
+        let mut tx = self.store.begin_read().await?;
         let rows = tx.signing_keys(KeyPurpose::Token).await?;
         tx.rollback().await?;
         let keys = rows

@@ -231,7 +231,12 @@ async fn read_events(
 ) -> Result<Vec<AuditEventRow>, ApiError> {
     let account = caller.account.id;
     let viewer = caller.viewer;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let writer = caller.writer();
+    let mut tx = crate::signing_groups::begin_observed(
+        state,
+        &[crate::write::Target::new(state, &writer, envelope_id, None)],
+    )
+    .await?;
     tx.get_envelope(
         account,
         envelope_id,
@@ -241,12 +246,6 @@ async fn read_events(
     .await
     .map_err(store_error)?
     .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    let writer = caller.writer();
-    crate::signing_groups::observe(
-        &mut *tx,
-        &crate::write::Target::new(state, &writer, envelope_id, None),
-    )
-    .await?;
     let rows = tx
         .audit_events(
             account,

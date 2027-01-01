@@ -149,6 +149,7 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
                 }
                 // The guard logged the cause.
                 AuthError::ServerError => CallerRejection::Api(ApiError::Internal),
+                AuthError::Busy => CallerRejection::Api(ApiError::Busy),
             })?;
         crate::limits::call(parts, state, guard.account_id).await?;
         if !guard.principal.scopes.contains(Scope::Signature.as_str()) {
@@ -157,7 +158,7 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
         let (account, rights) =
             read_account(&*state.store, guard.account_id, guard.principal.user.id)
                 .await
-                .map_err(|e| ApiError::internal("store", &e))?;
+                .map_err(crate::envelopes::store_error)?;
         let account = account.ok_or(ApiError::UserAuthenticationFailed)?;
         let (rights, suspension) = rights.ok_or(ApiError::UserLacksPermissions)?;
         let check = crate::access::Check::rest(
@@ -243,7 +244,7 @@ async fn read_account(
     ),
     StoreError,
 > {
-    let mut tx = store.begin().await?;
+    let mut tx = store.begin_read().await?;
     let account = tx.get_account(id).await?;
     let rights = tx.member_rights(id, user).await?;
     tx.rollback().await?;

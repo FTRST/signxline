@@ -152,7 +152,10 @@ fn invalid() -> Response {
 fn known() -> Response {
     note(r#"You already have a user. <a href="/console/login">Sign in</a>."#)
 }
-fn db(_: StoreError) -> PageError {
+fn db(e: StoreError) -> PageError {
+    if matches!(e, StoreError::Busy(_)) {
+        return PageError::Busy;
+    }
     PageError::ServerError
 }
 

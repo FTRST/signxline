@@ -88,6 +88,9 @@ pub(crate) enum PageError {
     TooManyCodes,
     /// Over a rate limit (spec §8.3): `429` with `Retry-After`, no form.
     TooManyAttempts(RetryAfter),
+    /// The store stayed locked for the whole wait (issue #118): `503` with
+    /// `Retry-After`.
+    Busy,
     /// The server could not complete the step: `500`.
     ServerError,
 }
@@ -102,6 +105,7 @@ impl PageError {
                 StatusCode::FORBIDDEN
             }
             PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
+            PageError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -114,6 +118,7 @@ impl PageError {
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
             PageError::TooManyAttempts(_) => "Too many attempts",
+            PageError::Busy => "Server busy",
             PageError::ServerError => "Something went wrong",
         }
     }
@@ -142,6 +147,7 @@ impl PageError {
                 "There have been too many attempts to sign in. \
                  Wait a minute, then try again."
             }
+            PageError::Busy => "The server is busy. Wait a few seconds, then try again.",
             PageError::ServerError => "The server could not finish this step. Try again later.",
         }
     }
@@ -155,7 +161,12 @@ impl IntoResponse for PageError {
             escape(self.message())
         );
         let mut res = html(self.status(), document(self.title(), &main), None);
-        if let PageError::TooManyAttempts(RetryAfter(secs)) = self {
+        let wait = match self {
+            PageError::TooManyAttempts(wait) => Some(wait),
+            PageError::Busy => Some(crate::limits::BUSY_RETRY),
+            _ => None,
+        };
+        if let Some(RetryAfter(secs)) = wait {
             res.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
@@ -168,7 +179,11 @@ impl IntoResponse for PageError {
 /// and invalid header values (a cookie, a redirect `Location`): their texts
 /// name database errors or say that a header value was not valid, never a
 /// cookie, a token, a code, a password, an email or a request ID.
-pub(crate) fn server_error(what: &str, error: &dyn std::error::Error) -> PageError {
+pub(crate) fn server_error(what: &str, error: &(dyn std::error::Error + 'static)) -> PageError {
+    if crate::limits::is_busy(error) {
+        tracing::warn!(source = what, "the store stayed locked");
+        return PageError::Busy;
+    }
     tracing::error!(source = what, error = %error, "sign-in step failed");
     PageError::ServerError
 }

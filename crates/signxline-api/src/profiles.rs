@@ -286,7 +286,7 @@ async fn read(
 ) -> Result<Json<Value>, ApiError> {
     let Query(q) = q.map_err(|_| Invalid)?;
     let q = if id.is_some() { q.of_one() } else { q };
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = state.store.begin_read().await.map_err(store_error)?;
     let rows = tx.profiles(caller.account.id).await.map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;
     let show = |p: &PermissionProfile| answer(p, &q, caller.viewer.is_admin());

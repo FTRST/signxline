@@ -401,6 +401,13 @@ impl Store for PgStore {
         }))
     }
 
+    async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        Ok(Box::new(PgTx {
+            locks: Default::default(),
+            tx: self.pool.begin_with("BEGIN READ ONLY").await?,
+        }))
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())

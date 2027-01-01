@@ -345,6 +345,20 @@ struct DocumentState {
     pages: Vec<PageRow>,
 }
 
+/// The transaction of a page read. A signer's read checks their session,
+/// which counts as activity and may settle a deadline, so it writes; any
+/// other read only reads and takes no write lock (#118).
+async fn begin_for(
+    state: &ApiState,
+    grant: Option<signxline_store::SessionGrant>,
+) -> Result<Box<dyn Tx + '_>, ApiError> {
+    if grant.is_some() {
+        state.store.begin().await.map_err(store_error)
+    } else {
+        state.store.begin_read().await.map_err(store_error)
+    }
+}
+
 /// Reads, in `tx`, the envelope as the caller may see it (else
 /// `ENVELOPE_DOES_NOT_EXIST`, D-0130), then the document `raw` names.
 // READING: a `documentId` that is not a caller ID names no document,
@@ -827,7 +841,7 @@ async fn page_image_once(
     let state = target.state;
     let account = target.account().id;
     let viewer = target.viewer();
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = begin_for(state, grant).await?;
     if let Some(g) = grant {
         tx = crate::timers::for_page(tx, state, &g.at)
             .await
@@ -1028,7 +1042,7 @@ async fn page_images_once(
     rule: &ImageRule,
 ) -> Result<Option<PageImages>, Failed> {
     let state = target.state;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = begin_for(state, None).await?;
     let doc = read_document(&mut *tx, target, raw_document, None).await?;
     tx.rollback().await.map_err(store_error)?;
     if !doc.pdf {
@@ -1256,7 +1270,7 @@ pub async fn page_list_of(
     let writer = Writer::system(account.clone());
     let target = Target::new(state, &writer, envelope_id, None);
     for _ in 0..ATTEMPTS {
-        let mut tx = state.store.begin().await.map_err(store_error)?;
+        let mut tx = begin_for(state, grant).await?;
         if let Some(g) = grant {
             tx = crate::timers::for_page(tx, state, &g.at)
                 .await
@@ -1292,7 +1306,7 @@ pub async fn document_text(
     let PageScope(envelope_id, grant) = scope.into();
     let writer = Writer::system(account.clone());
     let target = Target::new(state, &writer, envelope_id, None);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut tx = begin_for(state, grant).await?;
     if let Some(g) = grant {
         tx = crate::timers::for_page(tx, state, &g.at)
             .await

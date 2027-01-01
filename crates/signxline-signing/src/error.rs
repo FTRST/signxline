@@ -74,6 +74,10 @@ impl From<ApiError> for SigningError {
         if let ApiError::Unprintable(id) = e {
             return Self::InvalidFields(vec![id]);
         }
+        // `503` with `Retry-After`, as the API answers (issue #118).
+        if matches!(e, ApiError::Busy) {
+            return Self::Busy;
+        }
         SigningError::Fault(e.into_response().status())
     }
 }
@@ -112,5 +116,27 @@ impl IntoResponse for SigningError {
             _ => {}
         }
         answer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    use signxline_store::StoreError;
+
+    /// A store that stayed locked is `503` with `Retry-After` on the
+    /// signing pages too (issue #118); any other store error stays `500`.
+    #[test]
+    fn a_busy_store_is_503() {
+        let busy = crate::session::fault(StoreError::Busy("database is locked".into()));
+        let busy = busy.into_response();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[header::RETRY_AFTER], "5");
+        let other = crate::session::fault(StoreError::Db("disk I/O error".into()));
+        assert_eq!(
+            other.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

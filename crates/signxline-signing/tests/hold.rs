@@ -13,6 +13,7 @@ use time::Duration;
 on_both_databases! {
     disabled_next_turn, renamed_decline, renamed_return, renamed_open, one_member_two_tabs,
     answers_before_during_after,
+    the_list_lets_an_idle_hold_lapse,
     the_trail_names_who_came,
     connect_says_the_same,
     an_idle_hold_lapses,
@@ -685,6 +686,26 @@ async fn answers_before_during_after() {
     .await;
     s.advance(Duration::minutes(21));
     assert_eq!(answer(&s, e).await["name"], "Bob");
+}
+async fn listed(s: &Signing) -> Value {
+    s.rest(
+        Method::GET,
+        "/envelopes?from_date=2000-01-01&include=recipients",
+        &Value::Null,
+    )
+    .await["envelopes"][0]["recipients"]["signers"][0]
+        .clone()
+}
+// The envelope list reads without the write lock, and takes it only for a
+// hold that may change (#118): an idle one still lapses there.
+async fn the_list_lets_an_idle_hold_lapse() {
+    let (s, e, _) = group(false).await;
+    s.enter("link", "first").await;
+    assert_eq!(listed(&s).await["email"], "ann@example.org");
+    assert_eq!(s.count(e, "hold_lapsed").await, 0);
+    s.advance(Duration::minutes(21));
+    assert_eq!(listed(&s).await["email"], "");
+    assert_eq!(s.count(e, "hold_lapsed").await, 1);
 }
 async fn disabled_next_turn() {
     let (s, e, _) = routed_group(false, false, true).await;
