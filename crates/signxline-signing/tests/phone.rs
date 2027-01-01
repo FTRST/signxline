@@ -38,7 +38,7 @@ impl Provider {
 }
 #[async_trait::async_trait]
 impl Texter for Provider {
-    async fn text(&self, id: Uuid, n: &Number, body: &str) -> Outcome {
+    async fn text(&self, id: Uuid, n: &Number, body: &str, _: Option<&str>) -> Outcome {
         let code = body
             .split_whitespace()
             .nth(4)

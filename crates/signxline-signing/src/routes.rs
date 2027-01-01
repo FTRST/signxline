@@ -122,6 +122,11 @@ pub fn router(state: Arc<SigningState>) -> Router {
         .route("/signing/d/{token}", get(link_page))
         .route("/signing/view/{token}", get(view_page))
         .route("/signing/s/{id}", get(session_page))
+        // The provider calls it, not the page.
+        .route(
+            "/signing/texts/{id}",
+            post(crate::deliver::report).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
         .with_state(state.clone())
         .merge(assets::router())
         .layer(middleware::from_fn(signxline_api::guard::refuse_delegation))

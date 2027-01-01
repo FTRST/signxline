@@ -751,6 +751,10 @@ pub trait SigningTx: Send {
     /// Notes that an attempt was not taken, for certain. It takes back that one
     /// only: another whose result isn't known stays in doubt. False if none was.
     async fn refuse_mail(&mut self, id: Uuid) -> Result<bool, StoreError>;
+    /// Notes that a text which the provider took, or may have taken, did not
+    /// arrive. Its status stays. False if that is known already, or if it is
+    /// no such text.
+    async fn text_undelivered(&mut self, id: Uuid) -> Result<bool, StoreError>;
     /// Ends a queued mail. One that has ended otherwise can still turn out to be
     /// [`Sent`](MailStatus::Sent), and nothing else. False, and nothing changes,
     /// if it can't.

@@ -472,7 +472,11 @@ async fn deliver(
     tx.save_phone_code(id, &c).await.map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
     let outcome = match &state.texter {
-        Some(p) if c.way == "text" => p.text(job.0, &to, &signxline_sms::words::code(&code)).await,
+        Some(p) if c.way == "text" => {
+            // Who waits for a code sees that none comes, and can ask again.
+            p.text(job.0, &to, &signxline_sms::words::code(&code), None)
+                .await
+        }
         Some(p) if p.calls() => p.call(job.0, &to, &code).await,
         _ => Outcome::Refused {
             why: signxline_sms::Refusal::Other,

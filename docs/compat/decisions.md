@@ -4261,6 +4261,22 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   until the provider takes a text for it on this envelope. Report
   `limitreached` when the envelope runs out of texts.
 
+## D-0349: Texts that do not arrive
+
+- **Basis:** Our choice (#137). The published API has no value for it beside
+  `optedout`. Twilio's public guides describe its status callbacks.
+- **Decision:** Give the provider an address for each text, `POST
+  /signing/texts/{id}` on the host of `signing.url`. Believe only a report that
+  the provider has signed: Twilio's signature with the account's token, or the
+  adapter's own bearer secret.
+- If a text did not arrive, put that in the trail with the provider's code and
+  send the sender the same mail as for a refusal, once for each text. Ignore
+  reports of progress and repeats. Take a report that comes before the answer
+  to our own request. Report `optedout` if that was the reason.
+- The text still counts as sent, for the limit and for reminders, since the
+  provider charged for it. Nothing is sent again by itself.
+- Texts with codes have no report: the person waits for it and can ask again.
+
 ## D-0345: Phone Authentication
 
 - **Basis:** The published identity verification workflow and the older

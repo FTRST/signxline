@@ -1568,6 +1568,18 @@ impl SigningTx for SqliteTx {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn text_undelivered(&mut self, mail: Uuid) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE email_outbox SET undelivered = 1
+             WHERE id = ?1 AND channel = 'sms' AND undelivered = 0
+               AND (status = 'sent' OR in_doubt > 0)",
+        )
+        .bind(mail.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn refuse_mail(&mut self, mail: Uuid) -> Result<bool, StoreError> {
         let done = sqlx::query(
             "UPDATE email_outbox SET in_doubt = in_doubt - 1 WHERE id = ?1 AND in_doubt > 0",

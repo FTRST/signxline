@@ -472,6 +472,14 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   For your own adapter use `driver: http`, `url` and `secret_file`. The
   adapter receives JSON with a bearer token and an idempotency key.
   Enable `calls` only if it can read codes aloud.
+
+  If a text doesn't arrive, the sender gets a mail. Twilio reports it to
+  `/signing/texts/…` on the host of `signing.url`, so that path must be
+  reachable from the internet, like the signing pages. signxline checks
+  Twilio's signature with `auth_token`, so use the account's own token. Your
+  own adapter gets that address as `report` with each text. It can `POST`
+  `{"status": "undelivered", "reason": "no_such_number", "code": "…"}` there,
+  with the same bearer token. `reason` (or `opted_out`) and `code` are optional.
   **Use `driver: log` only for tests.** It writes full messages, numbers,
   links and codes to `dir` (default `./data/sms`). Keep the directory
   private and delete the files yourself.

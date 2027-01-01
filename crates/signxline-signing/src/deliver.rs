@@ -35,7 +35,7 @@ use signxline_core::mail::{Channel, MailKind};
 use signxline_core::{RecipientIdGuid, UserId};
 use signxline_mail::{MailError, Mailer, Vars, render_branded};
 use signxline_oauth::random;
-use signxline_sms::{Number, Outcome, Refusal, words};
+use signxline_sms::{BadReport, Number, Outcome, Refusal, Report, words};
 use signxline_store::{
     Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
     SigningLinkRow, StoreError, Tx, Viewer,
@@ -594,7 +594,8 @@ async fn send(
         check_delivery(&mut *tx, held.account.id).await?;
         tx.begin_mail(id).await.map_err(retry)?;
         tx.commit().await.map_err(retry)?;
-        let outcome = provider.text(id, &address, &body).await;
+        let report = state.config.text_report(id);
+        let outcome = provider.text(id, &address, &body, Some(&report)).await;
         let busy = outcome == Outcome::Busy;
         let own = state.clone();
         record(id, async move {
@@ -845,6 +846,71 @@ async fn text_result(
         held.audit(&mut *tx, state, end, now).await?;
     }
     stopped(&mut *tx, state, &held, now).await?;
+    tx.commit().await
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct TextPath {
+    id: String,
+}
+
+/// `POST /signing/texts/{id}`: the provider says what became of the text `id`.
+/// It can come before the answer to our request is recorded.
+pub(crate) async fn report(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<SigningState>>,
+    // `rest` of the outer route is a parameter too, so this one is named.
+    axum::extract::Path(path): axum::extract::Path<TextPath>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    let (Some(provider), Ok(id)) = (&state.api.texter, Uuid::parse_str(&path.id)) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let (why, code) = match provider.report(&state.config.text_report(id), &headers, &body) {
+        Ok(Report::Undelivered { why, code }) => (why, code),
+        Ok(Report::Other) => return StatusCode::NO_CONTENT,
+        Err(BadReport::Denied) => return StatusCode::FORBIDDEN,
+        Err(BadReport::Malformed) => return StatusCode::BAD_REQUEST,
+    };
+    match undelivered(&state, id, why, code).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(e) => {
+            tracing::warn!(mail = %id, error = %e, "a delivery report could not be recorded");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+/// Records once that a text did not arrive, and tells the sender. Nothing is
+/// left to record if the recipient was removed.
+async fn undelivered(
+    state: &SigningState,
+    id: Uuid,
+    why: Refusal,
+    code: Option<String>,
+) -> Result<(), StoreError> {
+    let mut tx = state.api.store.begin().await?;
+    let Some(mut held) = hold(&mut *tx, id).await? else {
+        return tx.rollback().await;
+    };
+    if !tx.text_undelivered(id).await? {
+        return tx.rollback().await;
+    }
+    if why == Refusal::OptedOut
+        && held.same_address
+        && let MailTarget::Recipient(guid) = held.mail.to
+        && let Some(phone) = held
+            .recipient(guid)
+            .and_then(|r| r.phone.as_ref().or(r.also.as_ref()))
+    {
+        tx.report_opt_out(held.envelope.id, &phone.e164, true)
+            .await?;
+    }
+    held.refusal = code;
+    let now = now_millis(&*state.api.oauth.clock);
+    held.audit(&mut *tx, state, MailEnd::Undelivered, now)
+        .await?;
     tx.commit().await
 }
 

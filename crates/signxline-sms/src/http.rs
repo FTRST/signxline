@@ -1,6 +1,9 @@
 //! The operator's adapter and the transport shared with Twilio.
-use crate::{Message, Outcome, Provider, Refusal, SmsConfigError};
-use reqwest::{Certificate, Client, RequestBuilder, Url, header::HeaderValue};
+use crate::{BadReport, Message, Outcome, Provider, Refusal, Report, SmsConfigError};
+use reqwest::{
+    Certificate, Client, RequestBuilder, Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+};
 use std::time::Duration;
 
 pub(crate) fn client() -> Result<Client, SmsConfigError> {
@@ -37,6 +40,32 @@ impl Provider for Http {
         let request = self.request(&message);
         deliver(request, false).await
     }
+    fn read_report(
+        &self,
+        _url: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<Report, BadReport> {
+        // The secret that the adapter knows from our requests.
+        let mut given = headers.get_all(AUTHORIZATION).iter();
+        let own = given.next().is_some_and(|v| {
+            aws_lc_rs::constant_time::verify_slices_are_equal(v.as_bytes(), self.auth.as_bytes())
+                .is_ok()
+        });
+        if !own || given.next().is_some() {
+            return Err(BadReport::Denied);
+        }
+        #[derive(serde::Deserialize)]
+        struct Given {
+            status: String,
+        }
+        let given: Given = serde_json::from_slice(body).map_err(|_| BadReport::Malformed)?;
+        if given.status != "undelivered" {
+            return Ok(Report::Other);
+        }
+        let (why, code) = reason(body);
+        Ok(Report::Undelivered { why, code })
+    }
 }
 
 pub(crate) async fn deliver(request: RequestBuilder, twilio: bool) -> Outcome {
@@ -70,13 +99,19 @@ async fn answer(mut reply: reqwest::Response, twilio: bool) -> Outcome {
     if twilio {
         return crate::twilio::refusal(&bytes);
     }
+    let (why, code) = reason(&bytes);
+    Outcome::Refused { why, code }
+}
+
+/// The adapter's own words for why a text was refused or didn't arrive.
+fn reason(bytes: &[u8]) -> (Refusal, Option<String>) {
     #[derive(serde::Deserialize)]
     struct Error {
         reason: Option<String>,
         code: Option<String>,
     }
-    let Ok(error) = serde_json::from_slice::<Error>(&bytes) else {
-        return Outcome::refused();
+    let Ok(error) = serde_json::from_slice::<Error>(bytes) else {
+        return (Refusal::Other, None);
     };
     let why = match error.reason.as_deref() {
         Some("opted_out") => Refusal::OptedOut,
@@ -92,7 +127,7 @@ async fn answer(mut reply: reqwest::Response, twilio: bool) -> Outcome {
                 .collect::<String>()
         })
         .filter(|s| !s.is_empty());
-    Outcome::Refused { why, code }
+    (why, code)
 }
 
 impl Http {
@@ -196,5 +231,61 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(body).unwrap(),
             serde_json::json!({"id":id,"to":"+14155550100","kind":"call","code":"012345"})
         );
+    }
+
+    #[test]
+    fn adapter_reports() {
+        let http = Http {
+            url: "https://example.org".parse().unwrap(),
+            auth: HeaderValue::from_static("Bearer private"),
+            calls: false,
+            client: client().unwrap(),
+        };
+        let url = "https://sign.example.org/signing/texts/1";
+        let content = Content::Text {
+            body: "x",
+            report: Some(url),
+        };
+        let request = http
+            .request(&Message {
+                id: Uuid::nil(),
+                to: "+14155550100",
+                content,
+            })
+            .build()
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["report"], url);
+        let read = |auth: &[&'static str], body: &str| {
+            let mut headers = HeaderMap::new();
+            for a in auth {
+                headers.append(AUTHORIZATION, HeaderValue::from_static(a));
+            }
+            http.read_report(url, &headers, body.as_bytes())
+        };
+        let failed = r#"{"status":"undelivered","reason":"opted_out","code":"Z-1"}"#;
+        assert_eq!(
+            read(&["Bearer private"], failed),
+            Ok(Report::Undelivered {
+                why: Refusal::OptedOut,
+                code: Some("Z1".into())
+            })
+        );
+        assert_eq!(
+            read(&["Bearer private"], r#"{"status":"undelivered"}"#),
+            Ok(Report::Undelivered {
+                why: Refusal::Other,
+                code: None
+            })
+        );
+        assert_eq!(
+            read(&["Bearer private"], r#"{"status":"delivered"}"#),
+            Ok(Report::Other)
+        );
+        assert_eq!(read(&["Bearer private"], "{}"), Err(BadReport::Malformed));
+        for auth in [&[][..], &["Bearer other"], &["Bearer private"; 2]] {
+            assert_eq!(read(auth, failed), Err(BadReport::Denied));
+        }
     }
 }

@@ -82,7 +82,7 @@ async fn files() {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(texter(&cfg, false).is_err());
         assert_eq!(
-            driver.text(Uuid::nil(), &number(), "hello").await,
+            driver.text(Uuid::nil(), &number(), "hello", None).await,
             Outcome::Busy
         );
     }
@@ -118,7 +118,7 @@ async fn post(status: u16, reply: &str) -> Outcome {
         }
     };
     let to = number();
-    tokio::join!(server, driver.text(Uuid::nil(), &to, "hello")).1
+    tokio::join!(server, driver.text(Uuid::nil(), &to, "hello", None)).1
 }
 
 #[tokio::test]
@@ -162,7 +162,7 @@ async fn nothing_in_the_log() {
     let http = texter(&adapter, false).unwrap();
     for (driver, want) in [(log, Outcome::Taken), (http, Outcome::Busy)] {
         let to = number();
-        let text = driver.text(Uuid::nil(), &to, "private body").await;
+        let text = driver.text(Uuid::nil(), &to, "private body", None).await;
         let call = driver.call(Uuid::nil(), &to, "092384").await;
         tracing::debug!(?adapter, ?to, ?text, ?call);
         assert_eq!(text, want);
