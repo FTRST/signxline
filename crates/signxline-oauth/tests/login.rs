@@ -700,7 +700,7 @@ fn code_from(res: &Res, what: &str) -> String {
 
 #[tokio::test]
 async fn unregistered_redirect_never_redirects() {
-    // Dozens of sign-in pages from one address, more than the default of 30
+    // Dozens of sign-in pages from one address, more than the default of 60
     // a minute: this test checks the redirect URI, tests/limits.rs the limit.
     let limits = LimitsConfig {
         login_page_per_minute: 1000,

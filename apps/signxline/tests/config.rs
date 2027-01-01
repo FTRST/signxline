@@ -989,7 +989,7 @@ fn hosting_example() {
 }
 
 /// `console.access_retention_days` (365) and `limits.login_page_per_minute`
-/// (30) load from the file and the environment; serve takes 1 to 3650 days.
+/// (60) load from the file and the environment; serve takes 1 to 3650 days.
 #[test]
 fn console_retention_and_page_limit_load() {
     Jail::expect_with(|jail| {
