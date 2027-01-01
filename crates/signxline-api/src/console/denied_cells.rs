@@ -45,7 +45,7 @@ fn denied_cells() {
                     ("discard", [true, discard, discard, false, false]),
                     ("send", [true, true, true, false, false]),
                     ("correct", [true, false, false, true, h && r]),
-                    ("members switch undo workflow unknown", [false; 5]),
+                    ("members desktop switch undo workflow unknown", [false; 5]),
                 ] {
                     for name in names.split_whitespace() {
                         cell(entry, &fresh, name, cells[column]);
@@ -175,6 +175,7 @@ fn cell(entry: Entry, fresh: &Fresh, name: &str, expected: bool) {
     let act = |action| Act(ActionKey { id, action });
     let op = match name {
         "members" => Members(super::members::Action::List),
+        "desktop" => Desktop,
         "list" => List,
         "create" => Create,
         "history" => History(key),

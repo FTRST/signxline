@@ -100,6 +100,7 @@ const CASES: &[(&str, Case)] = cases![
     dedupe_key_collapses,
     concurrent_claims_are_disjoint,
     integration_key_roundtrip,
+    public_keys_of_an_account,
     integration_key_delete_cascades,
     integration_key_disable_ends_visits,
     client_secret_hash_unique,
@@ -1189,6 +1190,39 @@ async fn oauth_setup(store: &Arc<dyn Store>) -> (Account, User, IntegrationKey) 
     let k = integration_key(a.id);
     put_integration_key(store, &k).await;
     (a, u, k)
+}
+
+async fn public_keys_of_an_account(store: Arc<dyn Store>) {
+    let (a, _, first) = oauth_setup(&store).await;
+    let other = account("B");
+    put_account(&store, &other).await;
+    let key = |account, seconds| IntegrationKey {
+        created_at: plus(now(), seconds),
+        ..integration_key(account)
+    };
+    let (third, second) = (key(a.id, 20), key(a.id, 10));
+    let (secret, disabled, foreign) = (key(a.id, 5), key(a.id, 6), key(other.id, 7));
+    for k in [&third, &second, &secret, &disabled, &foreign] {
+        put_integration_key(&store, k).await;
+    }
+    let mut tx = store.begin().await.unwrap();
+    let id = Uuid::new_v4();
+    tx.add_client_secret(secret.id, id, [7; 32], now())
+        .await
+        .unwrap();
+    tx.set_integration_key_disabled(disabled.id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.public_integration_keys(a.id).await.unwrap(),
+        [first, second, third]
+    );
+    assert_eq!(
+        tx.public_integration_keys(other.id).await.unwrap(),
+        [foreign]
+    );
+    assert!(tx.remove_client_secret(secret.id, id).await.unwrap());
+    assert_eq!(tx.public_integration_keys(a.id).await.unwrap().len(), 4);
 }
 
 async fn integration_key_roundtrip(store: Arc<dyn Store>) {

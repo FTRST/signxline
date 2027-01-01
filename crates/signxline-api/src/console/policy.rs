@@ -53,6 +53,7 @@ pub(super) enum Operation {
     Pages(super::read::Id),
     Image(super::read::Id),
     Session,
+    Desktop,
     List,
     Folders,
     Logout,
@@ -82,6 +83,7 @@ impl Operation {
             | Self::Pages(_)
             | Self::Image(_)
             | Self::Session
+            | Self::Desktop
             | Self::List
             | Self::Folders
             | Self::Logout
@@ -117,6 +119,7 @@ impl Operation {
             | Self::Pages(_)
             | Self::Image(_)
             | Self::Session
+            | Self::Desktop
             | Self::List
             | Self::Folders => false,
         }
@@ -145,6 +148,7 @@ impl Operation {
             Self::Pages(_) => "pages",
             Self::Image(_) => "image",
             Self::Session => "session",
+            Self::Desktop => "desktop",
             Self::List => "list",
             Self::Folders => "folders",
             Self::Switch(_) => "switch",
@@ -406,7 +410,12 @@ pub(super) async fn authorize_console(
 
 #[test]
 fn operation_effects() {
-    for op in [Operation::Session, Operation::List, Operation::Folders] {
+    for op in [
+        Operation::Session,
+        Operation::Desktop,
+        Operation::List,
+        Operation::Folders,
+    ] {
         assert!(!op.writes() && !op.records_success());
     }
     let switch = Operation::Switch(
