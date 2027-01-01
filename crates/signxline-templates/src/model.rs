@@ -249,6 +249,14 @@ pub struct Cell {
         deserialize_with = "one_if_null"
     )]
     pub colspan: u16,
+    /// How many rows the cell spans, counting its own. Left out when it
+    /// is one, like `colspan`.
+    #[serde(
+        default = "one",
+        skip_serializing_if = "is_one",
+        deserialize_with = "one_if_null"
+    )]
+    pub rowspan: u16,
 }
 
 impl Default for Cell {
@@ -256,6 +264,7 @@ impl Default for Cell {
         Cell {
             colwidth: None,
             colspan: 1,
+            rowspan: 1,
         }
     }
 }

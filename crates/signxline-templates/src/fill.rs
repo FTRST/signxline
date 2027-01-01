@@ -24,7 +24,7 @@ pub struct Filled {
 }
 
 impl Filled {
-    /// Whether a cell spans more than one column. Servers older than merged
+    /// Whether a cell spans more than one column or row. Servers older than merged
     /// cells can't lay such a document out (#116).
     pub fn has_merged_cells(&self) -> bool {
         let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
@@ -33,7 +33,7 @@ impl Filled {
                 use Block::*;
                 match b {
                     TableHeader { attrs, content } | TableCell { attrs, content } => {
-                        if attrs.colspan != 1 {
+                        if attrs.colspan != 1 || attrs.rowspan != 1 {
                             return true;
                         }
                         stack.push(content)

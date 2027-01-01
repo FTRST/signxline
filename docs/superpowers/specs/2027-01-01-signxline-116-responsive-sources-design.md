@@ -156,8 +156,16 @@ a picture the sender meant to show.
   different table than the sender).
 - Built so far (commit after e99cb253): `colspan`, in the reader, the
   model, the PDF layout (a merged cell has no rule inside it), `html()`,
-  the reflowed tree and the signing app. `rowspan` other than 1 is still
-  refused until its layout is built.
+  the reflowed tree and the signing app. `rowspan` is built in the model
+  and the PDF layout (next commit): cells are placed on the grid as a
+  browser places them, the first column no cell from above covers; a hole,
+  an overlap or a span below the last row is refused. The reader still
+  refuses `rowspan` other than 1 until its grid check with messages, the
+  reflowed tree and the signing app follow.
+- PDF rules: a row's top and bottom rules stop where a cell spanning rows
+  passes, and the rules between cells follow each row's cells, so a cell
+  spanning rows has no rule inside it either way. A row that cells from
+  above cover completely is allowed and gets its padding, as an empty row.
 - The PDF's structure tags carry the span too: a merged `TD`/`TH` has the
   table attribute `ColSpan` (and `RowSpan` once that is built), as PDF/UA
   asks, so a screen reader doesn't misplace the columns after it.

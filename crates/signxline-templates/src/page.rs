@@ -50,12 +50,20 @@ pub(crate) struct Band {
     pub borders: Vec<f32>,
     pub top: bool,
     pub bottom: bool,
+    // Where the top or bottom rule stops: a cell spanning rows passes there.
+    pub top_gaps: Vec<(f32, f32)>,
+    pub bottom_gaps: Vec<(f32, f32)>,
+    // A band of a table: its cell rules are drawn even where it has no text.
+    pub cells: bool,
     gap: f32,
     // How many bands from this one on stay together if a page can hold them:
     // lines of a paragraph, a row, a table's header rows with the row after
     // them, and a keepTogether. Each is weaker than the next.
     keep: usize,
     row: usize,
+    // The rows from this band on are joined by a cell spanning them: they
+    // are never split between pages.
+    whole: bool,
     lead: usize,
     group: usize,
     headers: Range<usize>,
@@ -435,55 +443,102 @@ impl<'a> Layout<'a> {
         out: &mut Vec<Band>,
     ) -> Result<()> {
         use Block::*;
-        // The first column of each cell of a row, and the column after the
-        // last; a merged cell spans the columns between.
-        let starts = |content: &[FilledBlock]| -> Result<Vec<usize>> {
-            let mut at = vec![0];
-            for c in content {
-                let (TableCell { attrs, .. } | TableHeader { attrs, .. }) = c else {
-                    return Err(Invalid);
-                };
-                let span = usize::from(attrs.colspan);
-                if span == 0 {
-                    return Err(Invalid);
-                }
-                at.push(at.last().copied().unwrap_or(0) + span)
-            }
-            Ok(at)
-        };
-        let Some(TableRow { content: first }) = rows.first() else {
-            return Err(Invalid);
-        };
-        let columns = starts(first)?.last().copied().unwrap_or(0);
-        if !(1..=12).contains(&columns) {
-            return Err(Invalid);
+        // A cell placed on the grid: its first row and column, and how
+        // many of each it spans.
+        struct Placed<'b> {
+            row: usize,
+            column: usize,
+            across: usize,
+            down: usize,
+            header: bool,
+            attrs: &'b crate::Cell,
+            content: &'b [FilledBlock],
         }
-        let mut weights = vec![None; columns];
-        let mut spans = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut cells: Vec<Placed> = vec![];
+        // The cell that covers each column of each row.
+        let mut owner: Vec<Vec<usize>> = Vec::with_capacity(rows.len());
+        let mut columns = 0;
+        // How many more rows each column stays covered from above.
+        let mut coming: Vec<usize> = vec![];
+        for (r, row) in rows.iter().enumerate() {
             let TableRow { content } = row else {
                 return Err(Invalid);
             };
-            let at = starts(content)?;
-            if at.last() != Some(&columns) {
-                return Err(Invalid);
-            }
-            for (c, s) in content.iter().zip(at.windows(2)) {
-                let (TableCell { attrs, .. } | TableHeader { attrs, .. }) = c else {
-                    return Err(Invalid);
-                };
-                if let Some(widths) = &attrs.colwidth {
-                    if widths.len() != s[1] - s[0] {
+            if r == 0 {
+                for c in content {
+                    let (TableCell { attrs, .. } | TableHeader { attrs, .. }) = c else {
                         return Err(Invalid);
-                    }
-                    for (&v, w) in widths.iter().zip(&mut weights[s[0]..s[1]]) {
-                        if v == 0 || w.replace(v).is_some_and(|old| old != v) {
-                            return Err(Invalid);
-                        }
+                    };
+                    columns += usize::from(attrs.colspan)
+                }
+                if !(1..=12).contains(&columns) {
+                    return Err(Invalid);
+                }
+                coming = vec![0; columns];
+            }
+            let mut mine: Vec<Option<usize>> = (0..columns)
+                .map(|c| (coming[c] > 0).then(|| owner[r - 1][c]))
+                .collect();
+            let mut at = 0;
+            for c in content {
+                let (header, attrs, content) = match c {
+                    TableCell { attrs, content } => (false, attrs, content),
+                    TableHeader { attrs, content } => (true, attrs, content),
+                    _ => return Err(Invalid),
+                };
+                let (across, down) = (usize::from(attrs.colspan), usize::from(attrs.rowspan));
+                if across == 0 || down == 0 || r + down > rows.len() {
+                    return Err(Invalid);
+                }
+                // The next column no cell from above covers.
+                while at < columns && mine[at].is_some() {
+                    at += 1
+                }
+                if at + across > columns || mine[at..at + across].iter().any(Option::is_some) {
+                    return Err(Invalid);
+                }
+                for m in &mut mine[at..at + across] {
+                    *m = Some(cells.len())
+                }
+                for k in &mut coming[at..at + across] {
+                    *k = down
+                }
+                cells.push(Placed {
+                    row: r,
+                    column: at,
+                    across,
+                    down,
+                    header,
+                    attrs,
+                    content,
+                });
+                at += across
+            }
+            // A hole in the row is refused: a browser would move cells into it.
+            let Some(mine) = mine.into_iter().collect::<Option<Vec<_>>>() else {
+                return Err(Invalid);
+            };
+            owner.push(mine);
+            for k in &mut coming {
+                *k = k.saturating_sub(1)
+            }
+        }
+        if owner.is_empty() {
+            return Err(Invalid);
+        }
+        let mut weights = vec![None; columns];
+        for cell in &cells {
+            if let Some(widths) = &cell.attrs.colwidth {
+                if widths.len() != cell.across {
+                    return Err(Invalid);
+                }
+                let spanned = &mut weights[cell.column..cell.column + cell.across];
+                for (&v, w) in widths.iter().zip(spanned) {
+                    if v == 0 || w.replace(v).is_some_and(|old| old != v) {
+                        return Err(Invalid);
                     }
                 }
             }
-            spans.push(at)
         }
         let total: f64 = weights.iter().map(|w| f64::from(w.unwrap_or(1))).sum();
         let mut edges = vec![a.x];
@@ -492,89 +547,175 @@ impl<'a> Layout<'a> {
             sum += f64::from(w.unwrap_or(1));
             edges.push(a.x + (sum / total * f64::from(a.width)).round() as f32)
         }
+        // The rules of each row: a merged cell has none inside it.
+        let row_edges: Vec<Vec<f32>> = owner
+            .iter()
+            .map(|o| {
+                let mut e = vec![edges[0]];
+                for c in 1..columns {
+                    if o[c] != o[c - 1] {
+                        e.push(edges[c])
+                    }
+                }
+                e.push(edges[columns]);
+                e
+            })
+            .collect();
+        // Where a cell passes a row's top or bottom, in x.
+        let gaps = |r: usize, passes: &dyn Fn(&Placed) -> bool| {
+            let mut out: Vec<(f32, f32)> = vec![];
+            for c in 0..columns {
+                if passes(&cells[owner[r][c]]) {
+                    match out.last_mut() {
+                        Some(last) if last.1 == edges[c] => last.1 = edges[c + 1],
+                        _ => out.push((edges[c], edges[c + 1])),
+                    }
+                }
+            }
+            out
+        };
         let start = out.len();
         let mut head = true;
         let mut end = start;
-        for (row, at_columns) in rows.iter().zip(&spans) {
-            let TableRow { content } = row else {
-                return Err(Invalid);
-            };
-            head &= content.iter().all(|c| matches!(c, TableHeader { .. }));
-            let tr = self.node(table, TagGroup::new(Tag::TR));
-            let at = out.len();
-            // A merged cell has no rule inside it.
-            let row_edges: Vec<f32> = at_columns.iter().map(|&c| edges[c]).collect();
-            for (column, (cell, e)) in content.iter().zip(row_edges.windows(2)).enumerate() {
-                // A merged cell tells a screen reader how many columns it takes.
-                let span = |c: &crate::Cell| {
-                    std::num::NonZeroU32::new(u32::from(c.colspan)).filter(|n| n.get() != 1)
-                };
-                let (group, content, header) = match cell {
-                    TableHeader { content, attrs } => (
+        let mut first = 0;
+        while first < rows.len() {
+            // Rows joined by cells spanning them are laid out together.
+            let mut last = first + 1;
+            let mut r = first;
+            while r < last {
+                for cell in cells.iter().filter(|c| c.row == r) {
+                    last = last.max(r + cell.down)
+                }
+                r += 1
+            }
+            let group = first..last;
+            let members: Vec<usize> = (0..cells.len())
+                .filter(|&i| group.contains(&cells[i].row))
+                .collect();
+            head &= members.iter().all(|&i| cells[i].header);
+            // Each cell's tag, in reading order under its row's.
+            let mut tags = vec![0; cells.len()];
+            for r in group.clone() {
+                let tr = self.node(table, TagGroup::new(Tag::TR));
+                for &i in members.iter().filter(|&&i| cells[i].row == r) {
+                    let cell = &cells[i];
+                    let span = |n: usize| {
+                        u32::try_from(n)
+                            .ok()
+                            .and_then(std::num::NonZeroU32::new)
+                            .filter(|n| n.get() != 1)
+                    };
+                    let tag: krilla::tagging::TagKind = if cell.header {
                         // Below the header rows, one at the start names its row.
-                        TagGroup::new(
-                            Tag::TH(if head || column > 0 {
-                                TableHeaderScope::Column
-                            } else {
-                                TableHeaderScope::Row
-                            })
-                            .with_col_span(span(attrs)),
-                        ),
-                        content,
-                        true,
-                    ),
-                    TableCell { content, attrs } => (
-                        TagGroup::new(Tag::TD.with_col_span(span(attrs))),
-                        content,
-                        false,
-                    ),
-                    _ => return Err(Invalid),
-                };
-                let tag = self.node(tr, group);
+                        Tag::TH(if head || cell.column > 0 {
+                            TableHeaderScope::Column
+                        } else {
+                            TableHeaderScope::Row
+                        })
+                        .with_col_span(span(cell.across))
+                        .with_row_span(span(cell.down))
+                        .into()
+                    } else {
+                        Tag::TD
+                            .with_col_span(span(cell.across))
+                            .with_row_span(span(cell.down))
+                            .into()
+                    };
+                    tags[i] = self.node(tr, TagGroup::new(tag));
+                }
+            }
+            // The bands of each row of the group, cells of one row first.
+            let mut laid: Vec<Vec<Band>> = group.clone().map(|_| vec![]).collect();
+            let mut spanning: Vec<(usize, Vec<Band>)> = vec![];
+            for &i in &members {
+                let cell = &cells[i];
                 let bands = self.blocks(
-                    content,
+                    cell.content,
                     Area {
-                        x: e[0] + 4.,
-                        width: e[1] - e[0] - 8.,
+                        x: edges[cell.column] + 4.,
+                        width: edges[cell.column + cell.across] - edges[cell.column] - 8.,
                         cell: true,
                         inside: true,
-                        header,
+                        header: cell.header,
                         ..a
                     },
-                    tag,
+                    tags[i],
                 )?;
-                for (i, band) in bands.into_iter().enumerate() {
-                    if head && band.spot() {
-                        return Err(Invalid);
-                    }
-                    if out.len() == at + i {
-                        out.push(Band {
-                            borders: row_edges.clone(),
-                            ..Default::default()
-                        })
-                    }
-                    let dest = &mut out[at + i];
+                if head && bands.iter().any(Band::spot) {
+                    return Err(Invalid);
+                }
+                if cell.down == 1 {
+                    merge(&mut laid[cell.row - first], 0, bands, &row_edges[cell.row])
+                } else {
+                    spanning.push((i, bands))
+                }
+            }
+            // A cell spanning rows that needs more lines than they have adds
+            // them to its last row. Those that end first go first, so a cell
+            // ending later sees them.
+            spanning.sort_by_key(|(i, _)| cells[*i].row + cells[*i].down);
+            for (i, bands) in &spanning {
+                let cell = &cells[*i];
+                let (from, to) = (cell.row - first, cell.row + cell.down - first);
+                let have: usize = laid[from..to].iter().map(Vec::len).sum();
+                let last_row = cell.row + cell.down - 1;
+                for _ in have..bands.len() {
+                    laid[to - 1].push(Band {
+                        borders: row_edges[last_row].clone(),
+                        ..Default::default()
+                    })
+                }
+            }
+            for (r, bands) in laid.iter_mut().enumerate() {
+                if bands.is_empty() {
+                    bands.push(Band {
+                        borders: row_edges[first + r].clone(),
+                        ..Default::default()
+                    })
+                }
+            }
+            let group_at = out.len();
+            let mut row_at = vec![];
+            for bands in laid {
+                row_at.push(out.len());
+                out.extend(bands)
+            }
+            for (i, bands) in spanning {
+                let at = row_at[cells[i].row - first];
+                for (j, band) in bands.into_iter().enumerate() {
+                    let dest = &mut out[at + j];
                     dest.keep = dest.keep.max(band.keep);
                     dest.gap = dest.gap.max(band.gap);
-                    for r in band.runs {
-                        dest.add(r)
+                    for run in band.runs {
+                        dest.add(run)
                     }
                 }
             }
-            out[at].top = true;
-            out[at].height += 4.;
-            out[at].baseline += 4.;
-            let last = out.last_mut().ok_or(Invalid)?;
-            last.bottom = true;
-            last.height += 4.;
-            out[at].row = out.len() - at;
+            row_at.push(out.len());
+            for (k, r) in group.clone().enumerate() {
+                let (at, stop) = (row_at[k], row_at[k + 1]);
+                for band in &mut out[at..stop] {
+                    band.cells = true
+                }
+                out[at].top = true;
+                out[at].top_gaps = gaps(r, &|c| c.row < r);
+                out[at].height += 4.;
+                out[at].baseline += 4.;
+                let bottom = &mut out[stop - 1];
+                bottom.bottom = true;
+                bottom.bottom_gaps = gaps(r, &|c| c.row + c.down > r + 1);
+                bottom.height += 4.;
+            }
+            out[group_at].row = out.len() - group_at;
+            out[group_at].whole = group.len() > 1;
             if head {
                 end = out.len()
             } else {
-                for band in &mut out[at..] {
+                for band in &mut out[group_at..] {
                     band.headers = start..end
                 }
             }
+            first = last
         }
         if end > start {
             out[start].lead = end - start + out.get(end).map_or(0, |b| b.row)
@@ -600,6 +741,13 @@ impl<'a> Layout<'a> {
         // How far each band reaches that has to be on its page: the strongest rule
         // that an empty page can satisfy, with all that the bands inside take along
         // if that fits too. From the end, so that those are known.
+        // Rows joined by a cell spanning them are never split: a group
+        // taller than a page can't be laid out.
+        for (i, b) in bands.iter().enumerate() {
+            if b.whole && height(i..i + b.row) > limit {
+                return Err(Invalid);
+            }
+        }
         let mut stay = vec![0; bands.len()];
         for (i, b) in bands.iter().enumerate().rev() {
             let fits = |end: &usize| height(i..*end) <= limit;
@@ -699,5 +847,90 @@ impl<'a> Layout<'a> {
         pages.push(page);
         self.pages = pages;
         Ok(())
+    }
+}
+
+/// Lays a cell's bands over a row's from `at` on, adding bands as needed.
+fn merge(row: &mut Vec<Band>, at: usize, bands: Vec<Band>, borders: &[f32]) {
+    for (i, band) in bands.into_iter().enumerate() {
+        if row.len() == at + i {
+            row.push(Band {
+                borders: borders.to_vec(),
+                ..Default::default()
+            })
+        }
+        let dest = &mut row[at + i];
+        dest.keep = dest.keep.max(band.keep);
+        dest.gap = dest.gap.max(band.gap);
+        for r in band.runs {
+            dest.add(r)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, FilledInline};
+
+    fn cell(t: &str, rowspan: u16) -> FilledBlock {
+        Block::TableCell {
+            attrs: Cell {
+                rowspan,
+                ..Default::default()
+            },
+            content: vec![Block::Paragraph {
+                attrs: Default::default(),
+                content: vec![FilledInline::Text {
+                    text: t.into(),
+                    marks: Default::default(),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn rules_stop_where_a_cell_spans_rows() {
+        // | A | B |
+        // |   | C |
+        let body = vec![Block::Table {
+            content: vec![
+                Block::TableRow {
+                    content: vec![cell("A", 2), cell("B", 1)],
+                },
+                Block::TableRow {
+                    content: vec![cell("C", 1)],
+                },
+            ],
+        }];
+        let fonts = Fonts::load(Some(std::path::Path::new(
+            "../signxline-fonts/tests/fixtures",
+        )))
+        .unwrap();
+        let page = crate::Page {
+            size: crate::PageSize::Letter,
+            margin: 72.,
+            font: Default::default(),
+            font_size: 10.,
+        };
+        let l = Layout::build(&body, &page, &[], &fonts).unwrap();
+        let (x, end) = (72., l.w - 72.);
+        let mid = ((x + end) / 2.).round();
+        let [first, second] = &l.bands[..] else {
+            panic!("{} bands", l.bands.len())
+        };
+        // Both rows have the rule between the columns.
+        assert_eq!(first.borders, vec![x, mid, end]);
+        assert_eq!(second.borders, vec![x, mid, end]);
+        // Between the rows, the rule stops at A.
+        assert!(first.top && first.top_gaps.is_empty());
+        assert_eq!(
+            (first.bottom, &first.bottom_gaps[..]),
+            (true, &[(x, mid)][..])
+        );
+        assert_eq!((second.top, &second.top_gaps[..]), (true, &[(x, mid)][..]));
+        assert!(second.bottom && second.bottom_gaps.is_empty());
+        // The two rows are one unit for pages.
+        assert_eq!((first.row, first.whole, second.row), (2, true, 0));
     }
 }

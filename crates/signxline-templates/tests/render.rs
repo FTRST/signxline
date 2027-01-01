@@ -394,6 +394,7 @@ fn malformed_and_extreme() {
                     attrs: Cell {
                         colwidth: Some(vec![0]),
                         colspan: 1,
+                        rowspan: 1,
                     },
                     content: vec![para("x")],
                 }],
@@ -726,6 +727,7 @@ fn spanning(content: Vec<FilledBlock>, colspan: u16) -> FilledBlock {
         attrs: Cell {
             colwidth: None,
             colspan,
+            rowspan: 1,
         },
         content,
     }
@@ -816,6 +818,7 @@ fn merged_cells_must_fill_the_grid() {
         attrs: Cell {
             colwidth: Some(w),
             colspan: 2,
+            rowspan: 1,
         },
         content: vec![para("x")],
     };
@@ -832,4 +835,169 @@ fn merged_cells_must_fill_the_grid() {
         }],
     );
     assert!(render(&wide, &fonts, DATE).is_err());
+}
+
+fn down(content: Vec<FilledBlock>, rowspan: u16) -> FilledBlock {
+    TableCell {
+        attrs: Cell {
+            rowspan,
+            ..Default::default()
+        },
+        content,
+    }
+}
+
+fn tr(content: Vec<FilledBlock>) -> FilledBlock {
+    TableRow { content }
+}
+
+#[test]
+fn rows_joined_by_a_merged_cell_stay_on_one_page() {
+    // Three rows joined by a cell spanning them never start on one page
+    // and end on the next, wherever the table falls.
+    let table = Table {
+        content: vec![
+            tr(vec![
+                down(vec![tall("s", 3)], 3),
+                cell(vec![para("r1")], false),
+            ]),
+            tr(vec![cell(vec![para("r2")], false)]),
+            tr(vec![cell(vec![para("r3")], false)]),
+        ],
+    };
+    let mut split = false;
+    for before in 36..=48 {
+        let pages = words(&sized(10., vec![tall("b", before), table.clone()]));
+        let at = |w| page_of(&pages, w);
+        assert!(
+            at("r1") == at("r3") && at("s1") == at("s3"),
+            "{before}: {pages:?}"
+        );
+        split |= at("r1") > at("b1");
+    }
+    // Some of those positions had to move the rows to the next page.
+    assert!(split);
+}
+
+#[test]
+fn a_cell_spanning_rows_adds_lines_to_its_last_row() {
+    // A long cell spanning two short rows pushes what follows the table
+    // down, as far as its text reaches.
+    let table = |lines| Table {
+        content: vec![
+            tr(vec![
+                down(vec![tall("s", lines)], 2),
+                cell(vec![para("r1")], false),
+            ]),
+            tr(vec![cell(vec![para("r2")], false)]),
+        ],
+    };
+    let end = |lines| {
+        let body = vec![tall("b", 5), table(lines), para("End")];
+        page_of(&words(&sized(10., body)), "End")
+    };
+    let (short, long) = (end(2), end(40));
+    assert!(short == 0 && long == 1, "{short} {long}");
+}
+
+#[test]
+fn spans_must_fit_the_grid_exactly() {
+    let fonts = fonts();
+    let draw =
+        |rows: Vec<FilledBlock>| render(&sized(10., vec![Table { content: rows }]), &fonts, DATE);
+    let c = |t: &str| cell(vec![para(t)], false);
+    // | a | b |
+    // |   | c |
+    assert!(
+        draw(vec![
+            tr(vec![down(vec![para("a")], 2), c("b")]),
+            tr(vec![c("c")])
+        ])
+        .is_ok()
+    );
+    // A span below the last row.
+    assert!(draw(vec![tr(vec![down(vec![para("a")], 2), c("b")])]).is_err());
+    // The row below has one cell too many: it would stick out.
+    assert!(
+        draw(vec![
+            tr(vec![down(vec![para("a")], 2), c("b")]),
+            tr(vec![c("c"), c("d")])
+        ])
+        .is_err()
+    );
+    // A cell across two columns would overlap the span coming down into
+    // the second.
+    let wide = TableCell {
+        attrs: Cell {
+            colspan: 2,
+            ..Default::default()
+        },
+        content: vec![para("x")],
+    };
+    assert!(
+        draw(vec![
+            tr(vec![c("a"), down(vec![para("b")], 2), c("c")]),
+            tr(vec![wide, c("y")]),
+        ])
+        .is_err()
+    );
+    // A hole: the row below has no cell beside the span.
+    assert!(draw(vec![tr(vec![down(vec![para("a")], 2), c("b")]), tr(vec![])]).is_err());
+    // A row covered entirely from above is fine.
+    assert!(
+        draw(vec![
+            tr(vec![down(vec![para("a")], 2), down(vec![para("b")], 2)]),
+            tr(vec![]),
+            tr(vec![c("c"), c("d")]),
+        ])
+        .is_ok()
+    );
+    // A span of none.
+    assert!(draw(vec![tr(vec![down(vec![para("a")], 0), c("b")])]).is_err());
+}
+
+#[test]
+fn rows_joined_taller_than_a_page_are_refused() {
+    let fonts = fonts();
+    let table = |lines| Table {
+        content: vec![
+            tr(vec![
+                down(vec![tall("s", lines)], 2),
+                cell(vec![para("r1")], false),
+            ]),
+            tr(vec![cell(vec![para("r2")], false)]),
+        ],
+    };
+    assert!(render(&sized(10., vec![table(40)]), &fonts, DATE).is_ok());
+    assert!(matches!(
+        render(&sized(10., vec![table(120)]), &fonts, DATE),
+        Err(RenderError::Invalid)
+    ));
+}
+
+#[test]
+fn a_cell_spanning_rows_is_tagged_with_its_span() {
+    let table = Table {
+        content: vec![
+            tr(vec![down(vec![para("a")], 2), cell(vec![para("b")], false)]),
+            tr(vec![cell(vec![para("c")], false)]),
+        ],
+    };
+    let done = render(&sized(10., vec![table]), &fonts(), DATE).unwrap();
+    let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+    let spans: Vec<(i64, bool)> = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter_map(|d| d.get(b"A").ok())
+        .flat_map(|a| match a {
+            lopdf::Object::Array(list) => list.clone(),
+            other => vec![other.clone()],
+        })
+        .filter_map(|a| {
+            let a = a.as_dict().ok()?;
+            Some((a.get(b"RowSpan").ok()?.as_i64().ok()?, a.has(b"ColSpan")))
+        })
+        .collect();
+    assert_eq!(spans, vec![(2, false)]);
 }
