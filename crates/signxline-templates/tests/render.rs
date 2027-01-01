@@ -1001,3 +1001,196 @@ fn a_cell_spanning_rows_is_tagged_with_its_span() {
         .collect();
     assert_eq!(spans, vec![(2, false)]);
 }
+
+/// A small random number source, the same on every run.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+#[test]
+fn random_grids_keep_every_cell_and_each_joined_group_on_one_page() {
+    // Tables of random cells spanning columns and rows, after paragraphs of
+    // random length so that they fall across page ends: each cell's text is
+    // drawn once, and the rows a cell spans are on one page.
+    let mut dice = Dice(0x5eed_1160);
+    let mut repeats = 0;
+    for round in 0..150 {
+        let (columns, rows) = (1 + dice.roll(5), 1 + dice.roll(10));
+        // Where each cell starts and how far it reaches.
+        let mut placed = vec![];
+        let mut taken = vec![vec![false; columns]; rows];
+        let mut table = vec![];
+        // Some tables have a header row, repeated on the pages it reaches.
+        let header = rows > 1 && dice.roll(2) == 0;
+        for r in 0..rows {
+            let mut row = vec![];
+            let mut c = 0;
+            while c < columns {
+                if taken[r][c] {
+                    c += 1;
+                    continue;
+                }
+                let free = (c..columns).take_while(|&k| !taken[r][k]).count();
+                let across = 1 + dice.roll(free.min(3));
+                let down = if header && r == 0 {
+                    1
+                } else {
+                    1 + dice.roll((rows - r).min(3))
+                };
+                for line in &mut taken[r..r + down] {
+                    line[c..c + across].fill(true)
+                }
+                let name = format!("t{r}x{c}y");
+                let lines = 1 + dice.roll(3);
+                let attrs = Cell {
+                    colwidth: None,
+                    colspan: across as u16,
+                    rowspan: down as u16,
+                };
+                let content = vec![tall(&name, lines)];
+                row.push(if header && r == 0 {
+                    TableHeader { attrs, content }
+                } else {
+                    TableCell { attrs, content }
+                });
+                placed.push((r, down, name, lines));
+                c += across
+            }
+            table.push(tr(row))
+        }
+        let before = dice.roll(60);
+        let mut body = vec![Table { content: table }];
+        if before > 0 {
+            body.insert(0, tall("b", before))
+        }
+        let pages = words(&sized(10., body));
+        let all: Vec<&String> = pages.iter().flatten().collect();
+        let mut page = std::collections::HashMap::new();
+        let mut repeated = 0;
+        for (row, _, name, lines) in &placed {
+            for n in 1..=*lines {
+                let word = format!("{name}{n}");
+                let times = all.iter().filter(|w| ***w == word).count();
+                if header && *row == 0 {
+                    // Once on the first page of the table, once more on
+                    // some of the pages after it.
+                    assert!(times >= 1, "round {round}: {word} in {pages:?}");
+                } else {
+                    assert_eq!(times, 1, "round {round}: {word} in {pages:?}");
+                }
+                page.insert(word.clone(), page_of(&pages, &word));
+            }
+        }
+        // The groups of rows joined by spans, as in the layout.
+        let mut first = 0;
+        while first < rows {
+            let mut last = first + 1;
+            let mut r = first;
+            while r < last {
+                for (row, down, ..) in &placed {
+                    if *row == r {
+                        last = last.max(r + down)
+                    }
+                }
+                r += 1
+            }
+            if last - first > 1 {
+                let on: std::collections::HashSet<usize> = placed
+                    .iter()
+                    .filter(|(row, ..)| (first..last).contains(row))
+                    .flat_map(|(_, _, name, lines)| {
+                        (1..=*lines)
+                            .map(|n| page[&format!("{name}{n}")])
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(on.len(), 1, "round {round}: rows {first}..{last} {pages:?}");
+            }
+            first = last
+        }
+        // A small header is drawn again on each page the rows reach.
+        if header {
+            let heads: Vec<String> = placed
+                .iter()
+                .filter(|(row, ..)| *row == 0)
+                .flat_map(|(_, _, name, lines)| (1..=*lines).map(move |n| format!("{name}{n}")))
+                .collect();
+            let start = page[&heads[0]];
+            let end = page.values().copied().max().unwrap();
+            for (n, words) in pages.iter().enumerate().take(end + 1).skip(start + 1) {
+                assert!(
+                    heads.iter().all(|h| words.contains(h)),
+                    "round {round}: page {n} {pages:?}"
+                );
+                repeated += 1
+            }
+        }
+        repeats += repeated;
+    }
+    // Some tables with a header went on to another page.
+    assert!(repeats >= 5, "{repeats}");
+}
+
+#[test]
+fn random_spans_are_laid_out_or_refused() {
+    // Any numbers of cells and spans, fitting or not: the layout never stops
+    // the process, and what it lays out has each cell's text once.
+    let fonts = fonts();
+    let mut dice = Dice(0x0bad_5a11);
+    let mut laid = 0;
+    for round in 0..2000 {
+        let rows = 1 + dice.roll(5);
+        let mut names = vec![];
+        let table: Vec<FilledBlock> = (0..rows)
+            .map(|r| {
+                tr((0..dice.roll(5))
+                    .map(|c| {
+                        let name = format!("t{r}x{c}y");
+                        names.push(name.clone());
+                        TableCell {
+                            attrs: Cell {
+                                colwidth: match dice.roll(6) {
+                                    0 => Some(
+                                        (0..dice.roll(4)).map(|_| dice.roll(3) as u32).collect(),
+                                    ),
+                                    _ => None,
+                                },
+                                // Mostly spans that can fit, some that can't.
+                                colspan: [1, 1, 1, 2, 3, 0][dice.roll(6)],
+                                rowspan: [1, 1, 1, 2, 3, 0][dice.roll(6)],
+                            },
+                            content: vec![para(&name)],
+                        }
+                    })
+                    .collect())
+            })
+            .collect();
+        let f = sized(10., vec![Table { content: table }]);
+        let Ok(done) = render(&f, &fonts, DATE) else {
+            continue;
+        };
+        laid += 1;
+        let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+        let text: Vec<String> = (1..=done.pages)
+            .flat_map(|n| {
+                let t = pdf.extract_text(&[n]).unwrap();
+                t.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+            })
+            .collect();
+        for name in &names {
+            assert_eq!(
+                text.iter().filter(|w| *w == name).count(),
+                1,
+                "round {round}: {name} in {text:?}"
+            );
+        }
+    }
+    // Some of them fit.
+    assert!(laid > 20, "{laid}");
+}
