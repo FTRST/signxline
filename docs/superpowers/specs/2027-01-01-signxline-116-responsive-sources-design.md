@@ -257,6 +257,19 @@ fields off is refused as for JSON.
   signing page draws as that one radio, labelled with its value. Another
   signer's radio is `{"other": "radio"}`, named "Choice". A document with a
   radio is stored as version 2.
+- Built (the marker): `spot_kind(RadioGroup)` is `radio`. The request's
+  item must have a `groupName` and each radio a `value` that is not blank,
+  is unique within the group and keeps to a field label's characters (the
+  value is the radio's name on the phone, the group's name labels its
+  spots); otherwise 400 naming `radioGroupTabs[n].groupName` or
+  `…radios[i].value`, before a worker is asked (our choice: a marker names
+  a radio by its value, so two radios with one value can't both be placed).
+  The marker's keys may come in either order; any other key is refused.
+  Each radio is a spot with a generated ID; a radio without its marker, or
+  with two, is 400 naming the item and the value. A radio tag whose `name`
+  is a request group's is refused (the two would merge into one group). The
+  item keeps its own fields (`selected`, `locked`, `required`, …) and each
+  radio gets the page and place its marker got; anchors are cleared.
 
 ### 5.3 `note`
 

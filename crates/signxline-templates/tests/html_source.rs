@@ -768,7 +768,120 @@ fn tab(label: &str, anchor: bool) -> MarkerTab {
         label: Some("Label".into()),
         required: Some(true),
         width: Some(100),
+        group_name: None,
+        values: Vec::new(),
     }
+}
+
+fn radio_tab(group: &str, values: &[&str]) -> MarkerTab {
+    MarkerTab {
+        kind: SpotKind::Radio,
+        recipient_id: "1".into(),
+        tab_label: String::new(),
+        anchor: false,
+        label: None,
+        required: None,
+        width: None,
+        group_name: Some(group.into()),
+        values: values.iter().map(|v| (*v).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn radio_markers() {
+    let s = settings();
+    let one = [signer("1", "Signer")];
+    // Each radio of a request group is placed by its own marker.
+    let doc = read_html(
+        "<p>{{\"groupName\": \"pay\", \"value\": \"Card\"}} card or \
+         {{ \"value\": \"Bank\", \"groupName\": \"pay\" }} bank</p>",
+        &s,
+        &one,
+        &[radio_tab("pay", &["Card", "Bank"])],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let placed: Vec<_> = doc
+        .tabs
+        .iter()
+        .map(|t| {
+            (
+                t.kind,
+                t.marker,
+                t.input.group_name.as_deref(),
+                t.input.value.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        placed,
+        [
+            (SpotKind::Radio, Some(0), Some("pay"), Some("Card")),
+            (SpotKind::Radio, Some(0), Some("pay"), Some("Bank")),
+        ]
+    );
+    assert_ne!(doc.tabs[0].spot, doc.tabs[1].spot);
+    assert!(doc.filled.has_new_field_kinds());
+    // The value survives the render worker's pipe.
+    let wire: HtmlTab =
+        serde_json::from_value(serde_json::to_value(&doc.tabs[1]).unwrap()).unwrap();
+    assert_eq!(wire.input.value.as_deref(), Some("Bank"));
+    let card = "{{\"groupName\": \"pay\", \"value\": \"Card\"}}";
+    let pay = [radio_tab("pay", &["Card", "Bank"])];
+    // A radio without its marker.
+    let p = problems(read_html(&format!("<p>{card}</p>"), &s, &one, &pay));
+    assert!(
+        p.contains("tabs/0 missing") && p.contains("\"Bank\""),
+        "{p}"
+    );
+    // Two markers for one radio.
+    let p = problems(read_html(&format!("<p>{card}{card}</p>"), &s, &one, &pay));
+    assert!(p.contains("more than one marker"), "{p}");
+    // A value or a group the request hasn't got.
+    let p = problems(read_html(
+        "<p>{{\"groupName\": \"pay\", \"value\": \"Cash\"}}</p>",
+        &s,
+        &one,
+        &pay,
+    ));
+    assert!(p.contains("no radio with the value \"Cash\""), "{p}");
+    let p = problems(read_html(&format!("<p>{card}</p>"), &s, &one, &[]));
+    assert!(
+        p.contains("No radio group") && p.contains("reference"),
+        "{p}"
+    );
+    let p = problems(read_html(
+        &format!("<p>{card}</p>"),
+        &s,
+        &one,
+        &[radio_tab("pay", &["Card"]), radio_tab("pay", &["Card"])],
+    ));
+    assert!(p.contains("Several radio groups"), "{p}");
+    // A tabLabel marker doesn't name a radio group.
+    let p = problems(read_html(
+        "<p>{{\"tabLabel\": \"\"}}</p>",
+        &s,
+        &one,
+        &[radio_tab("pay", &["Card"])],
+    ));
+    assert!(p.contains("No tab of this document"), "{p}");
+    // A marker with other keys.
+    let p = problems(read_html(
+        "<p>{{\"groupName\": \"pay\", \"value\": \"Card\", \"x\": 1}}</p>",
+        &s,
+        &one,
+        &pay,
+    ));
+    assert!(p.contains("must be"), "{p}");
+    // A radio tag can't join a request group.
+    let p = problems(read_html(
+        &format!(
+            "<p>{card} <input type=\"radio\" data-ds-type=\"radioGroup\" name=\"pay\" value=\"Bank\"></p>"
+        ),
+        &s,
+        &one,
+        &pay,
+    ));
+    assert!(p.contains("radio tags name a group of their own"), "{p}");
 }
 
 #[test]

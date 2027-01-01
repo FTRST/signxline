@@ -107,6 +107,13 @@ pub struct MarkerTab {
     pub label: Option<String>,
     pub required: Option<bool>,
     pub width: Option<u16>,
+    /// A `radioGroupTabs` item (kind `radio`, #116): its group's name and
+    /// its radios' values, each placed by a `{{"groupName": …, "value": …}}`
+    /// marker. Its `tab_label` is empty and no `tabLabel` marker names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
 }
 
 /// One tab of the document, at the spot whose ID is `spot`. It crosses
@@ -1178,6 +1185,9 @@ struct Reader<'a> {
     taken: BTreeSet<String>,
     /// The request tabs placed by a marker.
     placed: BTreeSet<usize>,
+    /// The radios of request groups placed by a marker: the group's tab
+    /// and the radio's value (#116).
+    placed_radios: BTreeSet<(usize, String)>,
     roles: Vec<Role>,
     generated: BTreeMap<&'static str, usize>,
     /// Each radio group so far: its recipient, values, and whether one of
@@ -1253,6 +1263,7 @@ fn read(
         labels,
         taken: BTreeSet::new(),
         placed: BTreeSet::new(),
+        placed_radios: BTreeSet::new(),
         roles: Vec::new(),
         generated: BTreeMap::new(),
         groups: BTreeMap::new(),
@@ -1332,7 +1343,12 @@ impl Reader<'_> {
             if self.budget.over() {
                 return;
             }
-            if !rest[start + 2..].trim_start().starts_with("\"tabLabel\"") {
+            let head = rest[start + 2..].trim_start();
+            // A marker's JSON starts with one of its keys, in any order.
+            if !["\"tabLabel\"", "\"groupName\"", "\"value\""]
+                .iter()
+                .any(|k| head.starts_with(k))
+            {
                 flow.text(&rest[..start + 2], marks, place.pre);
                 rest = &rest[start + 2..];
                 continue;
@@ -1347,20 +1363,29 @@ impl Reader<'_> {
             };
             let json = &rest[start + 1..start + end + 1];
             rest = &rest[start + end + 2..];
-            let label = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(json)
-                .ok()
+            let map = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(json).ok();
+            let text = |m: &BTreeMap<String, serde_json::Value>, k: &str| {
+                m.get(k).and_then(|v| v.as_str()).map(str::to_owned)
+            };
+            let label = map
+                .as_ref()
                 .filter(|m| m.len() == 1)
-                .and_then(|m| {
-                    m.get("tabLabel")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                });
-            match label {
-                Some(label) => self.marker(&label, path, flow, place),
-                None => self.problems.add(
+                .and_then(|m| text(m, "tabLabel"));
+            let radio = map
+                .as_ref()
+                .filter(|m| m.len() == 2)
+                .and_then(|m| Some((text(m, "groupName")?, text(m, "value")?)));
+            match (label, radio) {
+                (Some(label), _) => self.marker(&label, path, flow, place),
+                (None, Some((group, value))) => {
+                    self.radio_marker(&group, &value, path, flow, place)
+                }
+                (None, None) => self.problems.add(
                     path,
                     Code::Invalid,
-                    &format!("The marker {{{json}}} must be {{{{\"tabLabel\": \"…\"}}}}."),
+                    &format!(
+                        "The marker {{{json}}} must be {{{{\"tabLabel\": \"…\"}}}} or {{{{\"groupName\": \"…\", \"value\": \"…\"}}}}."
+                    ),
                 ),
             }
         }
@@ -1375,8 +1400,9 @@ impl Reader<'_> {
                 "A marker's tabLabel is at most 64 bytes in UTF-8.",
             );
         }
+        // A radio group has no tabLabel: its radios have markers of their own.
         let found: Vec<_> = (0..self.tabs.len())
-            .filter(|i| self.tabs[*i].tab_label == label)
+            .filter(|i| self.tabs[*i].kind != SpotKind::Radio && self.tabs[*i].tab_label == label)
             .collect();
         let index = match found[..] {
             [i] => i,
@@ -1422,6 +1448,84 @@ impl Reader<'_> {
             label: tab.label.clone(),
             required: tab.required,
             width: tab.width,
+        };
+        self.place_spot(spot, path, flow, place);
+    }
+
+    /// A `{{"groupName": "G", "value": "V"}}` marker: the radio `V` of the
+    /// request's `radioGroupTabs` item `G` (#116, spec §5.2). Each radio is
+    /// a spot of its own with a generated ID, as a radio tag's.
+    fn radio_marker(
+        &mut self,
+        group: &str,
+        value: &str,
+        path: &str,
+        flow: &mut Flow,
+        place: Place,
+    ) {
+        let found: Vec<_> = (0..self.tabs.len())
+            .filter(|i| {
+                self.tabs[*i].kind == SpotKind::Radio
+                    && self.tabs[*i].group_name.as_deref() == Some(group)
+            })
+            .collect();
+        let index = match found[..] {
+            [i] => i,
+            [] => {
+                return self.problems.add(
+                    path,
+                    Code::Reference,
+                    &format!("No radio group of this document has the groupName {group:?}."),
+                );
+            }
+            _ => {
+                return self.problems.add(
+                    path,
+                    Code::Duplicate,
+                    &format!(
+                        "Several radio groups have the groupName {group:?}: a marker names one."
+                    ),
+                );
+            }
+        };
+        if !self.tabs[index].values.iter().any(|v| v == value) {
+            return self.problems.add(
+                path,
+                Code::Reference,
+                &format!("The radio group {group:?} has no radio with the value {value:?}."),
+            );
+        }
+        if !self.placed_radios.insert((index, value.to_owned())) {
+            return self.problems.add(
+                path,
+                Code::Duplicate,
+                &format!("The radio {value:?} of the group {group:?} has more than one marker."),
+            );
+        }
+        self.placed.insert(index);
+        let tab = &self.tabs[index];
+        let Some(role) = self.recipient_by_id(&tab.recipient_id, path, true) else {
+            return;
+        };
+        let id = self.generated_label(SpotKind::Radio);
+        self.out_tabs.push(HtmlTab {
+            spot: id.clone(),
+            kind: SpotKind::Radio,
+            recipient_id: tab.recipient_id.clone(),
+            marker: Some(index),
+            input: TabInput {
+                group_name: Some(group.to_owned()),
+                value: Some(value.to_owned()),
+                ..Default::default()
+            },
+        });
+        let spot = Spot {
+            id,
+            role,
+            kind: SpotKind::Radio,
+            label: Some(group.to_owned()),
+            required: None,
+            width: None,
         };
         self.place_spot(spot, path, flow, place);
     }
@@ -1880,6 +1984,20 @@ impl Reader<'_> {
     /// Request tabs that no marker placed.
     fn unplaced(&mut self) {
         for (i, t) in self.tabs.iter().enumerate() {
+            if let (SpotKind::Radio, Some(group)) = (t.kind, &t.group_name) {
+                for v in &t.values {
+                    if !self.placed_radios.contains(&(i, v.clone())) {
+                        self.problems.add(
+                            &format!("tabs/{i}"),
+                            Code::Missing,
+                            &format!(
+                                "The radio {v:?} of the group {group:?} needs a {{{{\"groupName\": {group:?}, \"value\": {v:?}}}}} marker in the source."
+                            ),
+                        )
+                    }
+                }
+                continue;
+            }
             if self.placed.contains(&i) {
                 continue;
             }
@@ -2206,6 +2324,20 @@ impl Reader<'_> {
         path: &str,
     ) -> bool {
         let checked = attr(attrs, "checked").is_some();
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.kind == SpotKind::Radio && t.group_name.as_deref() == Some(group))
+        {
+            self.problems.add(
+                path,
+                Code::Duplicate,
+                &format!(
+                    "The request has a radio group {group:?}: radio tags name a group of their own."
+                ),
+            );
+            return false;
+        }
         let known = self
             .groups
             .entry(group.to_owned())
@@ -2921,6 +3053,8 @@ mod tests {
             label: None,
             required: None,
             width: None,
+            group_name: None,
+            values: Vec::new(),
         };
         let signer = HtmlRecipient {
             id: "1".into(),

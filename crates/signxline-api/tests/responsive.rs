@@ -506,6 +506,99 @@ async fn list_fields_become_list_tabs() {
     assert_eq!(stored["spots"].as_array().unwrap().len(), 2, "{stored}");
 }
 
+/// #116, spec §5.2: a `radioGroupTabs` item is placed by one
+/// `{{"groupName": …, "value": …}}` marker per radio, keeping its own
+/// fields; each radio sits where its marker stood.
+#[tokio::test]
+async fn radio_markers_place_a_request_group() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = draft(html_doc(json!({
+        "source": "<p>Pay by {{\"groupName\": \"pay\", \"value\": \"Card\"}} card</p>\
+            <p>or by {{\"groupName\": \"pay\", \"value\": \"Bank\"}} bank</p>",
+    })));
+    body["recipients"]["signers"][0]["tabs"] = json!({"radioGroupTabs": [{
+        "documentId": "1", "groupName": "pay",
+        "radios": [
+            {"value": "Card", "selected": "true", "anchorString": "Pay by"},
+            {"value": "Bank", "pageNumber": "9", "xPosition": "5000", "yPosition": "5000"},
+        ],
+    }]});
+    let id = envelope_id(&create(&e, &token, &body).await);
+    let tabs = tabs_of(&e, &token, id).await;
+    let groups = tabs["radioGroupTabs"].as_array().expect("radio groups");
+    assert_eq!(groups.len(), 1, "{tabs}");
+    let radios = groups[0]["radios"].as_array().unwrap();
+    let place = |r: &Value| {
+        (
+            r["value"].as_str().unwrap().to_owned(),
+            r["pageNumber"].as_str().unwrap().parse::<u32>().unwrap(),
+            r["yPosition"].as_str().unwrap().parse::<u32>().unwrap(),
+        )
+    };
+    let (card, bank) = (place(&radios[0]), place(&radios[1]));
+    assert_eq!((card.0.as_str(), card.1), ("Card", 1), "{tabs}");
+    assert_eq!((bank.0.as_str(), bank.1), ("Bank", 1), "{tabs}");
+    // The second paragraph is below the first.
+    assert!(bank.2 > card.2, "{tabs}");
+    assert_eq!(radios[0]["selected"], "true", "{tabs}");
+    assert!(
+        radios[0].get("anchorString").is_none_or(Value::is_null),
+        "{tabs}"
+    );
+    let stored = reflow_of(&e, id).await.expect("the resolved document");
+    let stored: Value = serde_json::from_slice(&stored.document).unwrap();
+    assert_eq!(stored["version"], 2);
+    let spots = stored["spots"].as_array().unwrap();
+    assert_eq!(spots.len(), 2, "{stored}");
+    assert!(spots.iter().all(|s| s["tabLabel"] == "pay"), "{stored}");
+
+    // A radio without its marker is named by the tab's path.
+    body["documents"][0]["htmlDefinition"]["source"] =
+        json!("<p>{{\"groupName\": \"pay\", \"value\": \"Card\"}}</p>");
+    let got = create(&e, &token, &body).await;
+    refused(&got, BAD, "radioGroupTabs[0]");
+    refused(&got, BAD, "Bank");
+    // A marker names a radio by its value: the values of a group are its
+    // own, checked before a worker is asked.
+    let reads = e
+        .renderer
+        .html_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
+    for (radios, field) in [
+        (
+            json!([{"value": "a"}, {"value": "a"}]),
+            "radioGroupTabs[0].radios[1].value",
+        ),
+        (json!([{"value": " "}]), "radioGroupTabs[0].radios[0].value"),
+        (
+            json!([{"value": "a\u{202e}b"}]),
+            "radioGroupTabs[0].radios[0].value",
+        ),
+    ] {
+        body["recipients"]["signers"][0]["tabs"] = json!({"radioGroupTabs": [{
+            "documentId": "1", "groupName": "pay", "radios": radios,
+        }]});
+        let got = create(&e, &token, &body).await;
+        refused(&got, BAD, field);
+    }
+    // The group's name labels each radio in the layout.
+    for group in [json!(null), json!(" "), json!("a\u{202e}b")] {
+        body["recipients"]["signers"][0]["tabs"] = json!({"radioGroupTabs": [{
+            "documentId": "1", "groupName": group, "radios": [{"value": "Card"}],
+        }]});
+        let got = create(&e, &token, &body).await;
+        refused(&got, BAD, "radioGroupTabs[0].groupName");
+    }
+    assert_eq!(
+        e.renderer
+            .html_reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        reads
+    );
+    assert_eq!(e.envelope_count().await, 1);
+}
+
 /// The reader's refusals name the tag; a tab rule's refusal of a field made
 /// by a tag names the field in the source.
 #[tokio::test]

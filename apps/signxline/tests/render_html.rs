@@ -44,6 +44,8 @@ fn job(source: &[u8]) -> HtmlJob {
             label: None,
             required: None,
             width: None,
+            group_name: None,
+            values: Vec::new(),
         }],
         made_at: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
     }

@@ -92,6 +92,7 @@ pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
         TabType::Checkbox => SpotKind::Checkbox,
         TabType::List => SpotKind::List,
         TabType::Note => SpotKind::Note,
+        TabType::RadioGroup => SpotKind::Radio,
         _ => return None,
     })
 }
@@ -310,6 +311,9 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
         path: format!("{}.{field}", m.item.path()),
     };
     let kind = spot_kind(m.item.tab_type).ok_or_else(|| at("documentId"))?;
+    if kind == SpotKind::Radio {
+        return radio_marker_tab(m, recipient_id);
+    }
     let tab_label = match input.tab_label.as_deref().map(str::trim) {
         Some(label) if !label.is_empty() => label.to_owned(),
         _ => return Err(at("tabLabel")),
@@ -349,7 +353,76 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
         label: input.tooltip.clone(),
         required,
         width,
+        group_name: None,
+        values: Vec::new(),
     })
+}
+
+/// The marker tab of a request's `radioGroupTabs` item (#116, spec §5.2):
+/// its `groupName` and each radio's `value`, which its marker names. So
+/// that a marker names one radio, the values of a group are its own and not
+/// blank; a value is the radio's name on the phone, so it keeps to a
+/// field label's characters.
+fn radio_marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> {
+    let input = &m.item.input;
+    let at = |field: &str| ApiError::InvalidParameterAt {
+        path: format!("{}.{field}", m.item.path()),
+    };
+    let group = match input.group_name.as_deref() {
+        // The group's name labels each radio's spot in the layout.
+        Some(g) if !g.trim().is_empty() && signxline_templates::spot_label_ok(g) => g.to_owned(),
+        _ => return Err(at("groupName")),
+    };
+    let mut values = Vec::with_capacity(input.radios.len());
+    for (i, r) in input.radios.iter().enumerate() {
+        match r.value.as_deref() {
+            Some(v)
+                if !v.trim().is_empty()
+                    && signxline_templates::spot_label_ok(v)
+                    && !values.iter().any(|seen| seen == v) =>
+            {
+                values.push(v.to_owned())
+            }
+            _ => return Err(at(&format!("radios[{i}].value"))),
+        }
+    }
+    if values.is_empty() {
+        return Err(at("radios"));
+    }
+    Ok(MarkerTab {
+        kind: SpotKind::Radio,
+        recipient_id: recipient_id.to_string(),
+        tab_label: String::new(),
+        anchor: input.radios.iter().any(|r| r.anchor.text.is_some()),
+        label: None,
+        required: None,
+        width: None,
+        group_name: Some(group),
+        values,
+    })
+}
+
+/// The request's `radioGroupTabs` item `item` with each radio at the spot
+/// its marker got (`members`, matched by value) and its anchor fields
+/// cleared: the markers place it.
+fn placed_radio_group(
+    mut item: TabItem,
+    document_id: u32,
+    members: &[(&HtmlTab, &PlacedSpot)],
+) -> Result<TabItem, ApiError> {
+    item.input.document_id = Some(document_id.to_string());
+    item.input.anchor = Default::default();
+    for radio in &mut item.input.radios {
+        let (_, spot) = members
+            .iter()
+            .find(|(t, _)| t.input.value.is_some() && t.input.value == radio.value)
+            .ok_or_else(|| ApiError::internal("html source", &"a radio without its spot"))?;
+        radio.page_number = Some(spot.page.to_string());
+        radio.x_position = Some(spot.x.to_string());
+        radio.y_position = Some(spot.y.to_string());
+        radio.anchor = Default::default();
+    }
+    Ok(item)
 }
 
 /// The input of a placed tab: its own fields, the document, and the place
@@ -578,16 +651,24 @@ pub fn place_source(
     // The radios of a source's group become one `radioGroupTabs` item
     // (#116, spec §5.2), planned where its first radio stands.
     let mut groups: BTreeMap<(&str, &str), Vec<(&HtmlTab, &PlacedSpot)>> = BTreeMap::new();
+    // The radios of a request's group, by its marker tab: planned as that
+    // item where its first radio stands.
+    let mut marked: BTreeMap<usize, Vec<(&HtmlTab, &PlacedSpot)>> = BTreeMap::new();
     for tab in &laid.document.tabs {
-        if tab.kind == SpotKind::Radio && tab.marker.is_none() {
+        if tab.kind == SpotKind::Radio {
             let spot = by_id
                 .get(tab.spot.as_str())
                 .ok_or_else(|| ApiError::internal("html source", &"a tab without its spot"))?;
-            let group = tab.input.group_name.as_deref().unwrap_or_default();
-            groups
-                .entry((tab.recipient_id.as_str(), group))
-                .or_default()
-                .push((tab, spot));
+            match tab.marker {
+                Some(n) => marked.entry(n).or_default().push((tab, spot)),
+                None => {
+                    let group = tab.input.group_name.as_deref().unwrap_or_default();
+                    groups
+                        .entry((tab.recipient_id.as_str(), group))
+                        .or_default()
+                        .push((tab, spot));
+                }
+            }
         }
     }
     for tab in &laid.document.tabs {
@@ -599,9 +680,15 @@ pub fn place_source(
             .parse()
             .map_err(|_| ApiError::internal("html source", &"a tab of no recipient"))?;
         let mut radios = None;
-        if tab.kind == SpotKind::Radio && tab.marker.is_none() {
-            let group = tab.input.group_name.as_deref().unwrap_or_default();
-            match groups.remove(&(tab.recipient_id.as_str(), group)) {
+        if tab.kind == SpotKind::Radio {
+            let members = match tab.marker {
+                Some(n) => marked.remove(&n),
+                None => {
+                    let group = tab.input.group_name.as_deref().unwrap_or_default();
+                    groups.remove(&(tab.recipient_id.as_str(), group))
+                }
+            };
+            match members {
                 Some(members) => radios = Some(members),
                 // Planned with its first radio.
                 None => continue,
@@ -609,6 +696,12 @@ pub fn place_source(
         }
         let item = match (tab.marker, &radios) {
             (None, Some(members)) => radio_group(document_id, members),
+            (Some(n), Some(members)) => {
+                let m = items
+                    .get(n)
+                    .ok_or_else(|| ApiError::internal("html source", &"an unknown marker"))?;
+                placed_radio_group(m.item.clone(), document_id, members)?
+            }
             _ => match tab.marker {
                 Some(n) => {
                     let m = items
