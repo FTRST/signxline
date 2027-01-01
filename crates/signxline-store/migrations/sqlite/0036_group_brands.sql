@@ -1,3 +1,4 @@
+-- oldest-server: this
 -- The brands that only the members of some groups may choose (#130).
 CREATE TABLE group_brand (
     account_id TEXT NOT NULL,

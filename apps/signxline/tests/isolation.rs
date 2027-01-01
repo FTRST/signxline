@@ -2264,13 +2264,15 @@ fn case(op: Operation) -> Case {
             Kind::Refused,
         ),
         Operation::BrandsGetGroupBrands => {
-            Case::new(Method::GET, "/groups/{groupId}/brands", Kind::Refused)
+            Case::new(Method::GET, "/groups/{groupId}/brands", AccountRead)
         }
         Operation::BrandsPutGroupBrands => {
-            Case::new(Method::PUT, "/groups/{groupId}/brands", Kind::Refused)
+            Case::new(Method::PUT, "/groups/{groupId}/brands", AdminOnly)
+                .body(|id| json!({"brands":[{"brandId":id}]}))
         }
         Operation::BrandsDeleteGroupBrands => {
-            Case::new(Method::DELETE, "/groups/{groupId}/brands", Kind::Refused)
+            Case::new(Method::DELETE, "/groups/{groupId}/brands", AdminOnly)
+                .body(|id| json!({"brands":[{"brandId":id}]}))
         }
         Operation::SigningGroupsGetSigningGroups => {
             Case::new(Method::GET, "/signing_groups", AccountRead)
@@ -2721,7 +2723,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     } else {
         (ea.clone(), eb.clone())
     };
-    if c.template.starts_with("/brands") {
+    if c.template.starts_with("/brands") || c.template.ends_with("/brands") {
         let mut tx = e._app.store.begin().await.unwrap();
         let lock = tx.change_rights(e.a).await.unwrap();
         let mut brand = signxline_store::Brand::new(t0());

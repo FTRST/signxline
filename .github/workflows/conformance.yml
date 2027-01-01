@@ -148,7 +148,8 @@ jobs:
             import { readFileSync } from "node:fs";
             import { parsePins } from "./lib/pins.mjs";
             console.log(parsePins(readFileSync("pins.toml", "utf8")).images.gotenberg);')
-          docker pull "$image"
+          # A registry fails now and then.
+          docker pull "$image" || { sleep 10; docker pull "$image"; } || { sleep 30; docker pull "$image"; }
       - uses: ./.github/actions/dss-image
         if: matrix.language
       - if: matrix.language
