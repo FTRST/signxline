@@ -1501,6 +1501,21 @@ fn pictures_are_blocks_of_their_own() {
     assert_eq!(widths, [30, 6]);
 }
 
+/// A picture taller than the page is made smaller, also for a cell's space.
+#[test]
+fn a_tall_picture_fits_the_page_and_a_cell() {
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let src = png_url(100, 1000);
+    for source in [
+        format!("<p><img src=\"{src}\"></p>"),
+        format!("<table><tr><td><img src=\"{src}\"></td></tr></table>"),
+    ] {
+        let doc = read(&source).unwrap();
+        let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH);
+        assert!(r.is_ok(), "{}", source.replace(&src, ""));
+    }
+}
+
 /// Spec §3.4: a style that shows a picture is refused by name, since
 /// dropping it would hide the picture; quoted text isn't a function.
 #[test]

@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import type { Block, Content, ReflowSettings } from "../api.ts";
-import { at, type Answer, field, fill, openApp, opened, pages, press, refused, SESSION, settle } from "../test/server.ts";
+import { at, type Answer, field, fill, ID, openApp, opened, pages, press, refused, SESSION, settle } from "../test/server.ts";
 
 afterEach(() => sessionStorage.clear());
 
@@ -173,6 +173,36 @@ test("a picture is fetched by its number, at its size, with its text", async () 
       [`${SESSION}/documents/7/reflow/images/1`, "", "6", "5"],
     ]);
   expect(images.every(i => i.classList.contains("picture"))).toBe(true);
+  expect(images.map(i => i.style.aspectRatio)).toEqual(["300 / 200", "6 / 5"]);
+});
+
+test("a picture's text is counted in characters", async () => {
+  const { place } = await open(390, html(), tree([
+    { type: "paragraph", content: [{ field: "Town" }, { field: "Agree" }] },
+    { type: "image", ref: 0, width: 3, height: 2, alt: "😀".repeat(200) },
+  ]));
+  expect(place.querySelector("[data-reflow] img.picture")).not.toBeNull();
+});
+
+test("a frame fetches a picture with its secret, and one that fails shows the pages", async () => {
+  vi.stubGlobal("innerWidth", 390);
+  const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:logo");
+  const picture = { type: "image", ref: 0, width: 300, height: 200, alt: "Our logo" } as Block;
+  const { place, calls } = await openApp("/signing/view/t",
+    { body: { id: ID, secret: "frame-key", state: at("fields") } }, { body: html() },
+    tree([{ type: "paragraph", content: [{ field: "Town" }, { field: "Agree" }] }, picture]),
+    { body: new Blob(["logo"]) });
+  await vi.dynamicImportSettled();
+  await settle();
+  const call = calls.find(c => c.path.endsWith("/reflow/images/0"));
+  expect(call?.headers.get("authorization")).toBe("Bearer frame-key");
+  const image = place.querySelector<HTMLImageElement>("[data-reflow] img.picture")!;
+  await vi.waitFor(() => expect(image.getAttribute("src")).toBe("blob:logo"));
+  image.dispatchEvent(new Event("error"));
+  await settle();
+  expect(place.querySelector("[data-reflow]")).toBeNull();
+  expect(place.querySelector(".sheet")).not.toBeNull();
+  create.mockRestore();
 });
 
 // Lets the open app's next request be answered too.

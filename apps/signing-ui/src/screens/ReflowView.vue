@@ -32,6 +32,11 @@ function markWide() {
 }
 onBeforeUnmount(() => removeEventListener("resize", markWide));
 
+/** A text without its picture would hide something from the signer. The pages show it. */
+function onError(event: Event) {
+  if ((event.target as Element).classList.contains("picture")) emit("fallback");
+}
+
 onMounted(async () => {
   try {
     const answer = await background(() => reflowTree(props.document));
@@ -55,7 +60,7 @@ onMounted(async () => {
 <template>
   <section ref="root" class="reflow" :data-reflow="document">
     <h2>{{ name }}</h2>
-    <div v-if="tree" class="text" :lang="tree.language" :dir="direction(tree.language)">
+    <div v-if="tree" class="text" :lang="tree.language" :dir="direction(tree.language)" @error.capture="onError">
       <p v-if="tree.headerLabel" class="label">{{ tree.headerLabel }}</p>
       <Blocks :blocks="tree.blocks" :document="document">
         <template #field="{ id, option }"><slot name="field" :id="id" :option="option" /></template>
@@ -87,7 +92,7 @@ onMounted(async () => {
   border-bottom: 0;
 }
 .reflow :deep(table) { border-collapse: collapse; }
-/* A picture is made smaller to fit the screen, keeping its shape. */
+/* A picture is made smaller to fit the screen, keeping the shape it has on the page. */
 .reflow :deep(.picture) { display: block; max-width: 100%; height: auto; }
 .reflow :deep(:is(th, td)) {
   border: 1px solid var(--border);

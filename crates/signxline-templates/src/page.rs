@@ -456,7 +456,9 @@ impl<'a> Layout<'a> {
                     self.table(content, a, table, &mut out)?;
                 }
                 Image { attrs } => {
-                    let (width, height) = fit(attrs, a.width, self.h - 2. * self.margin);
+                    // A cell adds its space above and below.
+                    let space = if a.cell { 8. } else { 0. };
+                    let (width, height) = fit(attrs, a.width, self.h - 2. * self.margin - space);
                     let tag = match &attrs.alt {
                         Some(alt) => {
                             self.node(parent, TagGroup::new(Tag::Figure(Some(alt.clone()))))

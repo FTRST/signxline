@@ -51,7 +51,8 @@ function picture(node: Record<string, unknown>): boolean {
   return node.content === undefined && node.align === undefined &&
     Number.isInteger(node.ref) && (node.ref as number) >= 0 &&
     size(node.width) && size(node.height) &&
-    typeof node.alt === "string" && node.alt.length <= 200;
+    // Characters, as the server counts them: an emoji is one.
+    typeof node.alt === "string" && [...node.alt].length <= 200;
 }
 
 function block(node: unknown, fields: Set<string>, allowed: string[]): boolean {

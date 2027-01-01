@@ -2,7 +2,8 @@
 // is always text here. Headings start below the document's own heading.
 
 import { h, type FunctionalComponent, type Slot, type VNode } from "vue";
-import { reflowImage, type Block, type Inline } from "../api.ts";
+import type { Block, Inline } from "../api.ts";
+import Picture from "./Picture.vue";
 import { isBlock, otherKind } from "./tree.ts";
 
 const TAGS: Record<string, string> = {
@@ -50,9 +51,11 @@ function block(node: Block, field: Slot | undefined, document: number, scope = "
     // Only the bytes the server wrote again, from its own address; an empty
     // alt leaves a picture that only decorates out of what is read aloud.
     case "image":
-      return h("img", {
-        class: "picture", src: reflowImage(document, node.ref ?? 0),
+      return h(Picture, {
+        document, n: node.ref ?? 0,
         alt: node.alt ?? "", width: node.width, height: node.height,
+        // As on the pages, also where the sender asked for another shape than the picture's own.
+        style: { aspectRatio: `${node.width} / ${node.height}` },
       });
     case "table":
       return h("div", { class: "table" }, [h("table", [h("tbody", children())])]);
