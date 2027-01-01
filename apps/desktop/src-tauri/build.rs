@@ -39,6 +39,7 @@ const COMMANDS: &[&str] = &[
     "cancel_send",
     "cancel_download",
     "check_send",
+    "forget_send",
     "send_draft",
     "new_sent_list",
     "sent",

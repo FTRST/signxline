@@ -22,6 +22,7 @@
     "allow-download",
     "allow-envelope",
     "allow-export-seal-key",
+    "allow-forget-send",
     "allow-get-settings",
     "allow-get-update-state",
     "allow-import-seal-key",

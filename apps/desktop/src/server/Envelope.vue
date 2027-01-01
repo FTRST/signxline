@@ -96,6 +96,7 @@ onMounted(() => run(read));
           <span v-if="view.state === 'sent' || person.status !== 'sent'">
             {{ s.person[person.status] }}
           </span>
+          <p v-if="person.reason">{{ s.reason }} {{ person.reason }}</p>
         </li>
       </ul>
       <template v-if="view.state !== 'sent'">

@@ -232,7 +232,9 @@ test("read a page, keep it on error, inspect and download", async () => {
 
 test("checks the existing record and sends only the draft shown by the server", async () => {
   answer.sent = () => ({
-    unsettled: [{ id: "u", state: "unknown", envelope: null }],
+    unsettled: [
+      { id: "u", state: "unknown", envelope: { subject: "Original", status: "created" } },
+    ],
     items: [],
     total: 0,
     start: 0,
@@ -433,6 +435,36 @@ test("a reading that knows more replaces the outcome of a check", async () => {
   expect(root.textContent).not.toContain(s.state.unknown);
   expect(root.textContent).toContain(s.state.sent);
 });
+test("a document that the server doesn't have any more can be taken off the list", async () => {
+  const gone = { ...unsettled("unknown"), unsettled: [{ id: "u", state: "unknown", at: "then" }] };
+  answer.sent = () => gone;
+  answer.forget_send = () => Promise.reject({ kind: "stillThere" });
+  await mount();
+  await press(s.sent);
+  expect(root.textContent).toContain(s.missing);
+  expect(names()).not.toContain(s.draft);
+  await press(s.forgetOne);
+  expect(root.textContent).toContain(s.errors.stillThere);
+  expect(root.textContent).toContain(s.missing);
+  answer.forget_send = () => undefined;
+  answer.sent = () => ({ ...gone, unsettled: [] });
+  await press(s.forgetOne);
+  expect(calls("forget_send")).toEqual([{ id: "u" }, { id: "u" }]);
+  expect(root.textContent).toContain(s.forgotten);
+  expect(root.textContent).toContain(s.empty);
+  // It is gone from the page too if the list can't be read after that.
+  answer.sent = () => gone;
+  await press(s.refresh);
+  answer.sent = () => Promise.reject({ kind: "offline" });
+  await press(s.forgetOne);
+  expect(root.textContent).toContain(s.errors.offline);
+  expect(names()).not.toContain(s.forgetOne);
+  // One that is there can be checked and sent, but not taken off.
+  answer.sent = () => unsettled("unknown");
+  await press(s.refresh);
+  expect(names()).toContain(s.draft);
+  expect(names()).not.toContain(s.forgetOne);
+});
 test("the list says when a document was sent", async () => {
   const envelope = { subject: "Letter", status: "sent", sent: "that day", changed: null };
   answer.sent = () => ({
@@ -445,4 +477,39 @@ test("the list says when a document was sent", async () => {
   await press(s.sent);
   expect(root.textContent).toContain(`${s.time} that day`);
   expect(root.textContent).not.toContain("before");
+});
+
+test("lists what was sent elsewhere, and says why somebody declined", async () => {
+  const envelope = { subject: "Offer", status: "declined", sent: "that day", changed: null };
+  answer.sent = () => ({
+    unsettled: [],
+    items: [{ id: "d", state: "sent", at: null, envelope }],
+    start: 0,
+    total: 1,
+    everywhere: true,
+    read: "today",
+  });
+  answer.envelope = () => ({
+    state: "sent",
+    subject: "Offer",
+    status: "declined",
+    signers: [
+      { name: "Alice", status: "declined", order: 1, reason: "<i>Wrong</i> price" },
+      { name: "Bob", status: "created", order: 2, reason: null },
+    ],
+  });
+  await mount();
+  await press(s.sent);
+  expect(root.textContent).not.toContain(s.onlyHere);
+  expect(root.textContent).not.toContain(s.recorded);
+  await press("Offer");
+  const people = Array.from(root.querySelectorAll("li"), (li) => li.textContent);
+  expect(people[0]).toContain(s.reason + " <i>Wrong</i> price");
+  expect(people[1]).not.toContain(s.reason);
+});
+test("says that an older server's list is only of this computer", async () => {
+  answer.sent = () => ({ unsettled: [], items: [], start: 0, total: 0, everywhere: false });
+  await mount();
+  await press(s.sent);
+  expect(root.textContent).toContain(s.onlyHere);
 });
