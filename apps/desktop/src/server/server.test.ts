@@ -370,3 +370,79 @@ test("what was sent isn't offered again", async () => {
   expect(buttons).not.toContain(s.send);
   expect(buttons).not.toContain(s.previous);
 });
+
+const unsettled = (state = "draft") => ({
+  unsettled: [
+    { id: "u", state, at: "then", envelope: { subject: "Letter", status: "created", sent: null } },
+  ],
+  items: [],
+  total: 0,
+  start: 0,
+  read: "now",
+});
+const names = () => Array.from(root.querySelectorAll("button"), (b) => b.textContent?.trim());
+const letter = { subject: "Letter", status: "created", signers: [], read: "now" };
+// The window behind the dialog has a button with the same text.
+async function toList() {
+  const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>("dialog button"));
+  buttons.find((b) => b.textContent?.trim() === s.sent)!.click();
+  await pass();
+}
+test("what was sent isn't offered by an older list", async () => {
+  answer.sent = () => unsettled();
+  answer.envelope = () => ({ ...letter, state: "draft" });
+  answer.send_draft = () => ({ state: "sent" });
+  await mount();
+  await press(s.sent);
+  await press("Letter");
+  await press(s.draft);
+  answer.sent = () => Promise.reject({ kind: "offline" });
+  await toList();
+  expect(root.textContent).toContain(s.errors.offline);
+  expect(root.textContent).toContain(s.state.sent);
+  expect(names()).not.toContain(s.draft);
+  expect(names()).not.toContain(s.check);
+  // Nor when it is opened again.
+  await press("Letter");
+  expect(names()).not.toContain(s.draft);
+});
+test("a check from the list counts, also if the list can't be read after it", async () => {
+  answer.sent = () => unsettled("unknown");
+  answer.check_send = () => ({ state: "sent" });
+  await mount();
+  await press(s.sent);
+  answer.sent = () => Promise.reject({ kind: "offline" });
+  await press(s.check);
+  expect(names()).not.toContain(s.check);
+});
+test("a reading that knows more replaces the outcome of a check", async () => {
+  answer.sent = () => unsettled("unknown");
+  answer.check_send = () => ({ state: "unknown", error: { kind: "offline" }, notRecorded: true });
+  answer.envelope = () => ({ ...letter, state: "unknown" });
+  await mount();
+  await press(s.sent);
+  await press("Letter");
+  answer.envelope = () => ({ ...letter, state: "sent", status: "sent" });
+  await press(s.check);
+  expect(root.textContent).not.toContain(s.state.unknown);
+  expect(root.textContent).not.toContain(s.errors.offline);
+  expect(root.textContent).toContain(s.notRecorded);
+  await toList();
+  answer.sent = () => ({ ...unsettled(), unsettled: [] });
+  await press(s.check);
+  expect(root.textContent).not.toContain(s.state.unknown);
+  expect(root.textContent).toContain(s.state.sent);
+});
+test("the list says when a document was sent", async () => {
+  const envelope = { subject: "Letter", status: "sent", sent: "that day", changed: null };
+  answer.sent = () => ({
+    ...unsettled(),
+    unsettled: [],
+    items: [{ id: "d", state: "sent", at: "before", envelope }],
+    total: 1,
+  });
+  await mount();
+  await press(s.sent);
+  expect(root.textContent).toContain(`${s.time} that day`);
+  expect(root.textContent).not.toContain("before");
+});

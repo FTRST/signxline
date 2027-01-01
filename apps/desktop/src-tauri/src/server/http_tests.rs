@@ -289,6 +289,38 @@ async fn simultaneous_requests_rotate_once_and_handle_store_failures() {
     assert_eq!(state.removal_failed, [id]);
 }
 
+/// The store works again, but the file can't say so. Nobody would know of the entry after
+/// a restart, so it must not stay.
+#[tokio::test]
+async fn a_renewal_that_cannot_be_recorded_leaves_no_entry() {
+    let server = bind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Memory::default());
+    store.no_write.store(true, Ordering::SeqCst);
+    let mut c = app(&dir, store.clone());
+    let id = login(&mut c, &server, &[AccountId::new()], 299)
+        .await
+        .unwrap()
+        .current
+        .unwrap()
+        .id;
+    store.no_write.store(false, Ordering::SeqCst);
+    // A folder in the place of the file can't be replaced by one.
+    let path = dir.path().join("connection.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("in the way")).unwrap();
+    let flow = async {
+        rotate(&server).await;
+        let (s, _) = receive(&server).await;
+        reply(s, 200, "{}").await;
+    };
+    let request = c.request(id, Method::GET, "envelopes", None, JSON);
+    tokio::join!(request, flow).0.unwrap();
+    let state = c.state().await.unwrap();
+    assert!(state.logged_in && !state.kept);
+    assert!(store.entries.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn lost_answer_and_server_error_preserve_login_until_invalid_grant() {
     let server = bind().await;

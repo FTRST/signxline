@@ -138,10 +138,15 @@ export type EnvelopeStatus =
 export interface SentItem {
   id: string;
   state: SendState;
-  // When the app sent it.
+  // When the app put it on the list.
   at: string;
   // Null if a good answer of the server didn't have it.
-  envelope: { subject: string; status: EnvelopeStatus; changed: string | null } | null;
+  envelope: {
+    subject: string;
+    status: EnvelopeStatus;
+    sent: string | null;
+    changed: string | null;
+  } | null;
 }
 
 export interface SentPage {

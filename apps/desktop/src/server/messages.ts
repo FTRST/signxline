@@ -19,6 +19,11 @@ export function when(text: string) {
   return time.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+// What is left to say of an outcome once a later reading says that it was sent.
+export function settled(result: SendOutcome) {
+  return outcome({ ...result, state: "sent", error: null });
+}
+
 export function outcome(result: SendOutcome) {
   return [
     s.state[result.state],

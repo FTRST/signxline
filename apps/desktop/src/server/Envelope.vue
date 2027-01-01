@@ -2,10 +2,10 @@
 import { computed, onMounted, ref, shallowRef, useTemplateRef } from "vue";
 import * as api from "../api";
 import { server as s } from "../strings";
-import { problem, outcome, when } from "./messages";
+import { problem, outcome, settled, when } from "./messages";
 import type { EnvelopeView } from "./types";
-const props = defineProps<{ id: string }>();
-const emit = defineEmits<{ back: []; lock: [boolean]; settled: [] }>();
+const props = defineProps<{ id: string; sent: boolean }>();
+const emit = defineEmits<{ back: []; lock: [boolean]; settled: []; sent: [] }>();
 const view = shallowRef<EnvelopeView>();
 const title = useTemplateRef<HTMLElement>("title");
 const note = ref("");
@@ -29,7 +29,7 @@ async function run(action: () => Promise<void>) {
 }
 // The app has said that it was sent. If it couldn't write that down, a reading can still
 // call it unknown.
-let isSent = false;
+let isSent = props.sent;
 async function read() {
   const now = await api.envelope(props.id);
   view.value = isSent ? { ...now, state: "sent" } : now;
@@ -42,12 +42,16 @@ async function refresh() {
 async function check(send: boolean) {
   const result = await (send ? api.sendDraft : api.checkSend)(props.id);
   note.value = outcome(result);
-  isSent ||= result.state === "sent";
+  if (result.state === "sent") {
+    isSent = true;
+    emit("sent");
+  }
   emit("settled");
   // Keep the last reading if the refresh fails, but never offer to send
   // a draft again after the app confirmed it was sent.
-  if (view.value) view.value = { ...view.value, state: result.state };
+  if (view.value) view.value = { ...view.value, state: isSent ? "sent" : result.state };
   await read();
+  if (view.value?.state === "sent") note.value = settled(result);
 }
 async function download() {
   downloading.value = true;

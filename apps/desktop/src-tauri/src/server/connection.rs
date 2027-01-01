@@ -403,7 +403,15 @@ impl Connection {
         if kept != saved {
             let record = i.record.as_mut().ok_or(Error::Cancelled)?;
             record.needs_login_on_restart = !saved;
-            files::write(&self.path(), record)?;
+            // The login is good until the app ends, whatever the file says. But without the
+            // file, nobody would know of the entry after a restart.
+            if files::write(&self.path(), record).is_err() && saved {
+                record.needs_login_on_restart = true;
+                i.kept = false;
+                i.stored = false;
+                drop(i);
+                self.remove(r.id).await
+            }
         }
         Ok(())
     }

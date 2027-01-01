@@ -98,6 +98,7 @@ struct Item {
 struct Summary {
     subject: String,
     status: Status,
+    sent: Option<String>,
     changed: Option<String>,
 }
 
@@ -359,6 +360,7 @@ impl Session<'_> {
                             Summary {
                                 subject: e.email_subject,
                                 status: e.status,
+                                sent: e.sent_date_time,
                                 changed: e.status_changed_date_time,
                             },
                         );
@@ -433,6 +435,7 @@ mod tests {
                     Summary {
                         subject: n.to_string(),
                         status: Status::Sent,
+                        sent: None,
                         changed: None,
                     },
                 );
@@ -537,6 +540,7 @@ mod tests {
                 envelope: Some(Summary {
                     subject: "s".into(),
                     status: Status::Delivered,
+                    sent: None,
                     changed: None,
                 }),
             }],
@@ -546,7 +550,7 @@ mod tests {
         };
         assert_eq!(
             json!(page),
-            json!({"unsettled":[{"id":id,"state":"unknown","at":"t","envelope":null}],"items":[{"id":id,"state":"sent","at":"t","envelope":{"subject":"s","status":"delivered","changed":null}}],"start":0,"total":1,"read":"t"})
+            json!({"unsettled":[{"id":id,"state":"unknown","at":"t","envelope":null}],"items":[{"id":id,"state":"sent","at":"t","envelope":{"subject":"s","status":"delivered","sent":null,"changed":null}}],"start":0,"total":1,"read":"t"})
         );
     }
 }
