@@ -17,6 +17,7 @@ mod annotations;
 mod ascent;
 mod colors;
 mod document;
+mod draws;
 mod error;
 mod filters;
 mod flatten;

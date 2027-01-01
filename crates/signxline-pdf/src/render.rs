@@ -10,6 +10,7 @@ use hayro::vello_cpu::{
 use hayro_interpret::{InterpreterSettings, TransformExt};
 use hayro_syntax::page::Page;
 
+use crate::draws::check_page;
 use crate::{PageInfo, PdfError};
 
 /// The longest side of an image, in pixels. It fits into the `u16` that the
@@ -67,13 +68,17 @@ pub(crate) fn image_size(page: &PageInfo, size: RenderSize) -> Result<(u16, u16)
     Ok((width as u16, height as u16))
 }
 
-/// Renders a page on white, with its annotations. `info` belongs to `page`.
+/// Renders a page on white, with its annotations. `info` belongs to `page`, and `counted`
+/// is the same page of another `Pdf`.
 pub(crate) fn render<'a>(
     page: &'a Page<'a>,
+    counted: &Page<'_>,
     info: &PageInfo,
     size: RenderSize,
 ) -> Result<PageImage, PdfError> {
     let (width, height) = image_size(info, size)?;
+    let how = InterpreterSettings::default();
+    check_page(counted, &how);
     // Rounding makes the two scales differ slightly.
     let scale = Affine::scale_non_uniform(
         f64::from(width) / info.width,
@@ -88,7 +93,7 @@ pub(crate) fn render<'a>(
     hayro::render_into(
         page,
         &RenderCache::new(),
-        &InterpreterSettings::default(),
+        &how,
         &hayro::RenderSettings {
             // The cache cuts positions down to 32 bits: text far outside the
             // page would come back onto it, and only here.
