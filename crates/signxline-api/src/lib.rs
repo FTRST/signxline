@@ -51,6 +51,7 @@ pub mod from_templates;
 pub mod guard;
 pub mod host;
 pub mod hosted;
+pub mod hosting;
 pub mod html_definition;
 pub mod html_intake;
 pub mod intake;

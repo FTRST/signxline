@@ -507,10 +507,30 @@ export async function keyRequest(path = "", method = "GET", body?: object) {
   throw { status: response.status, reason, detail };
 }
 
-export async function settingsRequest(right: "brands" | "members" | "desktop" | "keys", path: string, method = "GET",
+type Level = "sending" | "all";
+export interface HostedRow { id: string; name: string; envelopes: number; users: number; suspended: Level | null }
+export interface HostedAccount {
+  id: string; name: string; created: string;
+  suspension: { level: Level; reason: string; since: string } | null;
+  /** `own` is null where the server's default holds. Without a default there is no limit. */
+  limits: { field: string; own: number | "unlimited" | null; default: number | null }[];
+  usage: { envelopesThisMonth: number; recipientsToday: number; envelopes: number; recipients: number; users: number; storedBytes: number };
+}
+
+/** Throws the status with the server's `reason` when it refuses. */
+export async function operatorRequest(path: string, method = "GET", body?: object) {
+  const response = await settingsRequest("operator", "operator/accounts" + path, method, undefined, body && JSON.stringify(body));
+  if (response.ok) return response.json();
+  const answer = await response.json().catch(() => ({}));
+  if (!answer.reason && [401, 403].includes(response.status)) throw new LostSession(String(response.status));
+  throw { status: response.status, reason: answer.reason };
+}
+
+export async function settingsRequest(right: "brands" | "members" | "desktop" | "keys" | "operator", path: string, method = "GET",
   revision?: string, body?: File | string) {
   if (!current?.rights.includes(right) || current.visit) throw new LostSession();
-  const headers = new Headers(envelopeHeaders());
+  // An operator may belong to no account.
+  const headers = new Headers(right === "operator" ? binding(current) : envelopeHeaders());
   if (revision) headers.set("If-Match", JSON.stringify(revision));
   if (method !== "GET") {
     headers.set("X-Console-CSRF", current.csrf);

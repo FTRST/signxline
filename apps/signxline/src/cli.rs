@@ -53,6 +53,11 @@ pub enum Command {
         #[command(subcommand)]
         command: UserCommand,
     },
+    /// Manages who may open the operator's page of the console.
+    Operator {
+        #[command(subcommand)]
+        command: OperatorCommand,
+    },
     /// Manages keys.
     Keys {
         #[command(subcommand)]
@@ -116,6 +121,22 @@ pub enum EnvelopeCommand {
         #[arg(long)]
         id: signxline_core::EnvelopeId,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OperatorCommand {
+    /// Lets a user see all accounts, limit them and suspend them.
+    Add {
+        #[arg(long)]
+        user: UserId,
+    },
+    /// Takes that away at once.
+    Remove {
+        #[arg(long)]
+        user: UserId,
+    },
+    /// Prints each operator: the user's ID, email address and since when.
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -679,14 +700,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 if changes.is_empty() {
                     return Err(Failure::other("Choose a quota field"));
                 }
-                let mut tx = app.store.begin().await.map_err(Failure::other)?;
-                let lock = tx.change_rights(account).await.map_err(Failure::other)?;
-                for (field, value) in changes {
-                    tx.set_quota(&lock, &field, value)
-                        .await
-                        .map_err(Failure::other)?;
-                }
-                tx.commit().await.map_err(Failure::other)
+                crate::admin::set_limits(&app, account, &changes)
+                    .await
+                    .map_err(Failure::other)
             }
             Command::Account {
                 command:
@@ -813,6 +829,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .await
                     .map_err(Failure::other),
             },
+            Command::Operator { command } => operator(&app, command).await,
             Command::IntegrationKey { command } => integration_key(&app, command).await,
             Command::Consent {
                 command: ConsentCommand::Grant { user, key, scope },
@@ -970,6 +987,26 @@ fn print_output(out: crate::seal::Output) {
     if !out.result.is_empty() {
         println!("{}", out.result);
     }
+}
+
+/// Runs an `operator` command.
+async fn operator(app: &App, command: OperatorCommand) -> Result<(), Failure> {
+    let (user, on) = match command {
+        OperatorCommand::Add { user } => (user, true),
+        OperatorCommand::Remove { user } => (user, false),
+        OperatorCommand::List => {
+            let mut tx = app.store.begin().await.map_err(Failure::other)?;
+            for (id, since) in tx.operators().await.map_err(Failure::other)? {
+                let user = tx.get_user(id).await.map_err(Failure::other)?;
+                let email = user.map(|u| u.email).unwrap_or_default();
+                println!("{id}\t{email:?}\t{}", since.date());
+            }
+            return Ok(());
+        }
+    };
+    admin::set_operator(app, user, on)
+        .await
+        .map_err(Failure::other)
 }
 
 /// Runs an `integration-key` command.

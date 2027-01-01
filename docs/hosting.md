@@ -99,6 +99,23 @@ Expiry and sealing continue at both levels. After resume, valid links
 work again. Resend missed deliveries. The audit log records suspension
 and resume. The reason stays private to operators.
 
+## The operator's page
+
+The console has a page with all accounts: their use, limits and suspension. You can change
+limits, suspend and resume there. Only users that you name on the command line see it.
+
+```sh
+signxline user totp enable --user "$USER_ID"
+signxline operator add --user "$USER_ID"
+signxline operator list
+signxline operator remove --user "$USER_ID"
+```
+
+Someone with a password needs a second factor first, as in the first command. For
+people who only use your login provider, ask for one there. An operator doesn't have to
+belong to an account, and gets no access to envelopes. Removing somebody works
+at once. Each change is in the account's audit log with their name.
+
 ## Check usage
 
 ```sh
@@ -134,4 +151,4 @@ resets on restart.
 - Review reports against account IDs. Suspend promptly and check pending
   deliveries before resuming.
 
-Billing, subscription plans and an operator web page are outside signxline.
+Billing and subscription plans are outside signxline.

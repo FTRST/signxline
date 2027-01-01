@@ -1,4 +1,4 @@
--- oldest-server: 0036
+-- oldest-server: 0037
 -- The hourly cleanup deletes the console's access rows older than
 -- `console.access_retention_days` (#107): it finds them here instead of
 -- reading the whole table.

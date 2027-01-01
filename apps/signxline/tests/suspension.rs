@@ -215,3 +215,49 @@ fn report_address() {
         );
     }
 }
+
+/// Who may open the operator's page is the command line's to say.
+#[test]
+fn operators() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.yaml");
+    let path = dir.path().display();
+    let yaml = format!(
+        "store:\n  url: sqlite://{path}/db?mode=rwc\nblobs:\n  kind: disk\n  path: {path}/files\ncrypto:\n  master_key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n"
+    );
+    std::fs::write(&cfg, yaml).unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut command = Command::cargo_bin("signxline").unwrap();
+        command.arg("--config").arg(&cfg).args(args);
+        command.write_stdin(input).assert()
+    };
+    let text =
+        |a: &assert_cmd::assert::Assert| String::from_utf8(a.get_output().stdout.clone()).unwrap();
+    run(&["migrate"], "").success();
+    let new = ["user", "create", "--name", "Olga", "--email"];
+    let create = |email: &str, more: &[&str], input: &str| {
+        let args = [&new[..], &[email], more].concat();
+        text(&run(&args, input).success()).trim().to_owned()
+    };
+    let password = create(
+        "olga@example.test",
+        &["--password-stdin"],
+        "a long passphrase\n",
+    );
+    let provider = create("sam@example.test", &[], "");
+    let add = |user: &str| run(&["operator", "add", "--user", user], "");
+    let refused = add(&password).failure();
+    let why = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    assert!(why.contains("second factor"), "{why}");
+    run(&["user", "totp", "enable", "--user", &password], "").success();
+    for user in [&password, &provider, &password] {
+        add(user).success();
+    }
+    let listed = text(&run(&["operator", "list"], "").success());
+    assert_eq!(listed.lines().count(), 2);
+    assert!(listed.contains("olga@example.test") && listed.contains(&provider));
+    let remove = |user: &str| run(&["operator", "remove", "--user", user], "");
+    remove(&provider).success();
+    remove(&provider).failure();
+    assert!(!text(&run(&["operator", "list"], "").success()).contains(&provider));
+}

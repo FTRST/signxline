@@ -10,6 +10,7 @@ mod edit;
 mod fields;
 mod keys;
 mod members;
+mod operator;
 mod pages;
 mod people;
 mod permissions;
@@ -50,6 +51,7 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .merge(brands::routes())
         .merge(keys::routes())
         .merge(members::routes())
+        .merge(operator::routes())
         .route(
             "/console/api/desktop",
             get(|s, h, u| run(s, h, u, Operation::Desktop)),

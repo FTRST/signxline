@@ -239,8 +239,18 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 37,
+        name: "text_reports",
+        sql: include_str!("../../migrations/postgres/0037_text_reports.sql"),
+    },
+    Migration {
+        version: 38,
+        name: "operator",
+        sql: include_str!("../../migrations/postgres/0038_operator.sql"),
+    },
+    Migration {
+        version: 39,
         name: "console_access_at",
-        sql: include_str!("../../migrations/postgres/0037_console_access_at.sql"),
+        sql: include_str!("../../migrations/postgres/0039_console_access_at.sql"),
     },
 ];
 

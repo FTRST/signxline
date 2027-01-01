@@ -117,6 +117,15 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     if step.is_none() && selected.is_some() {
         rights.push(Operation::Desktop.name());
     }
+    if step.is_none()
+        && ctx
+            .tx
+            .is_operator(ctx.grant.user_id)
+            .await
+            .map_err(store_error)?
+    {
+        rights.push("operator");
+    }
     let visit = match (step, selected) {
         (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,
         _ => None,

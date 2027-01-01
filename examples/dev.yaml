@@ -90,7 +90,9 @@ signing:
 #   calls: true                          # off by default for every driver
 # The http driver posts JSON to your adapter with a bearer secret. Use the
 # Idempotency-Key (also id) to drop repeats. Each request has to, kind and
-# either body (text) or code (call). HTTP needs loopback or dev mode.
+# either body (text) or code (call). HTTP needs loopback or dev mode. A text
+# also has report: where to POST {"status": "undelivered"} with the same secret
+# if it doesn't arrive.
 # sms:
 #   driver: http
 #   url: https://adapter.example.com/send

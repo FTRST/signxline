@@ -4281,6 +4281,23 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   until the provider takes a text for it on this envelope. Report
   `limitreached` when the envelope runs out of texts.
 
+## D-0349: Texts that do not arrive
+
+- **Basis:** Our choice (#137). The published API has no value for it beside
+  `optedout`. Twilio's public guides describe its status callbacks.
+- **Decision:** Give the provider an address for each text, `POST
+  /signing/texts/{id}` on the host of `signing.url`. Believe only a report that
+  the provider has signed: Twilio's signature with the account's token, or the
+  adapter's own bearer secret.
+- If a text did not arrive, put that in the trail with the provider's code and
+  send the sender the same mail as for a refusal, once for each text. Ignore
+  reports of progress and repeats. Take a report that comes before the answer
+  to our own request. Report `optedout` if that was the reason, also if
+  another text was taken meanwhile: the report is the newer news.
+- The text still counts as sent, for the limit and for reminders, since the
+  provider charged for it. Nothing is sent again by itself.
+- Texts with codes have no report: the person waits for it and can ask again.
+
 ## D-0345: Phone Authentication
 
 - **Basis:** The published identity verification workflow and the older
@@ -4455,6 +4472,15 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   leaving the account for that person. Those of a
   key that the operator disables still run out by themselves.
 - Admins can't change or delete the operator's keys: other accounts may depend on them.
+
+## D-0369: The operator's page
+
+signxline's own choice (#150). An operator is a user that the command line
+names. No API and no admin can make one. Someone with a password needs a second factor, asked again
+on each request; someone who only signs in at a provider has the provider's. The role gives no rights in an
+account and shows no envelopes. The page can do what `signxline account quota`, `suspend`, `resume` and
+`usage` do. Reading is recorded too, as is what was denied, and each change names the person
+in the account's audit log.
 
 ## D-0440: Original agreements and the sender's notice
 

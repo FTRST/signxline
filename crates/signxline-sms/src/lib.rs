@@ -2,11 +2,14 @@
 mod config;
 mod http;
 mod log;
+mod report;
 mod twilio;
 pub mod words;
 
 use async_trait::async_trait;
 pub use config::{SmsConfig, SmsConfigError, texter};
+pub use report::{BadReport, Report};
+use reqwest::header::HeaderMap;
 use signxline_core::Secret;
 use uuid::Uuid;
 
@@ -99,9 +102,14 @@ impl Outcome {
 
 #[async_trait]
 pub trait Texter: Send + Sync {
-    async fn text(&self, id: Uuid, to: &Number, body: &str) -> Outcome;
+    /// `report` is where the provider can say later that the text did not arrive.
+    async fn text(&self, id: Uuid, to: &Number, body: &str, report: Option<&str>) -> Outcome;
     async fn call(&self, id: Uuid, to: &Number, code: &str) -> Outcome;
     fn calls(&self) -> bool;
+    /// Reads what came to the address `url`, once it is sure who sent it.
+    fn report(&self, _url: &str, _headers: &HeaderMap, _body: &[u8]) -> Result<Report, BadReport> {
+        Err(BadReport::Denied)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -115,23 +123,37 @@ struct Message<'a> {
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Content<'a> {
-    Text { body: &'a str },
-    Call { code: &'a str },
+    Text {
+        body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        report: Option<&'a str>,
+    },
+    Call {
+        code: &'a str,
+    },
 }
 
 #[async_trait]
 trait Provider: Send + Sync {
     async fn send(&self, message: Message<'_>) -> Outcome;
     fn supports_calls(&self) -> bool;
+    fn read_report(
+        &self,
+        _url: &str,
+        _headers: &HeaderMap,
+        _body: &[u8],
+    ) -> Result<Report, BadReport> {
+        Err(BadReport::Denied)
+    }
 }
 
 #[async_trait]
 impl<T: Provider> Texter for T {
-    async fn text(&self, id: Uuid, to: &Number, body: &str) -> Outcome {
+    async fn text(&self, id: Uuid, to: &Number, body: &str, report: Option<&str>) -> Outcome {
         self.send(Message {
             id,
             to: to.e164(),
-            content: Content::Text { body },
+            content: Content::Text { body, report },
         })
         .await
     }
@@ -148,5 +170,8 @@ impl<T: Provider> Texter for T {
     }
     fn calls(&self) -> bool {
         self.supports_calls()
+    }
+    fn report(&self, url: &str, headers: &HeaderMap, body: &[u8]) -> Result<Report, BadReport> {
+        self.read_report(url, headers, body)
     }
 }
