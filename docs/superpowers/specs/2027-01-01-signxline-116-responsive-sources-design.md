@@ -144,16 +144,26 @@ a picture the sender meant to show.
 
 ## 4. Merged cells
 
-- `colspan` and `rowspan` take a whole number 1 to 12. `0`, blank, or a
-  value that isn't a number is refused by name. The table's grid (the sum of
-  the spans of the first row, 1 to 12 columns, D-0248) must be filled
-  exactly by every row once the spans coming down from the rows above are
-  counted. A table that leaves a hole or overlaps is refused by name,
-  naming the row (our choice: a browser fills holes with nothing and moves
-  cells, and the signer would see a different table than the sender).
-- The model: `Cell` gains `colspan` and `rowspan` (default 1), and
-  `colwidth` becomes one width per spanned column, as the template format's
-  editor has it. A native template still refuses spans other than 1.
+- `colspan` and `rowspan` take a whole number 1 to 12, in digits only.
+  `0`, blank, a sign, leading zeros, or a value that isn't a number is
+  refused by name. The table has as many columns as its widest row, spans
+  counted (1 to 12, D-0248); a row that is short at its end gets empty
+  cells there, as before and as a browser leaves the space blank. Once
+  `rowspan` comes in, a row must be filled exactly once the spans coming
+  down from the rows above are counted: a table that leaves a hole inside a
+  row or overlaps is refused by name, naming the row (our choice: a browser
+  fills holes with nothing and moves cells, and the signer would see a
+  different table than the sender).
+- Built so far (commit after e99cb253): `colspan`, in the reader, the
+  model, the PDF layout (a merged cell has no rule inside it), `html()`,
+  the reflowed tree and the signing app. `rowspan` other than 1 is still
+  refused until its layout is built.
+- The model: `Cell` gains `colspan` and `rowspan` (default 1, left out of
+  the stored JSON when 1, and `null` read as 1 as the template format
+  allows), and `colwidth` becomes one width per spanned column, as the
+  template format's editor has it. The layout refuses a `colwidth` whose
+  length isn't the span. A native template still refuses spans other than
+  1 (its schema keeps `maximum: 1`).
 - PDF: a cell spans the widths of its columns. Rows joined by a `rowspan`
   are one unit on a page: they move to the next page together, and a group
   taller than one page is `UNABLE_TO_LOAD_DOCUMENT` naming the document
@@ -215,9 +225,11 @@ fields off is refused as for JSON.
 
 ## 6. Storage and upgrade
 
-- The stored resolved document gets `REFLOW_VERSION` 2 only when it uses one
-  of the new parts; every other document is still written as version 1, byte
-  for byte as today.
+- The stored resolved document gets version 2 only when it uses one of the
+  new parts; every other document is still written as version 1, byte for
+  byte as today. `REFLOW_VERSION` becomes the newest version read (2), and
+  `stored_reflow` reads 1 and 2 (built with merged cells:
+  `Filled::has_merged_cells`, `html_intake::stored_version`).
 - A server older than this change answers 500 for a version-2 document on the
   reflow fetch and the previews (`stored_reflow`), and its layout code would
   never have made one. To keep a rolling upgrade from mixing them, one

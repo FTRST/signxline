@@ -651,6 +651,16 @@ fn parse(source: &str) -> Result<Vec<Node>, Problems> {
     Ok(nodes)
 }
 
+/// A cell's span: a whole number of 1 to 12 columns, in digits only.
+fn span(value: &str) -> Option<u16> {
+    let v = value.trim_matches(is_space);
+    if v.is_empty() || v.len() > 2 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u16 = v.parse().ok()?;
+    (1..=MAX_COLUMNS as u16).contains(&n).then_some(n)
+}
+
 fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
     attrs
         .iter()
@@ -1630,11 +1640,19 @@ impl Reader<'_> {
                     );
                     ok = false
                 }
-                "colspan" | "rowspan" if value.trim() != "1" => {
+                "colspan" if span(value).is_none() => {
                     self.problems.add(
                         path,
                         Code::Invalid,
-                        &format!("{name} other than 1 isn't kept: a merged cell would vanish."),
+                        "colspan must be a whole number from 1 to 12.",
+                    );
+                    ok = false
+                }
+                "rowspan" if value.trim() != "1" => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        "rowspan other than 1 isn't kept: a merged cell would vanish.",
                     );
                     ok = false
                 }
@@ -2307,7 +2325,14 @@ impl Reader<'_> {
                 let mut cell = Flow::new(&self.budget, false);
                 self.children(c, &cp, &mut cell, marks, inner);
                 let content = non_empty(cell.finish());
-                let attrs = Default::default();
+                let colspan = match &self.nodes[c].data {
+                    Data::Element { attrs, .. } => attr(attrs, "colspan").and_then(span),
+                    _ => None,
+                };
+                let attrs = crate::model::Cell {
+                    colspan: colspan.unwrap_or(1),
+                    ..Default::default()
+                };
                 out.push(if th {
                     Block::TableHeader { attrs, content }
                 } else {
@@ -2318,8 +2343,19 @@ impl Reader<'_> {
                 built.push(out)
             }
         }
-        // Short rows get empty cells, as a browser leaves the space blank.
-        let width = built.iter().map(Vec::len).max().unwrap_or(0);
+        // Short rows get empty cells at their end, as a browser leaves the
+        // space blank. A merged cell counts for each column it spans.
+        let columns = |row: &[FilledBlock]| -> usize {
+            row.iter()
+                .map(|c| match c {
+                    Block::TableCell { attrs, .. } | Block::TableHeader { attrs, .. } => {
+                        usize::from(attrs.colspan)
+                    }
+                    _ => 1,
+                })
+                .sum()
+        };
+        let width = built.iter().map(|r| columns(r)).max().unwrap_or(0);
         if width > MAX_COLUMNS {
             return self
                 .problems
@@ -2328,10 +2364,11 @@ impl Reader<'_> {
         let rows: Vec<_> = built
             .into_iter()
             .map(|mut content| {
-                content.resize_with(width, || Block::TableCell {
+                let short = width - columns(&content);
+                content.extend((0..short).map(|_| Block::TableCell {
                     attrs: Default::default(),
                     content: non_empty(Vec::new()),
-                });
+                }));
                 Block::TableRow { content }
             })
             .collect();

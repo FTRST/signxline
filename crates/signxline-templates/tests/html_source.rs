@@ -184,10 +184,12 @@ fn refused_tags_named() {
 
 #[test]
 fn merged_cells_and_hidden_text_refused() {
-    refused(
-        "<table><tr><td colspan=\"2\">x</td></tr></table>",
-        "colspan other than 1",
-    );
+    for span in ["0", "13", "2x", "", "1.5", "+2", "002"] {
+        refused(
+            &format!("<table><tr><td colspan=\"{span}\">x</td></tr></table>"),
+            "colspan must be a whole number from 1 to 12",
+        );
+    }
     refused(
         "<table><tr><td rowspan=\"3\">x</td></tr></table>",
         "rowspan other than 1",
@@ -904,4 +906,45 @@ fn styles_are_tokenized_as_css_tokenizes_them() {
     shown("<p style=\"background:url('a;b');color:red\">x</p>");
     shown("<p style=\"background:url(a/*b*/c);color:red\">x</p>");
     shown("<p style=\"font-family:'a)b';color:rgb(0,0,0)\">x</p>");
+}
+
+#[test]
+fn merged_columns_kept() {
+    // A cell spans its columns; a short row is filled at its end.
+    assert_eq!(
+        shown(
+            "<table><tr><th>a</th><th>b</th><th>c</th></tr>\
+             <tr><td colspan=\"2\">x</td><td>y</td></tr>\
+             <tr><td colspan=\" 3 \">z</td></tr><tr><td>w</td></tr></table>"
+        ),
+        "<table><tr><th><p>a</p></th><th><p>b</p></th><th><p>c</p></th></tr>\
+         <tr><td colspan=\"2\"><p>x</p></td><td><p>y</p></td></tr>\
+         <tr><td colspan=\"3\"><p>z</p></td></tr>\
+         <tr><td><p>w</p></td><td><p></p></td><td><p></p></td></tr></table>"
+    );
+    // The reflowed tree carries the span, and leaves out a span of one.
+    let doc =
+        read("<table><tr><td colspan=\"2\">x</td></tr><tr><td colspan=\"1\">y</td></tr></table>")
+            .unwrap();
+    let tree = reflow_tree(&doc.filled, |_| None).unwrap().to_string();
+    assert!(tree.contains(r#""colspan":2"#), "{tree}");
+    assert_eq!(tree.matches("colspan").count(), 1, "{tree}");
+    // The stored form of a document without merged cells is unchanged.
+    let plain = read("<table><tr><td>x</td></tr></table>").unwrap();
+    let json = serde_json::to_string(&plain.filled).unwrap();
+    assert!(!json.contains("colspan"), "{json}");
+    // Spans count toward the 12 columns.
+    refused(
+        "<table><tr><td colspan=\"12\">x</td><td>y</td></tr></table>",
+        "at most 12 columns",
+    );
+    // What was read is laid out, a field in a merged cell too.
+    let doc = read(
+        "<table><tr><th>a</th><th>b</th></tr>\
+         <tr><td colspan=\"2\">x <ds-signature></ds-signature></td></tr></table>",
+    )
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(r.spots.len(), 1);
 }

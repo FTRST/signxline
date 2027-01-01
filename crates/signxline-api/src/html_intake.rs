@@ -40,8 +40,15 @@ use crate::render::{
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
-/// The version of the stored resolved document (`reflow_document`).
-pub const REFLOW_VERSION: u8 = 1;
+/// The newest version of the stored resolved document (`reflow_document`)
+/// this server reads. Version 2 has merged cells (#116); a document without
+/// them is still written as version 1, so a server older than them reads it.
+pub const REFLOW_VERSION: u8 = 2;
+
+/// The version a resolved document is stored with: the oldest that holds it.
+fn stored_version(filled: &signxline_templates::Filled) -> u8 {
+    if filled.has_merged_cells() { 2 } else { 1 }
+}
 
 /// The page of an HTML source. The public pages say nothing of it: our
 /// choice, US Letter with one-inch margins, a serif face at 11 points.
@@ -211,7 +218,7 @@ pub struct ReadReflow {
 pub fn stored_reflow(bytes: &[u8]) -> Result<ReadReflow, ApiError> {
     let read: ReadDocument =
         serde_json::from_slice(bytes).map_err(|e| ApiError::internal("reflow document", &e))?;
-    if read.version != REFLOW_VERSION {
+    if !(1..=REFLOW_VERSION).contains(&read.version) {
         return Err(ApiError::internal(
             "reflow document",
             &"an unknown version of the resolved document",
@@ -568,7 +575,7 @@ pub fn place_source(
         stored.push((spot, label, tab.recipient_id.clone()));
     }
     let document = StoredDocument {
-        version: REFLOW_VERSION,
+        version: stored_version(&laid.document.filled),
         filled: &laid.document.filled,
         spots: stored
             .iter()
@@ -720,5 +727,44 @@ fn tag_error(index: usize, spot: &str, e: ApiError) -> ApiError {
             path: Some(at(&path)),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(source: &str) -> signxline_templates::Filled {
+        let settings = signxline_templates::HtmlSettings {
+            title: "Doc".into(),
+            language: "en".into(),
+            page: html_page(),
+            remove_empty_tags: Vec::new(),
+        };
+        signxline_templates::read_html(source, &settings, &[], &[])
+            .unwrap()
+            .filled
+    }
+
+    #[test]
+    fn merged_cells_are_stored_as_version_two() {
+        let plain = read("<table><tr><td>a</td><td>b</td></tr></table>");
+        let merged =
+            read("<table><tr><td>a</td><td>b</td></tr><tr><td colspan=\"2\">c</td></tr></table>");
+        assert_eq!((stored_version(&plain), stored_version(&merged)), (1, 2));
+        for (version, filled, ok) in [
+            (1, &plain, true),
+            (2, &merged, true),
+            (3, &plain, false),
+            (0, &plain, false),
+        ] {
+            let bytes = serde_json::to_vec(&StoredDocument {
+                version,
+                filled,
+                spots: Vec::new(),
+            })
+            .unwrap();
+            assert_eq!(stored_reflow(&bytes).is_ok(), ok, "{version}");
+        }
     }
 }

@@ -183,8 +183,20 @@ fn html_blocks(out: &mut String, f: &Filled, blocks: &[FilledBlock]) -> Result<(
             ListItem { content } => ("li", content),
             Table { content } => ("table", content),
             TableRow { content } => ("tr", content),
-            TableHeader { content, .. } => ("th", content),
-            TableCell { content, .. } => ("td", content),
+            TableHeader { content, attrs } | TableCell { content, attrs } => {
+                let tag = if matches!(b, TableHeader { .. }) {
+                    "th"
+                } else {
+                    "td"
+                };
+                if attrs.colspan != 1 {
+                    let _ = write!(out, "<{tag} colspan=\"{}\">", attrs.colspan);
+                    html_blocks(out, f, content)?;
+                    let _ = write!(out, "</{tag}>");
+                    continue;
+                }
+                (tag, content)
+            }
             KeepTogether { content } => {
                 html_blocks(out, f, content)?;
                 continue;
@@ -291,8 +303,17 @@ fn tree_blocks(
             ListItem { content } => ("listItem", Some(content)),
             Table { content } => ("table", Some(content)),
             TableRow { content } => ("tableRow", Some(content)),
-            TableHeader { content, .. } => ("tableHeader", Some(content)),
-            TableCell { content, .. } => ("tableCell", Some(content)),
+            TableHeader { content, attrs } | TableCell { content, attrs } => {
+                if attrs.colspan != 1 {
+                    node.insert("colspan".into(), attrs.colspan.into());
+                }
+                let kind = if matches!(b, TableHeader { .. }) {
+                    "tableHeader"
+                } else {
+                    "tableCell"
+                };
+                (kind, Some(content))
+            }
             KeepTogether { content } => {
                 out.extend(tree_blocks(content, field)?);
                 continue;

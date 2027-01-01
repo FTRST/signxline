@@ -435,30 +435,55 @@ impl<'a> Layout<'a> {
         out: &mut Vec<Band>,
     ) -> Result<()> {
         use Block::*;
+        // The first column of each cell of a row, and the column after the
+        // last; a merged cell spans the columns between.
+        let starts = |content: &[FilledBlock]| -> Result<Vec<usize>> {
+            let mut at = vec![0];
+            for c in content {
+                let (TableCell { attrs, .. } | TableHeader { attrs, .. }) = c else {
+                    return Err(Invalid);
+                };
+                let span = usize::from(attrs.colspan);
+                if span == 0 {
+                    return Err(Invalid);
+                }
+                at.push(at.last().copied().unwrap_or(0) + span)
+            }
+            Ok(at)
+        };
         let Some(TableRow { content: first }) = rows.first() else {
             return Err(Invalid);
         };
-        if !(1..=12).contains(&first.len()) {
+        let columns = starts(first)?.last().copied().unwrap_or(0);
+        if !(1..=12).contains(&columns) {
             return Err(Invalid);
         }
-        let mut weights = vec![None; first.len()];
+        let mut weights = vec![None; columns];
+        let mut spans = Vec::with_capacity(rows.len());
         for row in rows {
             let TableRow { content } = row else {
                 return Err(Invalid);
             };
-            if content.len() != first.len() {
+            let at = starts(content)?;
+            if at.last() != Some(&columns) {
                 return Err(Invalid);
             }
-            for (c, w) in content.iter().zip(&mut weights) {
+            for (c, s) in content.iter().zip(at.windows(2)) {
                 let (TableCell { attrs, .. } | TableHeader { attrs, .. }) = c else {
                     return Err(Invalid);
                 };
-                if let Some([v]) = attrs.colwidth
-                    && (v == 0 || w.replace(v).is_some_and(|old| old != v))
-                {
-                    return Err(Invalid);
+                if let Some(widths) = &attrs.colwidth {
+                    if widths.len() != s[1] - s[0] {
+                        return Err(Invalid);
+                    }
+                    for (&v, w) in widths.iter().zip(&mut weights[s[0]..s[1]]) {
+                        if v == 0 || w.replace(v).is_some_and(|old| old != v) {
+                            return Err(Invalid);
+                        }
+                    }
                 }
             }
+            spans.push(at)
         }
         let total: f64 = weights.iter().map(|w| f64::from(w.unwrap_or(1))).sum();
         let mut edges = vec![a.x];
@@ -470,14 +495,16 @@ impl<'a> Layout<'a> {
         let start = out.len();
         let mut head = true;
         let mut end = start;
-        for row in rows {
+        for (row, at_columns) in rows.iter().zip(&spans) {
             let TableRow { content } = row else {
                 return Err(Invalid);
             };
             head &= content.iter().all(|c| matches!(c, TableHeader { .. }));
             let tr = self.node(table, TagGroup::new(Tag::TR));
             let at = out.len();
-            for (column, (cell, e)) in content.iter().zip(edges.windows(2)).enumerate() {
+            // A merged cell has no rule inside it.
+            let row_edges: Vec<f32> = at_columns.iter().map(|&c| edges[c]).collect();
+            for (column, (cell, e)) in content.iter().zip(row_edges.windows(2)).enumerate() {
                 let (group, content, header) = match cell {
                     TableHeader { content, .. } => (
                         // Below the header rows, one at the start names its row.
@@ -511,7 +538,7 @@ impl<'a> Layout<'a> {
                     }
                     if out.len() == at + i {
                         out.push(Band {
-                            borders: edges.clone(),
+                            borders: row_edges.clone(),
                             ..Default::default()
                         })
                     }

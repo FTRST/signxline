@@ -25,7 +25,9 @@ const BLOCKS: Block[] = [
     { type: "tableCell", content: [{ type: "paragraph", content: [{ text: "Chair" }] }] }] },
   { type: "tableRow", content: [
     { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Kind" }] }] },
-    { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Count" }] }] }] }] },
+    { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Count" }] }] }] },
+  { type: "tableRow", content: [
+    { type: "tableCell", colspan: 2, content: [{ type: "paragraph", content: [{ text: "Both" }] }] }] }] },
   { type: "horizontalRule" },
 ];
 
@@ -56,6 +58,8 @@ test("a document from HTML opens as text on a phone, each field in its line", as
   // A header beside a cell names its row; a row of headers, their columns.
   expect([...text.querySelectorAll("th")].map(th => th.getAttribute("scope"))).toEqual(["row", "col", "col"]);
   expect(text.querySelector("td")?.textContent).toBe("Chair");
+  // A merged cell spans its columns.
+  expect([...text.querySelectorAll("td")].map(td => td.getAttribute("colspan"))).toEqual([null, "2"]);
   expect(text.querySelector("hr")).toBeTruthy();
   expect(text.querySelector("br")).toBeTruthy();
   // The sender's text stays text.
@@ -131,6 +135,9 @@ test.each([
   ["a heading level out of range", both({ type: "heading", level: 4, content: [] })],
   ["a mark the page doesn't know", both({ type: "paragraph", content: [{ text: "x", marks: ["blink" as "bold"] }] })],
   ["a list item outside a list", both({ type: "listItem", content: [] })],
+  ["a span of more than 12 columns", both({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", colspan: 13, content: [] }] }] })],
+  ["a span that isn't a whole number", both({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", colspan: 1.5, content: [] }] }] })],
+  ["a span on a paragraph", both({ type: "paragraph", colspan: 2, content: [] })],
 ])("the pages, without a switch, when %s", async (_, answer) => {
   const { place } = await open(390, html(), answer);
   expect(place.querySelector("[data-reflow]")).toBeNull();

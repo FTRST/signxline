@@ -226,6 +226,9 @@ fn table_shape_and_weights() {
         ),
         ("/content/1/content/1/attrs/rowspan", json!(2), false),
         ("/content/1/content/1/attrs/rowspan", Value::Null, true),
+        // A template keeps one column per cell: merged cells come from HTML sources only.
+        ("/content/1/content/1/attrs/colspan", json!(2), false),
+        ("/content/1/content/1/attrs/colspan", Value::Null, true),
         ("/content/1/content/1/attrs/colwidth", json!([0]), false),
         ("/content/1/content/1/attrs/colwidth", json!([1, 2]), false),
         ("/content/1/content/1/attrs/colwidth", json!([3]), true),

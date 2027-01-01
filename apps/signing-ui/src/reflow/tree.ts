@@ -50,6 +50,10 @@ function block(node: unknown, fields: Set<string>, allowed: string[]): boolean {
   if (type === "horizontalRule") return content === undefined;
   if (!Array.isArray(content)) return false;
   if (type === "heading" && ![1, 2, 3].includes(node.level as number)) return false;
+  if (node.colspan !== undefined) {
+    const cell = type === "tableCell" || type === "tableHeader";
+    if (!cell || !Number.isInteger(node.colspan) || (node.colspan as number) < 2 || (node.colspan as number) > 12) return false;
+  }
   if (type === "orderedList") {
     if (node.start !== undefined && !Number.isInteger(node.start)) return false;
     if (node.style !== undefined && !STYLES.has(node.style as string)) return false;

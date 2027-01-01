@@ -236,10 +236,41 @@ pub struct Ordered {
     pub style: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cell {
-    pub colwidth: Option<[u32; 1]>,
+    /// One width for each column the cell spans.
+    pub colwidth: Option<Vec<u32>>,
+    /// How many columns the cell spans. Left out when it is one, so a
+    /// document without merged cells is written as before.
+    #[serde(
+        default = "one",
+        skip_serializing_if = "is_one",
+        deserialize_with = "one_if_null"
+    )]
+    pub colspan: u16,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Cell {
+            colwidth: None,
+            colspan: 1,
+        }
+    }
+}
+
+fn one() -> u16 {
+    1
+}
+
+fn is_one(n: &u16) -> bool {
+    *n == 1
+}
+
+/// The template format allows `null` for a span of one.
+fn one_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    Ok(Option::<u16>::deserialize(d)?.unwrap_or(1))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -23,6 +23,35 @@ pub struct Filled {
     pub body: Vec<FilledBlock>,
 }
 
+impl Filled {
+    /// Whether a cell spans more than one column. Servers older than merged
+    /// cells can't lay such a document out (#116).
+    pub fn has_merged_cells(&self) -> bool {
+        let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
+        while let Some(blocks) = stack.pop() {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    TableHeader { attrs, content } | TableCell { attrs, content } => {
+                        if attrs.colspan != 1 {
+                            return true;
+                        }
+                        stack.push(content)
+                    }
+                    BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => stack.push(content),
+                    Heading { .. } | Paragraph { .. } | PageBreak | HorizontalRule => (),
+                }
+            }
+        }
+        false
+    }
+}
+
 fn version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     match u8::deserialize(d)? {
         1 => Ok(1),

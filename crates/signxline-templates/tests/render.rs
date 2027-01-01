@@ -392,7 +392,8 @@ fn malformed_and_extreme() {
             content: vec![TableRow {
                 content: vec![TableCell {
                     attrs: Cell {
-                        colwidth: Some([0]),
+                        colwidth: Some(vec![0]),
+                        colspan: 1,
                     },
                     content: vec![para("x")],
                 }],
@@ -718,4 +719,88 @@ fn debugging_shows_nothing_of_the_contract() {
     let done = render(&sized(10., vec![para("Zebra")]), &fonts(), DATE).unwrap();
     let shown = format!("{done:?}");
     assert!(shown.contains("pages: 1") && shown.len() < 80, "{shown}");
+}
+
+fn spanning(content: Vec<FilledBlock>, colspan: u16) -> FilledBlock {
+    TableCell {
+        attrs: Cell {
+            colwidth: None,
+            colspan,
+        },
+        content,
+    }
+}
+
+#[test]
+fn a_merged_cell_spans_its_columns() {
+    // Long text in a cell of four columns takes about a quarter of the
+    // lines it takes in a cell of one, so the paragraph after it comes
+    // pages earlier.
+    let long = vec![para(&"word ".repeat(400))];
+    let header = || TableRow {
+        content: ["A", "B", "C", "D"]
+            .iter()
+            .map(|t| cell(vec![para(t)], true))
+            .collect(),
+    };
+    let table = |merged: bool| Table {
+        content: vec![
+            header(),
+            TableRow {
+                content: if merged {
+                    vec![spanning(long.clone(), 4)]
+                } else {
+                    let mut row = vec![spanning(long.clone(), 1)];
+                    row.extend((0..3).map(|_| cell(vec![para("")], false)));
+                    row
+                },
+            },
+        ],
+    };
+    let end = |merged| page_of(&words(&sized(10., vec![table(merged), para("End")])), "End");
+    let (merged, single) = (end(true), end(false));
+    assert!(merged == 0 && single >= 2, "{merged} {single}");
+}
+
+#[test]
+fn merged_cells_must_fill_the_grid() {
+    let fonts = fonts();
+    let two = TableRow {
+        content: vec![cell(vec![para("a")], false), cell(vec![para("b")], false)],
+    };
+    let with = |second: Vec<FilledBlock>| {
+        sized(
+            10.,
+            vec![Table {
+                content: vec![two.clone(), TableRow { content: second }],
+            }],
+        )
+    };
+    // Two columns, filled by one cell spanning both: laid out.
+    assert!(render(&with(vec![spanning(vec![para("x")], 2)]), &fonts, DATE).is_ok());
+    // Spanning more or fewer columns than the table has, or none.
+    for span in [0, 1, 3] {
+        assert!(render(&with(vec![spanning(vec![para("x")], span)]), &fonts, DATE).is_err());
+    }
+    // A width for each spanned column, no more and no fewer.
+    let widths = |w: Vec<u32>| TableCell {
+        attrs: Cell {
+            colwidth: Some(w),
+            colspan: 2,
+        },
+        content: vec![para("x")],
+    };
+    assert!(render(&with(vec![widths(vec![1, 2])]), &fonts, DATE).is_ok());
+    assert!(render(&with(vec![widths(vec![1])]), &fonts, DATE).is_err());
+    assert!(render(&with(vec![widths(vec![1, 2, 3])]), &fonts, DATE).is_err());
+    // More than 12 columns through spans.
+    let wide = sized(
+        10.,
+        vec![Table {
+            content: vec![TableRow {
+                content: vec![spanning(vec![para("x")], 12), spanning(vec![para("y")], 1)],
+            }],
+        }],
+    );
+    assert!(render(&wide, &fonts, DATE).is_err());
 }
