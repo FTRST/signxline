@@ -7,7 +7,7 @@ use super::{
 use crate::document::Documents;
 use reqwest::Method;
 use serde::{Deserialize, de::DeserializeOwned};
-use signxline_core::{EnvelopeId, UserId};
+use signxline_core::EnvelopeId;
 use std::collections::HashMap;
 use tokio::sync::Notify;
 
@@ -415,6 +415,25 @@ impl Session<'_> {
             }
         }
         Ok(changed)
+    }
+    /// Takes a record off the list whose outcome nobody can learn any more, because the server
+    /// doesn't have the envelope, or has it in the recycle bin.
+    pub async fn forget(&mut self, id: EnvelopeId) -> Result<(), Error> {
+        let i = self.list.index(&self.r, id)?;
+        if self.list.rows[i].state == Phase::Sent {
+            return Err(Error::AlreadySent);
+        }
+        let mut answers = HashMap::new();
+        if self.read(&[id], &mut answers).await? {
+            self.list.save()?
+        }
+        if answers.contains_key(&id) {
+            return Err(Error::StillThere);
+        }
+        let row = self.list.rows.remove(i);
+        self.list.save()?;
+        self.origins.forget(&row);
+        Ok(())
     }
     /// What this person sent, from any program, newest first. `None` if the server can't
     /// tell.

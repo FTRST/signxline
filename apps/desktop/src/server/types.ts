@@ -27,6 +27,7 @@ export type ServerError =
         | "stale"
         // These entries were sent already. To send them again, set them again.
         | "alreadySent"
+        | "stillThere"
         // An earlier send may have worked. `anyway` sends all the same.
         | "unsettled"
         // sent.json can't be read. `newSentList` begins a new one.

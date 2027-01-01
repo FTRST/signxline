@@ -132,7 +132,7 @@ days. The address must begin with `https://`, except for a server on the same co
 a seal. The server seals the document once all have signed. You add up to 20 signers and
 place their fields. If an answer of the server is lost, the document is listed as one that
 may have been sent, and the app asks before it sends another. It never deletes a draft on the
-server; you can do that in the server's console.
+server; you can do that in the server's console, and then take it off the app's list.
 
 **Afterwards.** "Sent documents" has everything that you sent with this login, newest first,
 also from the console or another computer. It says why somebody declined, and when a document
@@ -143,8 +143,8 @@ What the app keeps, in the folder of the [seal key](#the-seal-key):
 
 | What | Where |
 |---|---|
-| Server, key, account, your name and email address there | `connection.json` |
-| Which documents were sent: server, account, ID, time, and whether it is known to be sent | `sent.json` |
+| Server, key, account, your name, email address and user ID there | `connection.json` |
+| Which documents were sent: server, account, your user ID there, document ID, time, and whether it is known to be sent | `sent.json` |
 | The login | the system's password store: the Credential Manager on Windows, the Keychain on macOS, the Secret Service (GNOME Keyring, KWallet) on Linux |
 
 - Without a password store, or if it is locked, the login lasts until the app ends. It is never

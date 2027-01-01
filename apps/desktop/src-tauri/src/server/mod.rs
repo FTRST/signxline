@@ -16,7 +16,7 @@ mod tests;
 
 use address::Address;
 use serde::Serialize;
-use signxline_core::{AccountId, IntegrationKeyId};
+use signxline_core::{AccountId, IntegrationKeyId, UserId};
 use zeroize::Zeroizing;
 type Secret = Zeroizing<String>;
 
@@ -43,6 +43,7 @@ pub(crate) enum Error {
     NoDocument,
     Stale,
     AlreadySent,
+    StillThere,
     Unsettled,
     SentListUnreadable,
     SentListFull,
@@ -80,6 +81,7 @@ impl std::fmt::Debug for Error {
             Self::NoDocument => "NoDocument",
             Self::Stale => "Stale",
             Self::AlreadySent => "AlreadySent",
+            Self::StillThere => "StillThere",
             Self::Unsettled => "Unsettled",
             Self::SentListUnreadable => "SentListUnreadable",
             Self::SentListFull => "SentListFull",
