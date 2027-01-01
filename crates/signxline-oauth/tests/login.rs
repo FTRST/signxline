@@ -1993,6 +1993,42 @@ async fn code_redirect_carries_state() {
 }
 
 #[tokio::test]
+async fn loopback_redirect_takes_any_port() {
+    // RFC 8252 §7.3 (D-0460): a native app listens on any free port, so a
+    // registered loopback address matches on every port, and only there.
+    let e = env().await;
+    let registered = "http://127.0.0.1:47811/callback";
+    let key = add_key(&e, "Desktop app", &[registered], false).await;
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let given = "http://127.0.0.1:50123/callback";
+    let step = password_step(&e, &with(params(key, &[]), "redirect_uri", given)).await;
+    let res = post_consent(&e, &step, "allow").await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let loc = location(&res);
+    let rest = loc
+        .strip_prefix("http://127.0.0.1:50123/callback?code=")
+        .unwrap_or_else(|| panic!("the port the app asked for: {loc}"));
+    let (code, _) = rest.split_once("&state=").unwrap();
+    // The code keeps the address with its port: the exchange must send it.
+    let stored = stored_code(&e, code).await.expect("the code is stored");
+    assert_eq!(stored.redirect_uri, given);
+    // Everything but the port stays exact.
+    for uri in [
+        "http://127.0.0.1:50123/callback/",
+        "http://127.0.0.1:50123/other",
+        "http://[::1]:50123/callback",
+        "http://localhost:50123/callback",
+        "https://127.0.0.1:50123/callback",
+        "http://127.0.0.1.evil.example/callback",
+        "http://127.0.0.1:0/callback",
+    ] {
+        let p = with(params(key, &[]), "redirect_uri", uri);
+        let res = send(&e.app, get_auth(&p, &[])).await;
+        assert_error_page(&res, StatusCode::BAD_REQUEST, uri);
+    }
+}
+
+#[tokio::test]
 async fn deleted_key_between_steps_refused() {
     let e = env().await;
     add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
