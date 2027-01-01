@@ -4188,7 +4188,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   links sent to it and sessions opened from them. Email links and their
   sessions stay valid. Restoring the number does not restore old links.
 - **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
-  copies, in-person signing or conditional recipients.
+  copies, in-person signing or conditional recipients. The public page on the
+  limits of SMS delivery excludes groups and bulk sending too, and the contract
+  has no number for a copy's recipient.
 
 ## D-0343: Which messages go by text, and their words
 
@@ -4227,6 +4229,15 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - Ask after the access code, including for embedded signing. Ask again
   for downloads except for the signer's own copy for 20 minutes.
   A sender needs neither check. Changing the check ends existing sessions.
+- **In bulk:** a copy gives the check of its recipient with its own numbers, in any
+  of the three forms. It replaces the draft's check, or adds one. The contract has
+  no `requireIdLookup` there, so naming a check asks for it. If the draft has a check
+  and a copy gives none, test and send refuse the copy: it would go out without
+  the check, or with another person's number. The errors are the published
+  `BULK_SEND_…_SMS_AUTH` and `BULK_SEND_INVALID_ID_CHECK_CONFIGURATION`, for all forms.
+- **Not for groups:** the sender can't know which member opens the link, and members
+  have no numbers in the contract. DocuSign's public pages don't agree on whether it is
+  possible there. An access code works for groups.
 
 ## D-0346: Codes and their limits
 

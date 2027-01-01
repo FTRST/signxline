@@ -454,6 +454,9 @@ fn listed(e: &ApiError) {
         | ApiError::BulkSendListNotFound
         | ApiError::BulkSendEnvelopeNotFound
         | ApiError::BulkSendEmailAddressNotValid
+        | ApiError::BulkSendPhoneNumberRequired
+        | ApiError::BulkSendPhoneNumberInvalid
+        | ApiError::BulkSendInvalidIdCheck
         | ApiError::BulkSendRecipientIdsMustBeUnique
         | ApiError::BulkSendMaxCopiesExceeded
         | ApiError::WorkflowUpdateNotAllowed
@@ -707,6 +710,21 @@ async fn error_codes_listed() {
             bad,
         ),
         (
+            ApiError::BulkSendPhoneNumberRequired,
+            "BULK_SEND_PHONE_NUMBER_REQURED_FOR_SMS_AUTH",
+            bad,
+        ),
+        (
+            ApiError::BulkSendPhoneNumberInvalid,
+            "BULK_SEND_PHONE_NUMBER_INVALID_FOR_SMS_AUTH",
+            bad,
+        ),
+        (
+            ApiError::BulkSendInvalidIdCheck,
+            "BULK_SEND_INVALID_ID_CHECK_CONFIGURATION",
+            bad,
+        ),
+        (
             ApiError::BulkSendRecipientIdsMustBeUnique,
             "BULK_SEND_RECIPIENT_IDS_MUST_BE_UNIQUE",
             bad,
@@ -760,8 +778,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 47);
-    assert_eq!(distinct.len(), 47);
+    assert_eq!(ALL_CODES.len(), 50);
+    assert_eq!(distinct.len(), 50);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

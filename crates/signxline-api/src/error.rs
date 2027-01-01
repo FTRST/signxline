@@ -29,6 +29,9 @@ pub const ALL_CODES: &[&str] = &[
     "BULK_SEND_LIST_NOT_FOUND",
     "BULK_SEND_ENVELOPE_NOT_FOUND",
     "BULK_SEND_EMAIL_ADDRESS_NOT_VALID",
+    "BULK_SEND_PHONE_NUMBER_REQURED_FOR_SMS_AUTH",
+    "BULK_SEND_PHONE_NUMBER_INVALID_FOR_SMS_AUTH",
+    "BULK_SEND_INVALID_ID_CHECK_CONFIGURATION",
     "BULK_SEND_RECIPIENT_IDS_MUST_BE_UNIQUE",
     "BULK_SEND_MAX_COPIES_EXCEEDED",
     "WORKFLOW_UPDATE_NOT_ALLOWED",
@@ -94,6 +97,9 @@ pub enum ApiError {
     BulkSendListNotFound,
     BulkSendEnvelopeNotFound,
     BulkSendEmailAddressNotValid,
+    BulkSendPhoneNumberRequired,
+    BulkSendPhoneNumberInvalid,
+    BulkSendInvalidIdCheck,
     BulkSendRecipientIdsMustBeUnique,
     BulkSendMaxCopiesExceeded,
     UnsupportedOption(String),
@@ -358,6 +364,10 @@ impl ApiError {
             ApiError::BulkSendListNotFound => "BULK_SEND_LIST_NOT_FOUND",
             ApiError::BulkSendEnvelopeNotFound => "BULK_SEND_ENVELOPE_NOT_FOUND",
             ApiError::BulkSendEmailAddressNotValid => "BULK_SEND_EMAIL_ADDRESS_NOT_VALID",
+            // Spelled as the published contract spells it.
+            ApiError::BulkSendPhoneNumberRequired => "BULK_SEND_PHONE_NUMBER_REQURED_FOR_SMS_AUTH",
+            ApiError::BulkSendPhoneNumberInvalid => "BULK_SEND_PHONE_NUMBER_INVALID_FOR_SMS_AUTH",
+            ApiError::BulkSendInvalidIdCheck => "BULK_SEND_INVALID_ID_CHECK_CONFIGURATION",
             ApiError::BulkSendRecipientIdsMustBeUnique => "BULK_SEND_RECIPIENT_IDS_MUST_BE_UNIQUE",
             ApiError::BulkSendMaxCopiesExceeded => "BULK_SEND_MAX_COPIES_EXCEEDED",
             ApiError::WorkflowUpdateNotAllowed => "WORKFLOW_UPDATE_NOT_ALLOWED",
@@ -436,6 +446,9 @@ impl ApiError {
             | ApiError::BulkSendListNotFound
             | ApiError::BulkSendEnvelopeNotFound
             | ApiError::BulkSendEmailAddressNotValid
+            | ApiError::BulkSendPhoneNumberRequired
+            | ApiError::BulkSendPhoneNumberInvalid
+            | ApiError::BulkSendInvalidIdCheck
             | ApiError::BulkSendRecipientIdsMustBeUnique
             | ApiError::BulkSendMaxCopiesExceeded
             | ApiError::WorkflowUpdateNotAllowed
@@ -474,6 +487,15 @@ impl ApiError {
                 "The bulk send envelope was not found.".to_owned()
             }
             ApiError::BulkSendEmailAddressNotValid => "An email address is invalid.".to_owned(),
+            ApiError::BulkSendPhoneNumberRequired => {
+                "A phone number is needed for the check of a recipient.".to_owned()
+            }
+            ApiError::BulkSendPhoneNumberInvalid => {
+                "A phone number for the check of a recipient is invalid.".to_owned()
+            }
+            ApiError::BulkSendInvalidIdCheck => {
+                "The check of a recipient is incomplete or not available.".to_owned()
+            }
             ApiError::BulkSendRecipientIdsMustBeUnique => {
                 "Recipient IDs must be unique.".to_owned()
             }
