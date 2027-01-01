@@ -1,7 +1,7 @@
 use crate::*;
 use signxline_core::{
     layout::{Direction, FontId, Metrics},
-    tabs::{TabType, default_size},
+    tabs::{RADIO_SIZE, TabType, default_size},
 };
 use signxline_fonts::Fonts;
 use unicode_bidi::{BidiInfo, Level, ParagraphBidiInfo};
@@ -63,6 +63,7 @@ impl SpotKind {
             Self::Checkbox => TabType::Checkbox,
             Self::List => TabType::List,
             Self::Note => TabType::Note,
+            Self::Radio => TabType::RadioGroup,
             Self::Company => TabType::Company,
             Self::Title => TabType::Title,
         }
@@ -191,13 +192,21 @@ pub(crate) fn lines(
                 if spans[span].0 != end
                     || a.width.is_some_and(|w| {
                         !(24..=400).contains(&w)
-                            || matches!(a.kind, SpotKind::Sign | SpotKind::Checkbox)
+                            || matches!(
+                                a.kind,
+                                SpotKind::Sign | SpotKind::Checkbox | SpotKind::Radio
+                            )
                     })
                 {
                     return Err(Invalid);
                 }
-                let (w, h) = default_size(a.kind.tab(), None, None, (a.width.map(u32::from), None))
-                    .ok_or(Invalid)?;
+                // A radio has the size of a radio of a JSON group (D-0003).
+                let (w, h) = if a.kind == SpotKind::Radio {
+                    RADIO_SIZE
+                } else {
+                    default_size(a.kind.tab(), None, None, (a.width.map(u32::from), None))
+                        .ok_or(Invalid)?
+                };
                 p.width = w as f32;
                 p.ascent = h as f32;
                 p.descent = 2.5;

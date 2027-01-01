@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use signxline_api::html_intake::{LaidSpot, ReadReflow, stored_reflow};
 use signxline_api::write::Fresh;
 use signxline_core::fields::PlacedField;
+use signxline_core::tabs::TabType;
 use signxline_store::{RecipientRow, ReflowSettings, TabKind, TabRow};
+use signxline_templates::SpotKind;
 
 use crate::content::{readable, visible_content};
 use crate::{Signer, SigningError as Error, SigningState};
@@ -122,6 +124,34 @@ pub(crate) fn tree(
             // The session holds only the signer's own tabs, so another
             // recipient's spot says what it is and nothing of theirs.
             return Some(json!({ "other": spot.kind.name() }));
+        }
+        // A radio is one choice of its group's field (#116): the radio row
+        // in its place, whose group's name is the spot's label.
+        if spot.kind == SpotKind::Radio {
+            let radio = f.tabs.iter().find(|t| {
+                t.document_id == Some(doc)
+                    && t.recipient_id == holder
+                    && t.tab_type == TabKind::Radio
+                    && same_place(t, laid)
+                    && t.parent_tab_id.is_some_and(|group| {
+                        f.tabs.iter().any(|g| {
+                            g.tab_id == group
+                                && g.recipient_id == holder
+                                && g.props.group_name == laid.tab_label
+                                && g.tab_type == TabKind::Tab(TabType::RadioGroup)
+                        })
+                    })
+            })?;
+            let group = radio.parent_tab_id?;
+            let field = fields.iter().find(|p| p.field.id == group.0)?;
+            let option = radio.tab_id.to_string();
+            field
+                .places
+                .iter()
+                .any(|p| p.option.as_deref() == Some(option.as_str()))
+                .then_some(())?;
+            shown.borrow_mut().insert(field.field.id);
+            return Some(json!({ "field": field.field.id, "option": option }));
         }
         let tab = f.tabs.iter().find(|t| {
             t.document_id == Some(doc)

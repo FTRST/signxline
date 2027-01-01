@@ -158,6 +158,9 @@ struct TabWire {
     /// A list field's options (#116).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     list_items: Vec<ItemWire>,
+    /// A radio's group (#116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_name: Option<String>,
 }
 
 /// An item of a list field on the wire.
@@ -186,6 +189,7 @@ impl From<HtmlTab> for TabWire {
             locked: input.locked,
             max_length: input.max_length,
             input_recipient_id: input.recipient_id,
+            group_name: input.group_name,
             list_items: input
                 .list_items
                 .into_iter()
@@ -216,6 +220,7 @@ impl From<TabWire> for HtmlTab {
                 locked: w.locked,
                 max_length: w.max_length,
                 recipient_id: w.input_recipient_id,
+                group_name: w.group_name,
                 list_items: w
                     .list_items
                     .into_iter()
@@ -1175,8 +1180,18 @@ struct Reader<'a> {
     placed: BTreeSet<usize>,
     roles: Vec<Role>,
     generated: BTreeMap<&'static str, usize>,
+    /// Each radio group so far: its recipient, values, and whether one of
+    /// its radios is checked (#116).
+    groups: BTreeMap<String, RadioGroup>,
     spots: usize,
     budget: Rc<Budget>,
+}
+
+/// What the reader knows of a radio group of the source.
+struct RadioGroup {
+    role: String,
+    values: BTreeSet<String>,
+    checked: bool,
 }
 
 /// Read an HTML source into the resolved document and its tabs. Every
@@ -1240,6 +1255,7 @@ fn read(
         placed: BTreeSet::new(),
         roles: Vec::new(),
         generated: BTreeMap::new(),
+        groups: BTreeMap::new(),
         spots: 0,
         budget: budget.clone(),
     };
@@ -1731,6 +1747,7 @@ impl Reader<'_> {
                     ok = false
                 }
                 _ if spot && SPOT_ATTRS.contains(&name) => (),
+                "type" if spot && tag == "input" => (),
                 _ if name.starts_with("data-") => {
                     self.ignored.insert("data-*".into());
                 }
@@ -1985,6 +2002,7 @@ impl Reader<'_> {
     ) {
         let kind = match (tag, attr(attrs, "data-ds-type")) {
             ("ds-signature", None | Some("sign")) => SpotKind::Sign,
+            (_, Some("radioGroup")) if tag != "ds-signature" => SpotKind::Radio,
             (_, Some(k)) if tag != "ds-signature" => match KINDS.iter().find(|x| x.name() == k) {
                 Some(k) => *k,
                 None => {
@@ -2016,6 +2034,13 @@ impl Reader<'_> {
         if kind == SpotKind::Note {
             match self.note_text(node, attrs, path) {
                 Some(text) => note = Some(text),
+                None => ok = false,
+            }
+        }
+        let mut radio = None;
+        if kind == SpotKind::Radio {
+            match self.radio(tag, attrs, path) {
+                Some(value) => radio = Some(value),
                 None => ok = false,
             }
         }
@@ -2054,7 +2079,7 @@ impl Reader<'_> {
         let width = match attr(attrs, "width").map(|w| w.trim().parse::<u16>()) {
             None => None,
             // A signature and a checkbox have a size of their own.
-            Some(_) if matches!(kind, SpotKind::Sign | SpotKind::Checkbox) => {
+            Some(_) if matches!(kind, SpotKind::Sign | SpotKind::Checkbox | SpotKind::Radio) => {
                 self.problems.add(
                     path,
                     Code::Invalid,
@@ -2077,13 +2102,20 @@ impl Reader<'_> {
         let (Some(role), true) = (role, ok) else {
             return;
         };
+        if let (Some(value), Some(group)) = (&radio, name)
+            && !self.radio_in_group(group, value, &role, attrs, path)
+        {
+            return;
+        }
+        // A radio's name is its group's: each radio is a spot of its own.
         let label = match name {
-            Some(n) => n.to_owned(),
-            None => self.generated_label(kind),
+            Some(n) if kind != SpotKind::Radio => n.to_owned(),
+            _ => self.generated_label(kind),
         };
         let flag = |a: &str| attr(attrs, a).map(|_| "true".to_owned());
         let input = TabInput {
-            tab_label: Some(label.clone()),
+            tab_label: (kind != SpotKind::Radio).then(|| label.clone()),
+            group_name: (kind == SpotKind::Radio).then(|| name.unwrap_or_default().to_owned()),
             tooltip: title.map(str::to_owned),
             // The tab says what the spot means: required unless it is a
             // checkbox, as in the template format (spec §4).
@@ -2091,7 +2123,9 @@ impl Reader<'_> {
             required: (kind != SpotKind::Note)
                 .then(|| required.unwrap_or(kind != SpotKind::Checkbox).to_string()),
             width: width.map(|w| w.to_string()),
-            value: note.or_else(|| attr(attrs, "value").map(str::to_owned)),
+            value: note
+                .or(radio)
+                .or_else(|| attr(attrs, "value").map(str::to_owned)),
             selected: flag("checked"),
             locked: flag("readonly"),
             max_length: attr(attrs, "maxlength").map(str::to_owned),
@@ -2115,6 +2149,94 @@ impl Reader<'_> {
             width,
         };
         self.place_spot(spot, path, flow, place)
+    }
+
+    /// The value of a radio (#116, spec §5.2): an `<input type="radio">`
+    /// with a `name`, its group, and a `value` of 1 to 100 characters that
+    /// can be shown as the choice's name. `maxlength` means nothing for a
+    /// radio and is refused by name. `None` when a problem was added.
+    fn radio(&mut self, tag: &str, attrs: &[Attribute], path: &str) -> Option<String> {
+        let mut ok = true;
+        let is_radio = attr(attrs, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
+        if tag != "input" || !is_radio {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A radioGroup field is an <input type=\"radio\">.",
+            );
+            ok = false;
+        }
+        if attr(attrs, "name").is_none() {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A radio needs a name: the radios of one name are one group.",
+            );
+            ok = false;
+        }
+        if attr(attrs, "maxlength").is_some() {
+            self.problems
+                .add(path, Code::Invalid, "maxlength isn't taken by a radio.");
+            ok = false;
+        }
+        let value = attr(attrs, "value").unwrap_or_default();
+        if value.trim_matches(is_space).is_empty()
+            || value.chars().count() > MAX_LIST_TEXT
+            || !spot_label_ok(value)
+        {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A radio's value must be 1 to 100 characters, without control or direction characters.",
+            );
+            ok = false;
+        }
+        ok.then(|| value.to_owned())
+    }
+
+    /// Adds a radio to its group: every radio of a group is for one
+    /// recipient, has a value of its own, and at most one is `checked`.
+    /// `false` when a problem was added.
+    fn radio_in_group(
+        &mut self,
+        group: &str,
+        value: &str,
+        role: &str,
+        attrs: &[Attribute],
+        path: &str,
+    ) -> bool {
+        let checked = attr(attrs, "checked").is_some();
+        let known = self
+            .groups
+            .entry(group.to_owned())
+            .or_insert_with(|| RadioGroup {
+                role: role.to_owned(),
+                values: BTreeSet::new(),
+                checked: false,
+            });
+        let problem = if known.role != role {
+            Some(format!(
+                "The radios of the group {group:?} are for different recipients: a group is one recipient's."
+            ))
+        } else if !known.values.insert(value.to_owned()) {
+            Some(format!(
+                "Two radios of the group {group:?} have the value {value:?}."
+            ))
+        } else if checked && known.checked {
+            Some(format!(
+                "More than one radio of the group {group:?} is checked."
+            ))
+        } else {
+            known.checked |= checked;
+            None
+        };
+        match problem {
+            Some(text) => {
+                self.problems.add(path, Code::Invalid, &text);
+                false
+            }
+            None => true,
+        }
     }
 
     /// The text of a `note` field: its `value`, or the text written inside

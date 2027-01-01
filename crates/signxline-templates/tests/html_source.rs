@@ -385,7 +385,7 @@ fn field_elements() {
     }
     refused(
         "<span data-ds-type=\"radioGroup\"></span>",
-        "\"radioGroup\"",
+        "A radioGroup field is an <input",
     );
     refused(
         "<span data-ds-type=\"list\"></span>",
@@ -665,6 +665,98 @@ fn note_fields() {
             "isn't taken by a note field",
         );
     }
+}
+
+#[test]
+fn radio_fields() {
+    // The radios of one name are one group; each is a spot of its own.
+    let source = "<p>Pay by <input type=\"radio\" data-ds-type=\"radioGroup\" name=\"pay\" value=\"Card\" checked> card \
+         or <input type=\"Radio\" data-ds-type=\"radioGroup\" name=\"pay\" value=\"Bank\" title=\"Bank\"> bank</p>";
+    let doc = read(source).unwrap();
+    assert_eq!(doc.tabs.len(), 2);
+    let (a, b) = (&doc.tabs[0], &doc.tabs[1]);
+    assert_eq!((a.kind, b.kind), (SpotKind::Radio, SpotKind::Radio));
+    assert_ne!(a.spot, b.spot);
+    for t in [a, b] {
+        assert_eq!(t.input.group_name.as_deref(), Some("pay"));
+        assert_eq!(t.input.tab_label, None);
+        assert_eq!(t.input.required.as_deref(), Some("true"));
+    }
+    assert_eq!(a.input.value.as_deref(), Some("Card"));
+    assert_eq!(a.input.selected.as_deref(), Some("true"));
+    assert_eq!(
+        (b.input.value.as_deref(), b.input.selected.as_deref()),
+        (Some("Bank"), None)
+    );
+    assert!(doc.filled.has_new_field_kinds());
+    // The group survives the render worker's pipe.
+    let wire: HtmlTab = serde_json::from_value(serde_json::to_value(a).unwrap()).unwrap();
+    assert_eq!(wire.input.group_name.as_deref(), Some("pay"));
+    // Each radio is laid out with a radio's size.
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(r.spots.len(), 2);
+    assert!(
+        r.spots.iter().all(|s| (s.width, s.height) == (12, 12)),
+        "{:?}",
+        r.spots
+    );
+    let radio =
+        |attrs: &str| format!("<p><input type=\"radio\" data-ds-type=\"radioGroup\" {attrs}></p>");
+    refused(&radio("value=\"a\""), "A radio needs a name");
+    refused(&radio("name=\"g\""), "A radio's value must be");
+    refused(&radio("name=\"g\" value=\" \""), "A radio's value must be");
+    refused(
+        &radio("name=\"g\" value=\"a\" maxlength=\"3\""),
+        "maxlength isn't taken by a radio",
+    );
+    refused(
+        &radio("name=\"g\" value=\"a\" width=\"40\""),
+        "width isn't taken by a radio field",
+    );
+    refused(
+        "<p><span data-ds-type=\"radioGroup\" name=\"g\" value=\"a\"></span></p>",
+        "field is an <input type=",
+    );
+    refused(
+        "<p><input type=\"checkbox\" data-ds-type=\"radioGroup\" name=\"g\" value=\"a\"></p>",
+        "field is an <input type=",
+    );
+    refused(
+        &format!(
+            "{}{}",
+            radio("name=\"g\" value=\"a\""),
+            radio("name=\"g\" value=\"a\"")
+        ),
+        "Two radios of the group",
+    );
+    refused(
+        &format!(
+            "{}{}",
+            radio("name=\"g\" value=\"a\" checked"),
+            radio("name=\"g\" value=\"b\" checked")
+        ),
+        "More than one radio of the group",
+    );
+    // A group is one recipient's.
+    let two = [signer("1", "Buyer"), signer("2", "Seller")];
+    let p = problems(read_html(
+        &format!(
+            "{}{}",
+            radio("name=\"g\" value=\"a\" data-ds-role=\"Buyer\""),
+            radio("name=\"g\" value=\"b\" data-ds-role=\"Seller\"")
+        ),
+        &settings(),
+        &two,
+        &[],
+    ));
+    assert!(p.contains("are for different recipients"), "{p}");
+    // The kind name alone is no field kind of a source.
+    refused(
+        "<p><input type=\"radio\" data-ds-type=\"radio\" name=\"g\" value=\"a\"></p>",
+        "isn't a field kind",
+    );
 }
 
 fn tab(label: &str, anchor: bool) -> MarkerTab {

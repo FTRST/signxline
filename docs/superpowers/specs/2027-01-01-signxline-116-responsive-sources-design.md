@@ -238,6 +238,25 @@ fields off is refused as for JSON.
   small square spot in the text where it stands (the same size as a
   checkbox); the group is one `radioGroupTabs` item whose radios sit at
   those spots.
+- Built (tags; the marker comes next): spot kind `radio`
+  (`SpotKind::Radio`, the resolved document only), one spot per radio with a
+  generated ID (`radio_1`, …), since the `name` is the group's. The tag must
+  be an `<input>` whose `type` is `radio` (any case); `name` and a `value` of
+  1 to 100 characters without control or direction characters are needed,
+  `maxlength` and `width` are refused by name. Within a group, two radios
+  with one value, two `checked`, or radios of different recipients are
+  refused naming the group. `required` (default true) and `readonly` go to
+  each radio's `required` and `locked`; `title` names the radio in the text
+  view only, as a JSON radio has no `tooltip`. Each spot has the size of a
+  JSON radio (12 × 12, D-0003) and the PDF draws no line under it. The API
+  turns the radios of one name into one `radioGroupTabs` item, planned where
+  the first radio stands, so the tab rules judge it as a JSON group. The
+  stored spot of a radio carries the group's name as its label; the signing
+  tree finds the radio row at the spot's place whose group has that name,
+  and gives `{"field": <group>, "option": <radio's tab ID>}`, which the
+  signing page draws as that one radio, labelled with its value. Another
+  signer's radio is `{"other": "radio"}`, named "Choice". A document with a
+  radio is stored as version 2.
 
 ### 5.3 `note`
 

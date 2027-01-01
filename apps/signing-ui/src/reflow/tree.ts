@@ -38,7 +38,9 @@ function inline(node: unknown, fields: Set<string>): boolean {
   }
   if (node.break === true) return true;
   // A field the page doesn't carry couldn't take a value.
-  if (typeof node.field === "string") return fields.has(node.field);
+  if (typeof node.field === "string") {
+    return fields.has(node.field) && (node.option === undefined || typeof node.option === "string");
+  }
   return typeof node.other === "string";
 }
 
@@ -84,6 +86,7 @@ const KINDS: Record<string, Key> = {
   checkbox: "field.checkbox",
   list: "field.list",
   note: "field.note",
+  radio: "field.radioGroup",
 };
 
 /** What a field of another signer is called. */

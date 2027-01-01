@@ -103,6 +103,26 @@ test("a note field of an HTML source shows its text, read-only (#116)", async ()
   expect(text.querySelector(".other")?.textContent).toBe("Field for another signer: Note");
 });
 
+test("each radio of a group of an HTML source stands in its own line (#116)", async () => {
+  const pay = field("Pay", "radioGroup", 200);
+  pay.options = ["r1", "r2"];
+  pay.places = [{ ...pay.places[0], option: "r1", text: "Card" }, { ...pay.places[0], option: "r2", text: "Bank" }];
+  const blocks: Block[] = [{ type: "paragraph", content: [{ field: "Pay", option: "r1" }, { text: " card or " }] },
+    { type: "paragraph", content: [{ field: "Pay", option: "r2" }, { text: " bank " }, { other: "radio" }] }];
+  const { place, calls } = await open(390, html([pay]), tree(blocks), { status: 204 });
+  const text = place.querySelector<HTMLElement>("[data-reflow]")!;
+  const radios = [...text.querySelectorAll<HTMLInputElement>('[data-field="Pay"] input[type=radio]')];
+  // One radio in each line, both of one group.
+  expect(radios.map(r => r.value)).toEqual(["r1", "r2"]);
+  expect(radios[0].name).toBe(radios[1].name);
+  expect(text.querySelectorAll("p")[1].textContent).toContain("Bank");
+  expect(text.querySelector(".other")?.textContent).toBe("Field for another signer: Choice");
+  radios[1].click();
+  radios[1].dispatchEvent(new Event("blur"));
+  await settle();
+  expect(calls[3]).toMatchObject({ method: "PUT", path: `${SESSION}/values/Pay`, body: { value: "r2" } });
+});
+
 test("one value whichever way the document is shown", async () => {
   const { place, calls } = await open(390, html(), tree(), { status: 204 });
   const town = place.querySelector<HTMLInputElement>('[data-reflow] [data-field="Town"] input')!;

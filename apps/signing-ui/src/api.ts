@@ -163,8 +163,8 @@ export interface ReflowSettings {
 export type Inline =
   | { text: string; marks?: ("bold" | "italic" | "underline")[] }
   | { break: true }
-  /** A field of this signer, by the ID that `fields` carries. */
-  | { field: string }
+  /** A field of this signer, by the ID that `fields` carries; for one radio of a group, its `option`. */
+  | { field: string; option?: string }
   /** A field that someone else fills: only its kind. */
   | { other: string };
 

@@ -58,7 +58,7 @@ onMounted(async () => {
     <div v-if="tree" class="text" :lang="tree.language" :dir="direction(tree.language)">
       <p v-if="tree.headerLabel" class="label">{{ tree.headerLabel }}</p>
       <Blocks :blocks="tree.blocks">
-        <template #field="{ id }"><slot name="field" :id="id" /></template>
+        <template #field="{ id, option }"><slot name="field" :id="id" :option="option" /></template>
       </Blocks>
     </div>
     <p v-else>{{ t("wait") }}</p>

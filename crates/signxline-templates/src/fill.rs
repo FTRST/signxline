@@ -33,7 +33,7 @@ impl Filled {
                 match b {
                     Heading { content, .. } | Paragraph { content, .. } => {
                         if content.iter().any(|i| {
-                            matches!(i, FilledInline::Spot { attrs } if matches!(attrs.kind, SpotKind::List | SpotKind::Note))
+                            matches!(i, FilledInline::Spot { attrs } if matches!(attrs.kind, SpotKind::List | SpotKind::Note | SpotKind::Radio))
                         }) {
                             return true;
                         }

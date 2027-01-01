@@ -344,6 +344,9 @@ pub enum SpotKind {
     List,
     /// The resolved document only: a read-only note of an HTML source (#116).
     Note,
+    /// The resolved document only: one radio of a radio group of an HTML
+    /// source (#116); the group is the tab.
+    Radio,
 }
 
 pub type Marks = Vec<Mark>;

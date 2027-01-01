@@ -24,6 +24,7 @@ impl SpotKind {
             Self::Checkbox => "checkbox",
             Self::List => "list",
             Self::Note => "note",
+            Self::Radio => "radio",
         }
     }
 }

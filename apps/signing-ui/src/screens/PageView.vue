@@ -395,9 +395,10 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
           @click="!blocked && switchText(page.document)">{{ t("reflow.pages", { document: page.name }) }}</button>
         <component :is="ReflowView" v-if="ReflowView" :document="page.document" :name="page.name"
           :fields="fieldsOn(page.document)" @fallback="fallBack(page.document)" @ready="onReady(page.document)">
-          <template #field="{ id }">
+          <template #field="{ id, option }">
             <span v-for="field in fields.fields.filter(f => f.id === id)" :key="id" @focusin="onTextFocus($event, field)">
               <FieldControl placement="card" :field="field" :document-name="page.name"
+                :place="option === undefined ? undefined : field.places.find(p => p.option === option)"
                 :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
                 :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
                 @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="adopt" />

@@ -31,7 +31,7 @@ function inline(node: Inline, field: Slot | undefined): VNode | string {
   }
   if ("break" in node) return h("br");
   if ("field" in node) {
-    return h("span", { class: "spot", "data-field": node.field, ...own() }, field?.({ id: node.field }));
+    return h("span", { class: "spot", "data-field": node.field, ...own() }, field?.({ id: node.field, option: node.option }));
   }
   return h("span", { class: "other", ...own() }, otherKind(node.other));
 }

@@ -12,6 +12,7 @@ on_both_databases! {
     composite_signers_see_their_own_fields,
     sized_fields_keep_their_tree,
     notes_show_to_their_own_signer,
+    radios_are_one_field_of_their_group,
 }
 
 use axum::http::{Method, StatusCode};
@@ -601,4 +602,114 @@ async fn notes_show_to_their_own_signer() {
     );
     // The other signer's note text is nowhere in the signer's tree.
     assert!(!got.body.to_string().contains("Secret"), "{}", got.body);
+}
+
+/// Radios of an HTML source (#116): the radios of one name are one
+/// `radioGroupTabs` item; in the signer's tree each radio is its group's
+/// field with the radio as the option, and another signer's radios say only
+/// what they are.
+async fn radios_are_one_field_of_their_group() {
+    let s = signing().await;
+    let radio = |group: &str, value: &str, holder: u32, more: &str| {
+        format!(
+            "<input type=\"radio\" data-ds-type=\"radioGroup\" name=\"{group}\" value=\"{value}\" data-ds-recipient-id=\"{holder}\" {more}>"
+        )
+    };
+    let source = format!(
+        "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p>{} by card</p><p>{} by bank</p>\
+<p>{} {}</p>\
+<p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>",
+        radio("pay", "Card", 1, "checked"),
+        radio("pay", "Bank", 1, ""),
+        radio("vote", "Yes", 2, ""),
+        radio("vote", "No", 2, ""),
+    );
+    let id = draft_with(
+        &s,
+        json!({
+            "documents": [{"documentId": "1", "name": "Terms",
+                "htmlDefinition": {"source": source}}],
+        }),
+    )
+    .await;
+    let tabs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/recipients/1/tabs"),
+            &json!({}),
+        )
+        .await;
+    let groups = tabs["radioGroupTabs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tabs}"));
+    assert_eq!(groups.len(), 1, "{tabs}");
+    assert_eq!(groups[0]["groupName"], "pay", "{tabs}");
+    let radios: Vec<(&str, &str, &str)> = groups[0]["radios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["value"].as_str().unwrap(),
+                r["selected"].as_str().unwrap(),
+                r["yPosition"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        radios.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
+        [("Card", "true"), ("Bank", "false")],
+        "{tabs}"
+    );
+    // Each radio stands in its own line.
+    assert_ne!(radios[0].2, radios[1].2, "{tabs}");
+    send(&s, id).await;
+    let b = fields_step(&s).await;
+    let content = call(&s, &b, "/content").await;
+    let group = content.body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "radioGroup")
+        .unwrap_or_else(|| panic!("{}", content.body))
+        .clone();
+    let options: Vec<Value> = group["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["option"].clone())
+        .collect();
+    assert_eq!(options.len(), 2, "{}", content.body);
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let blocks = &got.body["reflow"]["blocks"];
+    let mut fields = Vec::new();
+    nodes(blocks, "field", &mut fields);
+    let radios: Vec<&Value> = fields
+        .iter()
+        .filter(|f| f["field"] == group["id"])
+        .copied()
+        .collect();
+    assert_eq!(
+        radios
+            .iter()
+            .map(|f| f["option"].clone())
+            .collect::<Vec<_>>(),
+        options,
+        "{}",
+        got.body
+    );
+    let mut others = Vec::new();
+    nodes(blocks, "other", &mut others);
+    assert_eq!(
+        others,
+        vec![
+            &json!({"other": "radio"}),
+            &json!({"other": "radio"}),
+            &json!({"other": "sign"})
+        ],
+        "{}",
+        got.body
+    );
 }
