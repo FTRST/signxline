@@ -55,11 +55,16 @@ struct Recipients {
     signers: Vec<Signer>,
     #[serde(default)]
     in_person_signers: Vec<Signer>,
+    /// They only confirm that they got the document, but can decline too.
+    #[serde(default)]
+    certified_deliveries: Vec<Signer>,
 }
 impl Recipients {
     fn all(self) -> Vec<Signer> {
         let mut all = self.signers;
         all.extend(self.in_person_signers);
+        let others = self.certified_deliveries.into_iter();
+        all.extend(others.filter(|s| matches!(s.status, SignerStatus::Declined)));
         // Nobody of a signing group may have opened the document yet.
         for s in &mut all {
             let group = s.group.take();
@@ -612,6 +617,10 @@ mod tests {
             ],
             "inPersonSigners": [
                 {"hostName":"H","hostEmail":"h","signerName":"Guest","routingOrder":"1","status":"sent"}
+            ],
+            "certifiedDeliveries": [
+                {"name":"Got it","email":"g","routingOrder":"4","status":"completed"},
+                {"name":"No","email":"n","routingOrder":"4","status":"declined","declinedReason":"R"}
             ]
         }))
         .unwrap();
@@ -622,7 +631,8 @@ mod tests {
             [
                 (text("Guest"), None),
                 (text("A"), text("e")),
-                (text("Team"), text(""))
+                (text("Team"), text("")),
+                (text("No"), text("n"))
             ]
         );
     }
