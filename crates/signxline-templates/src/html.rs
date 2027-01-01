@@ -189,8 +189,15 @@ fn html_blocks(out: &mut String, f: &Filled, blocks: &[FilledBlock]) -> Result<(
                 } else {
                     "td"
                 };
-                if attrs.colspan != 1 {
-                    let _ = write!(out, "<{tag} colspan=\"{}\">", attrs.colspan);
+                if attrs.colspan != 1 || attrs.rowspan != 1 {
+                    let _ = write!(out, "<{tag}");
+                    if attrs.colspan != 1 {
+                        let _ = write!(out, " colspan=\"{}\"", attrs.colspan);
+                    }
+                    if attrs.rowspan != 1 {
+                        let _ = write!(out, " rowspan=\"{}\"", attrs.rowspan);
+                    }
+                    let _ = write!(out, ">");
                     html_blocks(out, f, content)?;
                     let _ = write!(out, "</{tag}>");
                     continue;
@@ -306,6 +313,9 @@ fn tree_blocks(
             TableHeader { content, attrs } | TableCell { content, attrs } => {
                 if attrs.colspan != 1 {
                     node.insert("colspan".into(), attrs.colspan.into());
+                }
+                if attrs.rowspan != 1 {
+                    node.insert("rowspan".into(), attrs.rowspan.into());
                 }
                 let kind = if matches!(b, TableHeader { .. }) {
                     "tableHeader"

@@ -154,14 +154,18 @@ a picture the sender meant to show.
   row or overlaps is refused by name, naming the row (our choice: a browser
   fills holes with nothing and moves cells, and the signer would see a
   different table than the sender).
-- Built so far (commit after e99cb253): `colspan`, in the reader, the
-  model, the PDF layout (a merged cell has no rule inside it), `html()`,
-  the reflowed tree and the signing app. `rowspan` is built in the model
-  and the PDF layout (next commit): cells are placed on the grid as a
-  browser places them, the first column no cell from above covers; a hole,
-  an overlap or a span below the last row is refused. The reader still
-  refuses `rowspan` other than 1 until its grid check with messages, the
-  reflowed tree and the signing app follow.
+- Built: `colspan` and `rowspan` in the reader, the model, the PDF layout
+  (a merged cell has no rule inside it), `html()`, the reflowed tree and the
+  signing app. The reader places cells on the grid as a browser places
+  them, each in the first column no cell from above covers, and refuses by
+  name, naming the row: a cell that overlaps one coming down from a row
+  above, a `rowspan` that reaches below the table's last row, and an empty
+  column before a column a cell from above covers. An empty column at a
+  row's end gets an empty cell, as before. Columns brought down by a span
+  count toward the 12. A `<tr>` without cells is kept when the table has a
+  cell spanning rows, since a browser counts it and the spans need it;
+  otherwise it is left out, as before. The layout refuses the same three
+  cases, for documents that don't come from the reader.
 - PDF rules: a row's top and bottom rules stop where a cell spanning rows
   passes, and the rules between cells follow each row's cells, so a cell
   spanning rows has no rule inside it either way. A row that cells from

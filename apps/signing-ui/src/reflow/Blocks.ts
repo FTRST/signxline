@@ -56,9 +56,9 @@ function block(node: Block, field: Slot | undefined, scope = "col"): VNode {
         isBlock(child) ? block(child, field, inner) : inline(child, field)));
     }
     case "tableHeader":
-      return h("th", { scope, colspan: node.colspan }, children());
+      return h("th", { scope, colspan: node.colspan, rowspan: node.rowspan }, children());
     case "tableCell":
-      return h("td", { style, colspan: node.colspan }, children());
+      return h("td", { style, colspan: node.colspan, rowspan: node.rowspan }, children());
     case "orderedList":
       return h("ol", { start: node.start, type: node.style }, children());
     default:

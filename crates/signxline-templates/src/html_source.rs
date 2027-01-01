@@ -1648,11 +1648,11 @@ impl Reader<'_> {
                     );
                     ok = false
                 }
-                "rowspan" if value.trim() != "1" => {
+                "rowspan" if span(value).is_none() => {
                     self.problems.add(
                         path,
                         Code::Invalid,
-                        "rowspan other than 1 isn't kept: a merged cell would vanish.",
+                        "rowspan must be a whole number from 1 to 12.",
                     );
                     ok = false
                 }
@@ -2325,12 +2325,13 @@ impl Reader<'_> {
                 let mut cell = Flow::new(&self.budget, false);
                 self.children(c, &cp, &mut cell, marks, inner);
                 let content = non_empty(cell.finish());
-                let colspan = match &self.nodes[c].data {
-                    Data::Element { attrs, .. } => attr(attrs, "colspan").and_then(span),
+                let spans = |name| match &self.nodes[c].data {
+                    Data::Element { attrs, .. } => attr(attrs, name).and_then(span),
                     _ => None,
                 };
                 let attrs = crate::model::Cell {
-                    colspan: colspan.unwrap_or(1),
+                    colspan: spans("colspan").unwrap_or(1),
+                    rowspan: spans("rowspan").unwrap_or(1),
                     ..Default::default()
                 };
                 out.push(if th {
@@ -2339,33 +2340,29 @@ impl Reader<'_> {
                     Block::TableCell { attrs, content }
                 });
             }
-            if !out.is_empty() {
-                built.push(out)
-            }
+            built.push((out, p))
         }
-        // Short rows get empty cells at their end, as a browser leaves the
-        // space blank. A merged cell counts for each column it spans.
-        let columns = |row: &[FilledBlock]| -> usize {
-            row.iter()
-                .map(|c| match c {
-                    Block::TableCell { attrs, .. } | Block::TableHeader { attrs, .. } => {
-                        usize::from(attrs.colspan)
-                    }
-                    _ => 1,
-                })
-                .sum()
+        // A row without cells is left out, unless a cell spanning rows is in
+        // the table: a browser counts such a row, and the spans need it.
+        if !built.iter().flat_map(|(r, _)| r).any(|c| spans(c).1 > 1) {
+            built.retain(|(r, _)| !r.is_empty());
+        }
+        let Some(short) = self.grid(&built) else {
+            return;
         };
-        let width = built.iter().map(|r| columns(r)).max().unwrap_or(0);
+        let width = short.iter().map(|&(w, _)| w).max().unwrap_or(0);
         if width > MAX_COLUMNS {
             return self
                 .problems
                 .add(path, Code::Limit, "A table can have at most 12 columns.");
         }
+        // Short rows get empty cells at their end, as a browser leaves the
+        // space blank.
         let rows: Vec<_> = built
             .into_iter()
-            .map(|mut content| {
-                let short = width - columns(&content);
-                content.extend((0..short).map(|_| Block::TableCell {
+            .zip(short)
+            .map(|((mut content, _), (_, blank))| {
+                content.extend((0..blank).map(|_| Block::TableCell {
                     attrs: Default::default(),
                     content: non_empty(Vec::new()),
                 }));
@@ -2375,6 +2372,102 @@ impl Reader<'_> {
         if !rows.is_empty() {
             flow.blocks.push(Block::Table { content: rows })
         }
+    }
+}
+
+/// How many columns and rows a cell spans.
+fn spans(cell: &FilledBlock) -> (usize, usize) {
+    match cell {
+        Block::TableCell { attrs, .. } | Block::TableHeader { attrs, .. } => {
+            (usize::from(attrs.colspan), usize::from(attrs.rowspan))
+        }
+        _ => (1, 1),
+    }
+}
+
+impl Reader<'_> {
+    /// Place the cells of a table's rows on its grid, as a browser places
+    /// them: each cell in the first column that no cell from a row above
+    /// covers. For each row, the columns it reaches and how many empty cells
+    /// its end needs to reach the widest row. A cell that overlaps another,
+    /// a span below the last row, or an empty column before one a cell from
+    /// above covers is refused, naming the row (#116, D-0241).
+    fn grid(&mut self, rows: &[(Vec<FilledBlock>, String)]) -> Option<Vec<(usize, usize)>> {
+        // For each column, how many rows below the current one a cell covers.
+        let mut down: Vec<usize> = Vec::new();
+        let mut taken: Vec<Vec<bool>> = Vec::with_capacity(rows.len());
+        let mut ok = true;
+        for (i, (cells, path)) in rows.iter().enumerate() {
+            let mut used: Vec<bool> = down.iter().map(|&d| d > 0).collect();
+            let mut col = 0;
+            for cell in cells {
+                while used.get(col).copied().unwrap_or(false) {
+                    col += 1;
+                }
+                let (across, below) = spans(cell);
+                if (col..col + across).any(|k| used.get(k).copied().unwrap_or(false)) {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "Row {} of the table has a cell that overlaps one coming down \
+                             from a row above.",
+                            i + 1
+                        ),
+                    );
+                    ok = false;
+                }
+                if i + below > rows.len() {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "Row {} of the table has a rowspan that reaches below the \
+                             table's last row.",
+                            i + 1
+                        ),
+                    );
+                    ok = false;
+                }
+                if used.len() < col + across {
+                    used.resize(col + across, false);
+                    down.resize(col + across, 0);
+                }
+                for k in col..col + across {
+                    used[k] = true;
+                    // Set below, after this row's count goes down.
+                    down[k] = down[k].max(below);
+                }
+                col += across;
+            }
+            for d in &mut down {
+                *d = d.saturating_sub(1);
+            }
+            taken.push(used);
+        }
+        if !ok {
+            return None;
+        }
+        let width = taken.iter().map(Vec::len).max().unwrap_or(0);
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, (used, (_, path))) in taken.iter().zip(rows).enumerate() {
+            let end = used.iter().rposition(|&u| u).map_or(0, |k| k + 1);
+            if let Some(k) = used[..end].iter().position(|&u| !u) {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "Row {} of the table leaves column {} empty before a cell coming \
+                         down from a row above.",
+                        i + 1,
+                        k + 1
+                    ),
+                );
+                ok = false;
+            }
+            out.push((used.len(), width - end));
+        }
+        ok.then_some(out)
     }
 }
 

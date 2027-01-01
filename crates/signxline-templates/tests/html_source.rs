@@ -190,10 +190,12 @@ fn merged_cells_and_hidden_text_refused() {
             "colspan must be a whole number from 1 to 12",
         );
     }
-    refused(
-        "<table><tr><td rowspan=\"3\">x</td></tr></table>",
-        "rowspan other than 1",
-    );
+    for span in ["0", "13", "2x", "", "1.5", "+2", "002"] {
+        refused(
+            &format!("<table><tr><td rowspan=\"{span}\">x</td></tr></table>"),
+            "rowspan must be a whole number from 1 to 12",
+        );
+    }
     for style in [
         "display:none",
         "DISPLAY : NONE !important",
@@ -909,6 +911,76 @@ fn styles_are_tokenized_as_css_tokenizes_them() {
 }
 
 #[test]
+fn merged_rows_kept() {
+    // A cell spans its rows; the cells of the rows below go in the first
+    // columns it doesn't cover, and a short row is filled at its end.
+    assert_eq!(
+        shown(
+            "<table><tr><th>a</th><th>b</th><th>c</th></tr>\
+             <tr><td rowspan=\"2\">x</td><td>y</td><td>z</td></tr>\
+             <tr><td>v</td></tr>\
+             <tr><td colspan=\"2\" rowspan=\"2\">w</td><td>u</td></tr>\
+             <tr><td>t</td></tr></table>"
+        ),
+        "<table><tr><th><p>a</p></th><th><p>b</p></th><th><p>c</p></th></tr>\
+         <tr><td rowspan=\"2\"><p>x</p></td><td><p>y</p></td><td><p>z</p></td></tr>\
+         <tr><td><p>v</p></td><td><p></p></td></tr>\
+         <tr><td colspan=\"2\" rowspan=\"2\"><p>w</p></td><td><p>u</p></td></tr>\
+         <tr><td><p>t</p></td></tr></table>"
+    );
+    // A row without cells counts when a cell spans rows, as in a browser.
+    assert_eq!(
+        shown("<table><tr><td rowspan=\"2\">x</td><td>y</td></tr><tr></tr></table>"),
+        "<table><tr><td rowspan=\"2\"><p>x</p></td><td><p>y</p></td></tr>\
+         <tr><td><p></p></td></tr></table>"
+    );
+    // The reflowed tree carries the span, and the stored form too.
+    let doc = read("<table><tr><td rowspan=\"2\">x</td><td>y</td></tr><tr><td>z</td></tr></table>")
+        .unwrap();
+    let tree = reflow_tree(&doc.filled, |_| None).unwrap().to_string();
+    assert!(tree.contains(r#""rowspan":2"#), "{tree}");
+    assert_eq!(tree.matches("rowspan").count(), 1, "{tree}");
+    assert!(doc.filled.has_merged_cells());
+    // What was read is laid out, a field in a cell spanning rows too.
+    let doc = read(
+        "<table><tr><td rowspan=\"2\">x <ds-signature></ds-signature></td><td>a</td></tr>\
+         <tr><td>b</td></tr></table>",
+    )
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(r.spots.len(), 1);
+}
+
+#[test]
+fn merged_rows_must_fit_the_grid() {
+    // A cell of a row below that runs into a cell coming down.
+    refused(
+        "<table><tr><td>a</td><td rowspan=\"2\">b</td></tr>\
+         <tr><td colspan=\"2\">c</td></tr></table>",
+        "/html[1]/body[1]/table[1]/tbody[1]/tr[2] invalid Row 2 of the table \
+         has a cell that overlaps one coming down from a row above.",
+    );
+    // A span below the last row.
+    refused(
+        "<table><tr><td>a</td></tr><tr><td rowspan=\"2\">b</td></tr></table>",
+        "Row 2 of the table has a rowspan that reaches below the table's last row.",
+    );
+    // An empty column before one a cell from above covers.
+    refused(
+        "<table><tr><td>a</td><td>b</td><td rowspan=\"2\">c</td></tr>\
+         <tr><td>d</td></tr></table>",
+        "Row 2 of the table leaves column 2 empty before a cell coming down from a row above.",
+    );
+    // Columns a span brings down count toward the 12.
+    refused(
+        "<table><tr><td colspan=\"11\">a</td><td rowspan=\"2\">b</td></tr>\
+         <tr><td colspan=\"11\">c</td><td>d</td></tr></table>",
+        "at most 12 columns",
+    );
+}
+
+#[test]
 fn merged_columns_kept() {
     // A cell spans its columns; a short row is filled at its end.
     assert_eq!(
@@ -947,4 +1019,20 @@ fn merged_columns_kept() {
     let fonts = signxline_fonts::Fonts::load(None).unwrap();
     let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
     assert_eq!(r.spots.len(), 1);
+}
+
+#[test]
+fn a_row_covered_from_above_is_kept() {
+    // Every column of the second row comes down from the first: the row
+    // stays, empty, as in a browser, and the document lays out.
+    let source = "<table><tr><td rowspan=\"2\">x</td><td rowspan=\"2\">y</td></tr><tr></tr>\
+                  <tr><td>a</td><td>b</td></tr></table>";
+    assert_eq!(
+        shown(source),
+        "<table><tr><td rowspan=\"2\"><p>x</p></td><td rowspan=\"2\"><p>y</p></td></tr>\
+         <tr></tr><tr><td><p>a</p></td><td><p>b</p></td></tr></table>"
+    );
+    let doc = read(source).unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
 }

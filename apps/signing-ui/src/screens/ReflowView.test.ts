@@ -27,7 +27,12 @@ const BLOCKS: Block[] = [
     { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Kind" }] }] },
     { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Count" }] }] }] },
   { type: "tableRow", content: [
-    { type: "tableCell", colspan: 2, content: [{ type: "paragraph", content: [{ text: "Both" }] }] }] }] },
+    { type: "tableCell", colspan: 2, content: [{ type: "paragraph", content: [{ text: "Both" }] }] }] },
+  { type: "tableRow", content: [
+    { type: "tableCell", rowspan: 2, content: [{ type: "paragraph", content: [{ text: "Down" }] }] },
+    { type: "tableCell", content: [{ type: "paragraph", content: [{ text: "One" }] }] }] },
+  { type: "tableRow", content: [
+    { type: "tableCell", content: [{ type: "paragraph", content: [{ text: "Two" }] }] }] }] },
   { type: "horizontalRule" },
 ];
 
@@ -59,7 +64,8 @@ test("a document from HTML opens as text on a phone, each field in its line", as
   expect([...text.querySelectorAll("th")].map(th => th.getAttribute("scope"))).toEqual(["row", "col", "col"]);
   expect(text.querySelector("td")?.textContent).toBe("Chair");
   // A merged cell spans its columns.
-  expect([...text.querySelectorAll("td")].map(td => td.getAttribute("colspan"))).toEqual([null, "2"]);
+  expect([...text.querySelectorAll("td")].map(td => td.getAttribute("colspan"))).toEqual([null, "2", null, null, null]);
+  expect([...text.querySelectorAll("td")].map(td => td.getAttribute("rowspan"))).toEqual([null, null, "2", null, null]);
   expect(text.querySelector("hr")).toBeTruthy();
   expect(text.querySelector("br")).toBeTruthy();
   // The sender's text stays text.
@@ -138,6 +144,9 @@ test.each([
   ["a span of more than 12 columns", both({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", colspan: 13, content: [] }] }] })],
   ["a span that isn't a whole number", both({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", colspan: 1.5, content: [] }] }] })],
   ["a span on a paragraph", both({ type: "paragraph", colspan: 2, content: [] })],
+  ["a span of more than 12 rows", both({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", rowspan: 13, content: [] }] }] })],
+  ["a row span of one, which is left out", both({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", rowspan: 1, content: [] }] }] })],
+  ["a row span on a row", both({ type: "table", content: [{ type: "tableRow", rowspan: 2, content: [] }] })],
 ])("the pages, without a switch, when %s", async (_, answer) => {
   const { place } = await open(390, html(), answer);
   expect(place.querySelector("[data-reflow]")).toBeNull();

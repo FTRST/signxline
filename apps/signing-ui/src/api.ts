@@ -176,6 +176,8 @@ export interface Block {
   style?: string;
   /** How many columns a cell spans, when more than one. */
   colspan?: number;
+  /** How many rows a cell spans, when more than one. */
+  rowspan?: number;
   content?: (Block | Inline)[];
 }
 
