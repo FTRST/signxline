@@ -18,6 +18,7 @@ on_both_databases! {
     reads_take_one_snapshot,
     replaced_tabs_clear_the_transformed_marks,
     previews_from_the_resolved_document,
+    previews_write_pictures_as_rewritten,
     html_definitions_answer_the_source_as_sent,
     put_documents_reads_html_sources,
     an_html_source_is_laid_out_and_stored,
@@ -1144,6 +1145,39 @@ async fn previews_from_the_resolved_document() {
     assert_eq!(pdf_only, [""]);
 }
 
+/// A 1 × 1 GIF: the reader rewrites it as a PNG (spec §3.2).
+const GIF: &str = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+
+async fn previews_write_pictures_as_rewritten() {
+    use base64::Engine;
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let source = format!(
+        "<h1>Terms</h1><p><img src=\"data:image/gif;base64,{GIF}\" alt=\"Logo\" width=\"40\"></p>\
+         <p>Sign here: <ds-signature></ds-signature></p>"
+    );
+    let got = create(&e, &token, &draft(html_doc(json!({"source": source})))).await;
+    let id = envelope_id(&got);
+    let all = previews(&preview(&e, &token, id, None, json!({})).await);
+    assert_eq!(all.len(), 1);
+    let open = "<img alt=\"Logo\" width=\"40\" height=\"40\" src=\"data:image/png;base64,";
+    let at = all[0].find(open).unwrap_or_else(|| panic!("{}", all[0])) + open.len();
+    let data = &all[0][at..at + all[0][at..].find('"').unwrap()];
+    assert!(
+        !all[0].contains(GIF),
+        "the sender's bytes are never answered"
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    // The header's width and height: the picture's own pixels.
+    assert_eq!(&bytes[16..24], [0, 0, 0, 1, 0, 0, 0, 1]);
+    // The document's own preview answers the same.
+    let one = previews(&preview(&e, &token, id, Some("1"), json!({})).await);
+    assert_eq!(one, all);
+}
+
 #[tokio::test]
 async fn previews_refuse_by_name() {
     let e = env().await;
@@ -1670,4 +1704,65 @@ async fn a_composite_source_names_the_role_its_item_gave() {
         "{}",
         got.1
     );
+}
+
+/// A form built like example 038's `order_form.html` (node, pinned
+/// commit): a table of four columns whose quantity cells hold number fields
+/// without a width, a total over three merged columns, and the anchors of
+/// the formula tabs in white text.
+fn order_form() -> String {
+    let row = |item: &str, n: u8, each: u32| {
+        format!(
+            "<tr><td style=\"padding: 9px 8px 0;border-bottom: 1px solid #667;\">{item}</td>\
+             <td style=\"padding: 9px 8px 0;\"><span style=\"color:black;\">\
+             <input data-ds-type=\"number\" name=\"l{n}q\"/></span></td>\
+             <td>${each}</td><td>$<span style=\"color:white;\">/l{n}e/</span></td></tr>"
+        )
+    };
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"></head>\
+         <body style=\"font-family:sans-serif;margin:2em;line-height:1.5;\">\
+         <h1 style=\"color: darkblue;margin-bottom: 0;\">Order form</h1><h4>Ordered by Ada</h4>\
+         <table style=\"text-align:left;border-spacing:2px;\" summary=\"Order\">\
+         <thead style=\"vertical-align: middle;\"><tr><th scope=\"col\">Item</th>\
+         <th scope=\"col\">Quantity</th><th scope=\"col\">Each</th>\
+         <th scope=\"col\" style=\"padding: 9px 50px 0;\">Extended</th></tr></thead>\
+         <tbody>{}{}<tr><td colspan=\"3\" \n style=\"font-weight: bold;text-align: right;\">Total:</td>\
+         <td style=\"font-weight: bold;\">$<span style=\"color:white;\">/l3t/</span></td></tr>\
+         </tbody></table>\
+         <h3 style=\"margin-top:3em;\">Agreed: <ds-signature data-ds-role=\"Signer\"/></h3>\
+         </body></html>",
+        row("Harmonica", 1, 5),
+        row("Xylophone", 2, 150)
+    )
+}
+
+/// #116, spec §8: example 038's form reads, merged cells and all, and
+/// the example's request stops only at its formula tabs (#127).
+#[tokio::test]
+async fn example_038_stops_only_at_its_formulas() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut signer = person(1, 1);
+    signer["roleName"] = json!("Signer");
+    let mut body = json!({"status": "created",
+        "documents": [{"documentId": "1", "name": "doc1.html",
+            "htmlDefinition": {"source": order_form()}}],
+        "recipients": {"signers": [signer], "carbonCopies": [person(2, 2)]}});
+    let id = envelope_id(&create(&e, &token, &body).await);
+    let tabs = tabs_of(&e, &token, id).await;
+    let numbers = tabs["numberTabs"].as_array().expect("number tabs");
+    assert_eq!(numbers.len(), 2, "{tabs}");
+    for t in numbers {
+        // A cell of a four-column table is narrower than a field's usual
+        // 120 points: the field takes the cell's width.
+        let width: u32 = t["width"].as_str().unwrap().parse().unwrap();
+        assert!((24..120).contains(&width), "{t}");
+    }
+    body["recipients"]["signers"][0]["tabs"] = json!({"formulaTabs": [{
+        "anchorString": "/l1e/", "anchorUnits": "pixels", "anchorXOffset": "105",
+        "tabLabel": "l1e", "formula": "[l1q] * 5", "roundDecimalPlaces": "0",
+        "required": "true", "locked": "true",
+    }]});
+    refused(&create(&e, &token, &body).await, NOT_BUILT, "formulaTabs");
 }

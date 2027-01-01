@@ -430,7 +430,8 @@ fn placed_radio_group(
 /// A size the tab names gives way to the layout's (D-0246), so the tab sits
 /// exactly on its spot: `width` and `height` become the spot's, and
 /// `scaleValue` goes, since the spot was laid out unscaled. A tab that names
-/// no size keeps the defaults, which are the spot's.
+/// no size keeps the defaults, which are the spot's, except a width the
+/// layout narrowed to fit (a table's cell, #116).
 fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> TabInput {
     input.document_id = Some(document_id.to_string());
     input.page_number = Some(spot.page.to_string());
@@ -438,7 +439,9 @@ fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> Tab
     input.y_position = Some(spot.y.to_string());
     input.anchor = Default::default();
     let named = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if named(&input.width) {
+    let usual = signxline_core::tabs::default_size(tab_type(spot.kind), None, None, (None, None))
+        .map(|(w, _)| w);
+    if named(&input.width) || usual.is_some_and(|w| spot.width < w) {
         input.width = Some(spot.width.to_string());
     }
     if named(&input.height) || named(&input.font_size) {

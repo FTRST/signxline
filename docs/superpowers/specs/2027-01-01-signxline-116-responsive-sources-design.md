@@ -388,6 +388,9 @@ fields off is refused as for JSON.
   keyboard.
 - Example 038: its source reads without the `colspan` error and stops only
   at its formula tabs.
+  Built: it also needed a field without a `width` to narrow to a table
+  cell (a number field's usual 120 points are wider than a cell of four
+  columns); the narrowed width is the tab's width too (D-0246).
 
 ## 9. Decisions
 

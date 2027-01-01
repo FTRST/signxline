@@ -3412,7 +3412,11 @@ explicit opt-out.
   own size (on a tag it is refused, on a marker's tab ignored). A marker's tab
   takes the size the layout gave its spot: its `width` and `height` become
   the spot's, a `fontSize` doesn't make it taller, and `scaleValue` is
-  ignored and logged. Each placed field passes the
+  ignored and logged. A field without a `width` (other than a signature, a
+  checkbox or a radio) that is wider than the room on its line narrows to
+  that room, down to 24 points, and its tab takes that width: a text or
+  number field's usual 120 points don't fit a cell of a table of four
+  columns (example 038's form, #116). Each placed field passes the
   same tab rules as a JSON tab, and a refusal names the field in the source.
   - **List, radio and note fields (#116).** `list` comes from
     `<select data-ds-type="list">` with 1 to 100 `<option>`s (text and

@@ -126,8 +126,15 @@ and vitest for the signing app. No new package in `Cargo.lock`.
 (§8)
 
 - [ ] Signing: a list chosen and a radio selected through the reflowed view end as the same values in the completed PDF as through the pages (SQLite and PostgreSQL).
-- [ ] API: the previews of `ResponsiveHtml_Post…Preview` with a picture write a `data:` URL of the rewritten bytes.
-- [ ] Example 038's `order_form.html` at the pinned commit stops only at its formula tabs.
+- [x] API: the previews of `ResponsiveHtml_Post…Preview` with a picture write a `data:` URL of the rewritten bytes.
+- [x] Example 038's `order_form.html` at the pinned commit stops only at its formula tabs.
+  Built as `responsive::example_038_stops_only_at_its_formulas` and
+  `previews_write_pictures_as_rewritten`. The real file at 079c5eb2 first
+  stopped at "Spot l1q is too wide": a number field's usual 120 points don't
+  fit a cell of its four-column table. A field without a `width` now narrows
+  to the room on its line, down to 24 points, and its tab takes that width
+  (D-0246 amended). Checked once by hand against the real file: created
+  without the formula tabs, refused naming `formulaTabs` with them.
 - [ ] Signing app e2e: a list and a radio group work by keyboard in the reflowed view.
 
 ### Task 12: rebase, review rounds and the pull request
