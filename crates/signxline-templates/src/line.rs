@@ -62,6 +62,7 @@ impl SpotKind {
             Self::Number => TabType::Number,
             Self::Checkbox => TabType::Checkbox,
             Self::List => TabType::List,
+            Self::Note => TabType::Note,
             Self::Company => TabType::Company,
             Self::Title => TabType::Title,
         }

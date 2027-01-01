@@ -391,7 +391,10 @@ fn field_elements() {
         "<span data-ds-type=\"list\"></span>",
         "A list field is a <select>",
     );
-    refused("<span data-ds-type=\"note\"></span>", "\"note\"");
+    refused(
+        "<span data-ds-type=\"note\"></span>",
+        "A note field needs its text",
+    );
     refused(
         "<ds-signature data-ds-type=\"text\"></ds-signature>",
         "contradicts",
@@ -618,6 +621,50 @@ fn list_fields() {
         "<p><input data-ds-type=\"list\"></p>",
         "A list field is a <select>",
     );
+}
+
+#[test]
+fn note_fields() {
+    // The text inside is the note's value, never read as text of the page.
+    let doc = read(
+        "<p>See <span data-ds-type=\"note\" name=\"n\" title=\"Terms\">  Pay\n within  30 days </span> now</p>",
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>See <span data-ds-type=\"note\" data-ds-role=\"Signer\" data-tab-label=\"n\">Terms</span> now</p></div>"
+    );
+    let t = &doc.tabs[0];
+    assert_eq!((t.spot.as_str(), t.kind), ("n", SpotKind::Note));
+    assert_eq!(t.input.value.as_deref(), Some("Pay within 30 days"));
+    // A note is read-only: its tab says nothing of required.
+    assert_eq!(t.input.required, None);
+    assert!(doc.filled.has_new_field_kinds());
+    // Or its value.
+    let doc = read("<p><span data-ds-type=\"note\" value=\"Hello\"></span></p>").unwrap();
+    assert_eq!(doc.tabs[0].input.value.as_deref(), Some("Hello"));
+    refused(
+        "<p><span data-ds-type=\"note\" value=\"a\">b</span></p>",
+        "not both",
+    );
+    refused(
+        "<p><span data-ds-type=\"note\">  </span></p>",
+        "A note field needs its text",
+    );
+    refused(
+        "<p><span data-ds-type=\"note\" value=\" \"></span></p>",
+        "A note field needs its text",
+    );
+    refused(
+        "<p><span data-ds-type=\"note\">a <b>b</b></span></p>",
+        "holds only text",
+    );
+    for a in ["required", "readonly", "maxlength=\"3\"", "checked"] {
+        refused(
+            &format!("<p><span data-ds-type=\"note\" {a}>x</span></p>"),
+            "isn't taken by a note field",
+        );
+    }
 }
 
 fn tab(label: &str, anchor: bool) -> MarkerTab {

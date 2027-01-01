@@ -83,6 +83,7 @@ const KINDS: Record<string, Key> = {
   number: "field.number",
   checkbox: "field.checkbox",
   list: "field.list",
+  note: "field.note",
 };
 
 /** What a field of another signer is called. */

@@ -342,6 +342,8 @@ pub enum SpotKind {
     Checkbox,
     /// The resolved document only: a drop-down of an HTML source (#116).
     List,
+    /// The resolved document only: a read-only note of an HTML source (#116).
+    Note,
 }
 
 pub type Marks = Vec<Mark>;

@@ -250,6 +250,19 @@ fields off is refused as for JSON.
   else (D-0244), so a note's text stays with its recipient.
 - `required`, `readonly` and `maxlength` on a note are refused by name (they
   mean nothing for it).
+- Built: spot kind `note` (`SpotKind::Note`, the resolved document only).
+  The text inside the element, with its spaces collapsed as a browser shows
+  it, or its `value` is the note's text; both at once, neither, only spaces,
+  or an element inside the note are refused, and so is `checked` beside the
+  three above. The text is never read as text of the page. Its tab has no
+  `required`, and the tab rules judge its value as for a JSON `noteTabs`
+  item; a `noteTabs` item of the request is placed by its `{{"tabLabel"}}`
+  marker and keeps its own value. The spot has a note tab's default size
+  (200 wide, three lines) and the PDF draws no line under it, since nothing
+  is written there. The reflowed view shows the signer's own note as the
+  read-only text the pages show; another signer's is `{"other": "note"}`,
+  named "Note", and its text isn't sent. A document with a note is stored as
+  version 2.
 
 ## 6. Storage and upgrade
 

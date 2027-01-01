@@ -11,6 +11,7 @@ on_both_databases! {
     a_left_out_role_shows_as_text,
     composite_signers_see_their_own_fields,
     sized_fields_keep_their_tree,
+    notes_show_to_their_own_signer,
 }
 
 use axum::http::{Method, StatusCode};
@@ -527,4 +528,77 @@ async fn sized_fields_keep_their_tree() {
     let mut fields = Vec::new();
     nodes(&got.body["reflow"]["blocks"], "field", &mut fields);
     assert_eq!(fields.len(), 6, "{}", got.body);
+}
+
+/// A note of an HTML source (#116): a read-only field of its own signer,
+/// whose text is its value; another signer's note says only what it is.
+async fn notes_show_to_their_own_signer() {
+    let s = signing().await;
+    let source = "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p>Terms: <span data-ds-type=\"note\" name=\"terms\" data-ds-recipient-id=\"1\">Pay in\n 30 days</span></p>\
+<p>Also: {{\"tabLabel\": \"also\"}}</p>\
+<p>Theirs: <span data-ds-type=\"note\" name=\"theirs\" data-ds-recipient-id=\"2\">Secret</span></p>\
+<p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>";
+    let mut one = signer(1, 1);
+    one["tabs"] = json!({
+        "noteTabs": [{"documentId": "1", "tabLabel": "also", "value": "Sent as JSON"}],
+    });
+    let id = draft_with(
+        &s,
+        json!({
+            "documents": [{"documentId": "1", "name": "Terms",
+                "htmlDefinition": {"source": source}}],
+            "recipients": {"signers": [one, signer(2, 2)]},
+        }),
+    )
+    .await;
+    let tabs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/recipients/1/tabs"),
+            &json!({}),
+        )
+        .await;
+    let notes: Vec<(&str, &str)> = tabs["noteTabs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tabs}"))
+        .iter()
+        .map(|t| {
+            (
+                t["tabLabel"].as_str().unwrap(),
+                t["value"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [("terms", "Pay in 30 days"), ("also", "Sent as JSON")],
+        "{tabs}"
+    );
+    send(&s, id).await;
+    let b = fields_step(&s).await;
+    let content = call(&s, &b, "/content").await;
+    let own = content.body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["places"][0]["document"] == 1)
+        .count();
+    assert_eq!(own, 3, "{}", content.body);
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let blocks = &got.body["reflow"]["blocks"];
+    let mut fields = Vec::new();
+    nodes(blocks, "field", &mut fields);
+    assert_eq!(fields.len(), 3, "{}", got.body);
+    let mut others = Vec::new();
+    nodes(blocks, "other", &mut others);
+    assert_eq!(
+        others,
+        vec![&json!({"other": "note"}), &json!({"other": "sign"})],
+        "{}",
+        got.body
+    );
+    // The other signer's note text is nowhere in the signer's tree.
+    assert!(!got.body.to_string().contains("Secret"), "{}", got.body);
 }

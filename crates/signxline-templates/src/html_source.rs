@@ -599,7 +599,7 @@ fn logged(name: &str, list: &[&str], other: &str) -> String {
     if list.contains(&name) { name } else { other }.to_owned()
 }
 
-const KINDS: [SpotKind; 11] = [
+const KINDS: [SpotKind; 12] = [
     SpotKind::Sign,
     SpotKind::Initial,
     SpotKind::Date,
@@ -611,6 +611,7 @@ const KINDS: [SpotKind; 11] = [
     SpotKind::Number,
     SpotKind::Checkbox,
     SpotKind::List,
+    SpotKind::Note,
 ];
 
 /// Attributes that change what a field's tab does, refused as JSON tabs
@@ -1538,6 +1539,10 @@ impl Reader<'_> {
             if tag == "select" && attr(&attrs, "data-ds-type") == Some("list") {
                 return;
             }
+            // A note's text is its value, never read as text.
+            if attr(&attrs, "data-ds-type") == Some("note") {
+                return;
+            }
             // `<ds-signature/>` isn't self-closing in HTML: what follows it
             // became its child. It stays after the field, as written.
             return self.children(node, path, flow, marks, place);
@@ -2007,6 +2012,13 @@ impl Reader<'_> {
                 None => ok = false,
             }
         }
+        let mut note = None;
+        if kind == SpotKind::Note {
+            match self.note_text(node, attrs, path) {
+                Some(text) => note = Some(text),
+                None => ok = false,
+            }
+        }
         let name = attr(attrs, "name");
         let title = attr(attrs, "title");
         if name.is_some_and(|n| !(1..=60).contains(&n.chars().count()) || n.len() > MAX_SPOT_ID) {
@@ -2075,9 +2087,11 @@ impl Reader<'_> {
             tooltip: title.map(str::to_owned),
             // The tab says what the spot means: required unless it is a
             // checkbox, as in the template format (spec §4).
-            required: Some(required.unwrap_or(kind != SpotKind::Checkbox).to_string()),
+            // A note is read-only: it has no `required` (spec §5.3).
+            required: (kind != SpotKind::Note)
+                .then(|| required.unwrap_or(kind != SpotKind::Checkbox).to_string()),
             width: width.map(|w| w.to_string()),
-            value: attr(attrs, "value").map(str::to_owned),
+            value: note.or_else(|| attr(attrs, "value").map(str::to_owned)),
             selected: flag("checked"),
             locked: flag("readonly"),
             max_length: attr(attrs, "maxlength").map(str::to_owned),
@@ -2101,6 +2115,66 @@ impl Reader<'_> {
             width,
         };
         self.place_spot(spot, path, flow, place)
+    }
+
+    /// The text of a `note` field: its `value`, or the text written inside
+    /// it with its spaces collapsed as a browser shows it, not both (#116,
+    /// spec §5.3). `required`, `readonly`, `maxlength` and `checked` mean
+    /// nothing for a note and are refused by name. `None` when a problem was
+    /// added.
+    fn note_text(&mut self, node: usize, attrs: &[Attribute], path: &str) -> Option<String> {
+        let mut ok = true;
+        for a in ["required", "readonly", "maxlength", "checked"] {
+            if attr(attrs, a).is_some() {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!("{a} isn't taken by a note field: a note is read-only."),
+                );
+                ok = false;
+            }
+        }
+        let mut inside = String::new();
+        for c in &self.nodes[node].children {
+            match &self.nodes[*c].data {
+                Data::Text(t) => inside.push_str(t),
+                Data::Element { .. } => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        "A note field holds only text, not other elements.",
+                    );
+                    ok = false;
+                }
+                Data::Document | Data::Other => (),
+            }
+        }
+        let inside = inside
+            .split(is_space)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = match (attr(attrs, "value"), inside.is_empty()) {
+            (Some(_), false) => {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    "Give a note field's text as value or inside it, not both.",
+                );
+                return None;
+            }
+            (Some(v), true) => v.to_owned(),
+            (None, _) => inside,
+        };
+        if text.trim_matches(is_space).is_empty() {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A note field needs its text: give value or write it inside.",
+            );
+            ok = false;
+        }
+        ok.then_some(text)
     }
 
     /// The items of a `list` field: the `<option>` children of its

@@ -7,7 +7,7 @@
 //! - The request's tabs whose `documentId` names an HTML-source document are
 //!   taken out before the other tabs are checked ([`take_marker_tabs`]): each
 //!   is placed by its `{{"tabLabel": …}}` marker, so its position fields don't
-//!   apply. A tab of such a document whose type is outside the ten spot kinds
+//!   apply. A tab of such a document whose type is outside the spot kinds
 //!   is `INVALID_REQUEST_PARAMETER` naming it; so is one without `tabLabel`.
 //! - The sender's problems with a source are `INVALID_REQUEST_PARAMETER`
 //!   naming the place in the source (or the tab) and what is wrong
@@ -41,7 +41,7 @@ use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
 /// The newest version of the stored resolved document (`reflow_document`)
-/// this server reads. Version 2 has merged cells and list fields (#116); a document without
+/// this server reads. Version 2 has merged cells, list and note fields (#116); a document without
 /// them is still written as version 1, so a server older than them reads it.
 pub const REFLOW_VERSION: u8 = 2;
 
@@ -76,7 +76,7 @@ pub fn html_title(name: &str, document_id: u32) -> String {
 /// The language of a source without `<html lang>`.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
-/// The spot kind of a tab type, for the ten kinds an HTML source has.
+/// The spot kind of a tab type, for the kinds an HTML source has.
 pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
     Some(match tab_type {
         TabType::SignHere => SpotKind::Sign,
@@ -90,6 +90,7 @@ pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
         TabType::Number => SpotKind::Number,
         TabType::Checkbox => SpotKind::Checkbox,
         TabType::List => SpotKind::List,
+        TabType::Note => SpotKind::Note,
         _ => return None,
     })
 }
@@ -108,6 +109,7 @@ pub fn tab_type(kind: SpotKind) -> TabType {
         SpotKind::Number => TabType::Number,
         SpotKind::Checkbox => TabType::Checkbox,
         SpotKind::List => TabType::List,
+        SpotKind::Note => TabType::Note,
     }
 }
 
@@ -768,6 +770,8 @@ mod tests {
         let list =
             read("<p><select data-ds-type=\"list\"><option value=\"a\">A</option></select></p>");
         assert_eq!(stored_version(&list), 2);
+        let note = read("<p><span data-ds-type=\"note\">Hi</span></p>");
+        assert_eq!(stored_version(&note), 2);
         for (version, filled, ok) in [
             (1, &plain, true),
             (2, &merged, true),

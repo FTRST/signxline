@@ -90,6 +90,19 @@ test("a list field of an HTML source is a drop-down in its line (#116)", async (
   expect(text.querySelector(".other")?.textContent).toBe("Field for another signer: List");
 });
 
+test("a note field of an HTML source shows its text, read-only (#116)", async () => {
+  const terms = { ...field("Terms", "note", 200), required: false, locked: true };
+  const body = html([terms]);
+  body.values.Terms = { value: "Pay in 30 days", seq: 4 };
+  const blocks: Block[] = [{ type: "paragraph", content: [{ text: "Terms: " }, { field: "Terms" }, { text: " " }, { other: "note" }] }];
+  const { place } = await open(390, body, tree(blocks));
+  const text = place.querySelector<HTMLElement>("[data-reflow]")!;
+  const shown = text.querySelector('[data-field="Terms"] output');
+  expect(shown?.textContent).toContain("Pay in 30 days");
+  expect(text.querySelector('[data-field="Terms"] input, [data-field="Terms"] textarea')).toBeNull();
+  expect(text.querySelector(".other")?.textContent).toBe("Field for another signer: Note");
+});
+
 test("one value whichever way the document is shown", async () => {
   const { place, calls } = await open(390, html(), tree(), { status: 204 });
   const town = place.querySelector<HTMLInputElement>('[data-reflow] [data-field="Town"] input')!;

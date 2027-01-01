@@ -157,7 +157,9 @@ impl Writer<'_> {
             spot.width as f32,
             spot.height as f32,
         );
-        if spot.kind != SpotKind::Checkbox {
+        // A checkbox is its box, and a note is read-only: neither is a line to
+        // write on.
+        if !matches!(spot.kind, SpotKind::Checkbox | SpotKind::Note) {
             rule(s, x, y + h + 1.75, w, 0.5)?
         }
         if draft {

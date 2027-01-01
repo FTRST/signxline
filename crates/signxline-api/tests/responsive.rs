@@ -417,9 +417,9 @@ async fn markers_place_request_tabs() {
     refused(&got, BAD, "anchorString");
     // A type an HTML source has no spot for.
     body["recipients"]["signers"][0]["tabs"] =
-        json!({"noteTabs": [{"documentId": "1", "tabLabel": "street"}]});
+        json!({"dateTabs": [{"documentId": "1", "tabLabel": "street"}]});
     let got = create(&e, &token, &body).await;
-    refused(&got, BAD, "noteTabs[0].documentId");
+    refused(&got, BAD, "dateTabs[0].documentId");
     // A width the layout can't give a text field, named by the tab's path.
     body["documents"][0]["htmlDefinition"]["source"] =
         json!("<p>Street: {{\"tabLabel\": \"street\"}}</p>");
