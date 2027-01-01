@@ -984,6 +984,9 @@ pub(crate) async fn get_batch_envelopes(
     let filter = signxline_store::EnvelopeFilter {
         kind: signxline_store::EnvelopeKind::Envelope,
         newest_first: false,
+        senders: Vec::new(),
+        order: Default::default(),
+        descending: false,
         from: None,
         to: None,
         statuses: None,

@@ -1589,6 +1589,9 @@ async fn edit_counter() {
     let newest = signxline_store::EnvelopeFilter {
         kind: signxline_store::EnvelopeKind::Envelope,
         newest_first: true,
+        senders: Vec::new(),
+        order: Default::default(),
+        descending: false,
         from: None,
         to: None,
         statuses: None,

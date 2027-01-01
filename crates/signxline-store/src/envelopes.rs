@@ -471,8 +471,44 @@ pub struct EnvelopeFilter {
     pub statuses: Option<Vec<EnvelopeStatus>>,
     pub ids: Option<Vec<EnvelopeId>>,
     pub folders: Option<Vec<Folder>>,
+    /// Only envelopes that every one of these names as the sender's.
+    pub senders: Vec<SenderFilter>,
+    /// Read only without `newest_first`.
+    pub order: EnvelopeOrder,
+    pub descending: bool,
     pub start: u32,
     pub count: u32,
+}
+
+/// The sender a list is limited to (D-0139). One that is nobody's matches
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SenderFilter {
+    User(UserId),
+    /// The address in any ASCII case, the name as it is stored.
+    Named {
+        email: String,
+        name: String,
+    },
+}
+
+/// What `list_envelopes` sorts by (D-0139), then by ID. An envelope without
+/// the time sorted by comes last, whichever the direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnvelopeOrder {
+    #[default]
+    StatusChanged,
+    /// The last status change or edit, whichever is later.
+    Modified,
+    Created,
+    Sent,
+    Completed,
+    /// The status word, byte by byte.
+    Status,
+    /// The mail's subject, byte by byte.
+    Subject,
+    /// The sender's name, byte by byte.
+    Sender,
 }
 
 /// What `list_templates` sorts by (spec §3.1).
@@ -499,12 +535,37 @@ pub struct TemplateFilter {
     pub count: u32,
 }
 
+const MODIFIED_AT: &str =
+    "CASE WHEN edit_changed_at > last_status_at THEN edit_changed_at ELSE last_status_at END";
+
 impl EnvelopeFilter {
     pub(crate) fn list_time(&self) -> &'static str {
         if self.newest_first {
-            "CASE WHEN edit_changed_at > last_status_at THEN edit_changed_at ELSE last_status_at END"
+            MODIFIED_AT
         } else {
             "last_status_at"
+        }
+    }
+
+    /// The `ORDER BY` without the ID that settles ties. `collate` makes text
+    /// compare byte by byte.
+    pub(crate) fn order_sql(&self, collate: &str) -> String {
+        if self.newest_first {
+            return "changed_at DESC".to_owned();
+        }
+        let dir = if self.descending { " DESC" } else { "" };
+        match self.order {
+            EnvelopeOrder::StatusChanged => format!("last_status_at{dir}"),
+            EnvelopeOrder::Modified => format!("{MODIFIED_AT}{dir}"),
+            EnvelopeOrder::Created => format!("created_at{dir}"),
+            // SQLite and PostgreSQL put NULL at different ends.
+            EnvelopeOrder::Sent => format!("(sent_at IS NULL), sent_at{dir}"),
+            EnvelopeOrder::Completed => format!("(completed_at IS NULL), completed_at{dir}"),
+            EnvelopeOrder::Status => format!("status{collate}{dir}"),
+            EnvelopeOrder::Subject => format!("email_subject{collate}{dir}"),
+            EnvelopeOrder::Sender => format!(
+                "(SELECT u.name FROM app_user u WHERE u.id = envelope.sender_user_id){collate}{dir}"
+            ),
         }
     }
 }

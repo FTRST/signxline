@@ -1266,8 +1266,25 @@ pub(crate) fn check_query(
             {
                 "expiring_soon"
             }
-            EnvelopesGetEnvelopes if key.eq_ignore_ascii_case("order_by") && contains("expire") => {
-                "expire"
+            EnvelopesGetEnvelopes if key.eq_ignore_ascii_case("order_by") => {
+                match ["expire", "action_required", "envelope_name", "signer_list"]
+                    .into_iter()
+                    .find(|word| value.trim().eq_ignore_ascii_case(word))
+                {
+                    Some(word) => word,
+                    None => continue,
+                }
+            }
+            // An envelope shows itself to its sender, not to its recipients
+            // (D-0130).
+            EnvelopesGetEnvelopes if key.eq_ignore_ascii_case("user_filter") => {
+                match ["recipient", "recipient_only"]
+                    .into_iter()
+                    .find(|word| value.trim().eq_ignore_ascii_case(word))
+                {
+                    Some(word) => word,
+                    None => continue,
+                }
             }
             DocumentsGetDocument | DocumentsGetDocuments
                 if key.eq_ignore_ascii_case("documents_by_userid")
