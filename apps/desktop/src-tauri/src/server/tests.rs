@@ -158,6 +158,7 @@ pub(super) fn app(dir: &tempfile::TempDir, store: vault::Store) -> Connection {
     settings.ports = vec![0];
     settings.wait = Duration::from_secs(86400);
     settings.request = Duration::from_secs(86400);
+    settings.revoke = false;
     Connection::new(
         dir.path().into(),
         store,

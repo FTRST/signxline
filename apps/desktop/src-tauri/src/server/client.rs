@@ -192,6 +192,24 @@ impl Http {
         server: &Address,
         fields: &[(&str, &str)],
     ) -> Result<Answer, Failure> {
+        self.form(server, "/oauth/token", fields).await
+    }
+
+    /// Asks the server to end the login a refresh token belongs to (RFC 7009).
+    pub async fn revoke(
+        &self,
+        server: &Address,
+        fields: &[(&str, &str)],
+    ) -> Result<Answer, Failure> {
+        self.form(server, "/oauth/revoke", fields).await
+    }
+
+    async fn form(
+        &self,
+        server: &Address,
+        path: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<Answer, Failure> {
         // Give the encoded form straight to reqwest. Reserve for percent encoding
         // so it never has to move a partly written token.
         let capacity = fields
@@ -201,7 +219,7 @@ impl Http {
         let body = url::form_urlencoded::Serializer::new(String::with_capacity(capacity))
             .extend_pairs(fields)
             .finish();
-        let url = server.path("/oauth/token");
+        let url = server.path(path);
         let request = self
             .client(&url)
             .post(url)
