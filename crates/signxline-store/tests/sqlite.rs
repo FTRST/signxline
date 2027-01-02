@@ -953,6 +953,13 @@ async fn hosted_accounts() {
 }
 
 #[tokio::test]
+async fn operators() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    storetest::hosted::operators(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}
+
+#[tokio::test]
 async fn hosted_signup() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());

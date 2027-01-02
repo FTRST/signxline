@@ -1233,9 +1233,10 @@ async fn public_keys_of_an_account(store: Arc<dyn Store>) {
 async fn all_keys_of_an_account(store: Arc<dyn Store>) {
     let (a, _, first) = oauth_setup(&store).await;
     let other = account("B");
+    let at = now();
     put_account(&store, &other).await;
     let own = IntegrationKey {
-        created_at: plus(now(), 5),
+        created_at: plus(at, 5),
         members_only: true,
         ..integration_key(a.id)
     };
@@ -1243,14 +1244,14 @@ async fn all_keys_of_an_account(store: Arc<dyn Store>) {
     put_integration_key(&store, &integration_key(other.id)).await;
     let mut tx = store.begin().await.unwrap();
     let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
-    for (id, hash, at) in [(new, [8; 32], plus(now(), 9)), (old, [7; 32], now())] {
-        tx.add_client_secret(own.id, id, hash, at).await.unwrap();
+    for (id, hash, made) in [(new, [8; 32], plus(at, 9)), (old, [7; 32], at)] {
+        tx.add_client_secret(own.id, id, hash, made).await.unwrap();
     }
     let keys = tx.account_integration_keys(a.id).await.unwrap();
     assert_eq!(keys, [first.clone(), own.clone()]);
     assert_eq!(
         tx.client_secrets(own.id).await.unwrap(),
-        [(old, now()), (new, plus(now(), 9))]
+        [(old, at), (new, plus(at, 9))]
     );
     assert!(tx.client_secrets(first.id).await.unwrap().is_empty());
 }

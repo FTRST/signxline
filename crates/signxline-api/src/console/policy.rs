@@ -260,23 +260,25 @@ fn check_binding(ctx: &Context<'_>, op: Operation) -> Result<(), ApiError> {
             && !h.contains_key("x-console-account") => {}
         _ => return Err(denied),
     }
-    if op.writes() {
-        let oauth = &ctx.state.oauth;
-        let scheme = if oauth.dev_http { "http" } else { "https" };
-        let host = ctx
-            .uri
-            .authority()
-            .map(|a| a.as_str())
-            .or_else(|| single(h, "host"))
-            .ok_or(ApiError::UserLacksPermissions)?;
-        if single(h, "origin") != Some(&format!("{scheme}://{host}"))
-            || !single(h, "x-console-csrf")
-                .is_some_and(|t| console::verify_csrf(oauth, &ctx.secret, t))
-        {
-            return Err(denied);
-        }
+    if op.writes() && !same_origin(ctx.state, h, ctx.uri, &ctx.secret) {
+        return Err(denied);
     }
     Ok(())
+}
+
+/// Whether the console's own page sent a change.
+pub(super) fn same_origin(
+    state: &super::ApiState,
+    h: &HeaderMap,
+    uri: &axum::http::Uri,
+    secret: &Secret,
+) -> bool {
+    let oauth = &state.oauth;
+    let scheme = if oauth.dev_http { "http" } else { "https" };
+    let host = uri.authority().map(|a| a.as_str());
+    host.or_else(|| single(h, "host"))
+        .is_some_and(|host| single(h, "origin") == Some(&format!("{scheme}://{host}")))
+        && single(h, "x-console-csrf").is_some_and(|t| console::verify_csrf(oauth, secret, t))
 }
 
 pub(super) async fn authorize_console(

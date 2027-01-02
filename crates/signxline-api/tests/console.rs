@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_group_brands, console_desktop, console_keys, console_keys_limits,
+    console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_group_brands, console_desktop, console_keys, console_keys_limits, console_operator,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
@@ -7891,6 +7891,148 @@ async fn console_members_grants() {
             assert!(row["end"].is_string());
         }
     }
+}
+
+/// The operator's page: who may open it, and what it changes.
+async fn console_operator() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let accounts = "/console/api/operator/accounts";
+    let other = e.b.id;
+    let at = format!("operator/accounts/{other}");
+    let read = async |path: &str| send(&app, path, &c, None, Some(&s)).await;
+    let call = async |method: &str, rest: &str, v: Value| {
+        write(&app, &c, &s, method, &format!("{at}{rest}"), None, &v).await
+    };
+    let parsed = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
+    let rights = async || parsed(send(&app, "/console/api/session", &c, None, None).await).await;
+    let operates = |s: &Value| s["rights"].as_array().unwrap().contains(&json!("operator"));
+    let suspend = json!({"level":"all","reason":" Fraud report "});
+
+    // An account's admin is no operator, not even for the own account.
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    assert!(!operates(&rights().await));
+    for path in [accounts.to_owned(), format!("{accounts}/{}", e.a.id)] {
+        assert_eq!(read(&path).await.status(), 403);
+    }
+    assert_eq!(
+        call("PUT", "/suspension", suspend.clone()).await.status(),
+        403
+    );
+    assert_eq!(
+        call("PUT", "/limits", json!({"users":1})).await.status(),
+        403
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.suspension(other).await.unwrap().is_none());
+    assert!(tx.account_limits(other).await.unwrap().is_empty());
+    let now = e.clock.now();
+    assert!(tx.set_operator(e.sender_a.id, Some(now)).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(operates(&rights().await));
+
+    let all = parsed(read(accounts).await).await;
+    assert_eq!(all["total"], 2);
+    let found = parsed(read(&format!("{accounts}?search={other}")).await).await;
+    assert_eq!(found["accounts"][0]["id"], json!(other));
+    assert_eq!(found["accounts"][0]["suspended"], Value::Null);
+    for query in ["offset=-1", "search=%00", "other=1", "suspended=maybe"] {
+        let r = read(&format!("{accounts}?{query}")).await;
+        assert_eq!(r.status(), 400, "{query}");
+    }
+
+    let changes = json!({"users":5,"storage_mib":"unlimited","api_calls_per_hour":"default"});
+    let shown = parsed(call("PUT", "/limits", changes).await).await;
+    let own = |v: &Value, field: &str| {
+        let limits = v["limits"].as_array().unwrap();
+        limits.iter().find(|l| l["field"] == field).unwrap()["own"].clone()
+    };
+    assert_eq!(own(&shown, "users"), 5);
+    assert_eq!(own(&shown, "storage_mib"), "unlimited");
+    assert_eq!(own(&shown, "api_calls_per_hour"), Value::Null);
+    let shown = parsed(call("PUT", "/limits", json!({"storage_mib":"default"})).await).await;
+    assert_eq!(own(&shown, "users"), 5);
+    assert_eq!(own(&shown, "storage_mib"), Value::Null);
+    for bad in [
+        json!({"seats":1}),
+        json!({"users":-1}),
+        json!({"users":1.5}),
+        json!({"users":4294967296u64}),
+        json!({"users":null}),
+        json!({"users":1,"storage_mib":"none"}),
+    ] {
+        assert_eq!(call("PUT", "/limits", bad).await.status(), 400);
+    }
+    // Nothing of a refused change stays, and the same value again is no change.
+    assert_eq!(
+        call("PUT", "/limits", json!({"users":5})).await.status(),
+        200
+    );
+
+    let none = json!({"level":"all","reason":"  "});
+    assert_eq!(call("PUT", "/suspension", none).await.status(), 400);
+    let shown = parsed(call("PUT", "/suspension", suspend.clone()).await).await;
+    assert_eq!(shown["suspension"]["level"], "all");
+    assert_eq!(shown["suspension"]["reason"], "Fraud report");
+    let held = parsed(read(&format!("{accounts}?suspended=true")).await).await;
+    assert_eq!(held["total"], 1);
+    assert_eq!(held["accounts"][0]["suspended"], "all");
+    for _ in 0..2 {
+        let shown = parsed(call("DELETE", "/suspension", json!({})).await).await;
+        assert_eq!(shown["suspension"], Value::Null);
+    }
+    let changes = "SELECT (SELECT count(*) FROM account_change WHERE action='account.quota' AND actor_user_id IS NOT NULL),
+        (SELECT count(*) FROM account_change WHERE action='account.suspend' AND actor_user_id IS NOT NULL),
+        (SELECT count(*) FROM account_change WHERE action='account.resume' AND actor_user_id IS NOT NULL)";
+    assert_eq!(query_counts(&e, changes).await, (2, 1, 1));
+
+    let missing = format!(
+        "operator/accounts/{}/limits",
+        signxline_core::AccountId::new()
+    );
+    let r = write(&app, &c, &s, "PUT", &missing, None, &json!({"users":1})).await;
+    assert_eq!(r.status(), 404);
+    let mut forged = s.clone();
+    forged["csrf"] = json!("other");
+    let path = format!("{at}/limits");
+    let r = write(&app, &c, &forged, "PUT", &path, None, &json!({"users":9})).await;
+    assert_eq!(r.status(), 403);
+    forged = s.clone();
+    forged["scope"] = json!("other");
+    assert_eq!(
+        send(&app, accounts, &c, None, Some(&forged)).await.status(),
+        403
+    );
+
+    // A password alone isn't enough. The page says why.
+    let mut tx = e.store.begin().await.unwrap();
+    let mut user = e.sender_a.clone();
+    user.password_hash =
+        Some(signxline_oauth::password::hash_password(&Secret("passphrase".into())).unwrap());
+    tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    let r = read(accounts).await;
+    assert_eq!(r.status(), 403);
+    let text = to_bytes(r.into_body(), 4096).await.unwrap();
+    let text: Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(text["reason"], "second_factor");
+    assert_eq!(call("PUT", "/suspension", suspend).await.status(), 403);
+
+    // It needs no account, and ends at once.
+    user.password_hash = None;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    for m in tx.memberships_for_user(user.id).await.unwrap() {
+        tx.delete_membership(m.user_id, m.account_id).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(read(accounts).await.status(), 200);
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.set_operator(user.id, None).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(read(accounts).await.status(), 403);
+    assert!(!operates(&rights().await));
 }
 
 /// An account's admin makes, lists and removes its keys. The operator's are

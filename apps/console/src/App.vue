@@ -17,8 +17,9 @@ import Brands from "./Brands.vue";
 import Desktop from "./Desktop.vue";
 import Keys from "./Keys.vue";
 import Members from "./Members.vue";
+import Operator from "./Operator.vue";
 const identity = ref<Session>();
-const managing = ref<{ page: "brands" | "members" | "desktop" | "keys"; scope: string }>();
+const managing = ref<{ page: "brands" | "members" | "desktop" | "keys" | "operator"; scope: string }>();
 const page = computed(() => {
   const user = identity.value, open = managing.value;
   if (!visit && !shown.value && !user?.visit && open && user?.scope === open.scope && user.rights.includes(open.page))
@@ -30,7 +31,7 @@ function leaveSettings() {
 }
 async function closeSettings() {
   const link = page.value === "members" ? "manage-people" : page.value === "desktop" ? "connect-desktop"
-    : page.value === "keys" ? "manage-keys" : "manage";
+    : page.value === "keys" ? "manage-keys" : page.value === "operator" ? "all-accounts" : "manage";
   leaveSettings();
   await nextTick();
   document.getElementById(link)?.focus();
@@ -339,7 +340,10 @@ onUnmounted(() => {
         @lost="lost" @close="closeSettings" />
       <Keys v-else-if="page === 'keys'" :key="identity.scope"
         @lost="lost" @close="closeSettings" />
+      <Operator v-else-if="page === 'operator'" :key="identity.scope"
+        @lost="lost" @close="closeSettings" />
       <template v-else>
+        <a v-if="identity.rights.includes('operator')" id="all-accounts" href="#operator" @click.prevent="managing = { page: 'operator', scope: identity.scope }">All accounts</a>{{ " " }}
         <a v-if="identity.rights.includes('brands')" id="manage" href="#brands" @click.prevent="managing = { page: 'brands', scope: identity.scope }">Manage brands</a>{{ " " }}
         <a v-if="identity.rights.includes('members')" id="manage-people" href="#people" @click.prevent="managing = { page: 'members', scope: identity.scope }">Manage people</a>{{ " " }}
         <a v-if="identity.rights.includes('keys')" id="manage-keys" href="#keys" @click.prevent="managing = { page: 'keys', scope: identity.scope }">Integration keys</a>{{ " " }}
