@@ -135,7 +135,7 @@ async fn reported() {
     assert_eq!(event.details["recipient_id"], "1");
     let mails = s.mails().await;
     assert_eq!(mails.len(), 1);
-    assert!(mails[0].subject.contains("Text delivery failed"));
+    assert!(mails[0].subject.contains("Phone message not delivered"));
     let path = format!("/envelopes/{e}/recipients");
     let r = s.rest(Method::GET, &path, &json!({})).await;
     assert_eq!(
@@ -857,7 +857,7 @@ async fn whatsapp_refused() {
     let told = s.mails().await;
     assert!(
         told.iter()
-            .any(|m| m.subject.contains("Text delivery failed"))
+            .any(|m| m.subject.contains("Phone message not delivered"))
     );
     let path = format!("/envelopes/{e}/recipients");
     let status = async || {

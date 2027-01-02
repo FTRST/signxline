@@ -25,7 +25,7 @@ const words = {
   entry: (i: number) => `Number ${i + 1}`, drop: (i: number) => `Remove number ${i + 1}`,
   bad: "Check the country code and phone number.",
   apply: "Apply", cancel: "Cancel",
-  invalid: "Enter a name and a turn of 1 or more. Give an email address unless sending by text alone.",
+  invalid: "Enter a name and a turn of 1 or more. Give an email address unless sending by text or WhatsApp alone.",
   removing: (name: string) => `Remove ${name} from this draft?`,
   kept: "This person can't be removed here, because these fields were made from a text or a form:",
   fields: (n: number) => n === 1 ? "1 field belongs to this person:" : `${count.format(n)} fields belong to this person:`,

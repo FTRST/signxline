@@ -19,7 +19,7 @@ pub enum SmsConfig {
         messaging_service: Option<String>,
         #[serde(default)]
         calls: bool,
-        whatsapp: Option<TwilioWhatsapp>,
+        whatsapp: Option<Box<TwilioWhatsapp>>,
     },
     Http {
         url: Secret,
@@ -192,7 +192,7 @@ pub fn texter(config: &SmsConfig, dev: bool) -> Result<Arc<dyn Texter>, SmsConfi
                 from.as_ref().map(Secret::expose),
                 messaging_service.as_deref(),
                 *calls,
-                whatsapp.as_ref(),
+                whatsapp.as_deref(),
             )?)
         }
     })

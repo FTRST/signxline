@@ -84,7 +84,7 @@ pub(crate) fn phone_event(
         "mail_unconfirmed" if text => "Text delivery uncertain",
         "mail_dropped" if text => "Text cancelled",
         "text_undelivered" => "Text not delivered",
-        "texts_stopped" => "Text limit reached",
+        "texts_stopped" => "Message limit reached",
         "access_code_accepted" => "Access code accepted",
         "access_code_failed" => "Access code incorrect",
         "phone_code_sent" => "Phone code sent",
