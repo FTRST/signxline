@@ -266,6 +266,27 @@ texts) in a release build. If it takes longer than `api.send_budget_secs`
 (30 s), the send fails in preparation and this design doesn't help it: that
 goes back to #83 before building. The numbers go into the PR.
 
+Measured on 2027-01-01, release build, GitHub `ubuntu-latest` (4 cores,
+16 GB), the real worker with `RenderConfig::default()`, on the four
+documents of `completion_at_every_limit` (25 MB and 500 pages each, pages
+of 1900 × 1600 points whose streams hold 51,800 bytes each), with 10,000
+fixed tabs (five per page), run
+https://github.com/FTRST/signxline/actions/runs/53226918609 :
+
+| What | Time |
+|---|---|
+| Flattening, each document | 0.17 s |
+| Preparation, documents as sent, fixed tabs | 1.62 s |
+| Preparation, flattened documents, fixed tabs | 1.64 s |
+| The same with one anchor searched in every document | 1.83 s and 1.77 s |
+
+Preparation, flattening included, takes under 2 s of the 30 s budget, so
+it stays in the request as the maintainer asked, and this design is what
+the largest sends need. Not measured: pages full of text for the anchor
+search, and form fields to transform; both are bounded by the same worker
+limits (`MAX_MATCHES_TOTAL`, `MAX_FIELDS`). The measurement was a scratch
+test on a fork branch, not kept.
+
 ## 10. Tests
 
 Required, none depending on speed. The fallback is forced by a test seam,
