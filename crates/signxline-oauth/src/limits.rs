@@ -54,6 +54,8 @@ pub enum Kind {
     LoginPageIp,
     OidcStart,
     OidcCallback,
+    /// Addresses whose organisation is looked up, from one client address.
+    OrganisationIp,
     /// TOTP codes posted for one user.
     TotpUser,
     /// Token requests of one integration key.

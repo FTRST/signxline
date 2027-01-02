@@ -2,7 +2,9 @@
 //! operator's page (#150): its limits and its suspension.
 use serde_json::{Value, json};
 use signxline_core::UserId;
-use signxline_store::{AccountChange, RightsLock, StoreError, Suspension, SuspensionLevel, Tx};
+use signxline_store::{
+    AccountChange, AccountProvider, RightsLock, StoreError, Suspension, SuspensionLevel, Tx,
+};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
@@ -29,6 +31,38 @@ async fn record(
         details,
     };
     tx.audit_directory(lock, &[change]).await
+}
+
+/// Sets or replaces the account's login provider (#148). `Err` if another
+/// account's provider has one of the domains; drop the transaction then.
+pub async fn set_provider(
+    tx: &mut dyn Tx,
+    lock: &RightsLock,
+    by: &By,
+    p: &AccountProvider,
+) -> Result<Result<(), ()>, StoreError> {
+    let show = |p: &AccountProvider| json!({"name":p.name,"issuer":p.issuer,"clientId":p.client_id,"domains":p.domains,"required":p.required});
+    let old = tx.account_provider(lock.account()).await?;
+    if !tx.set_account_provider(lock, p).await? {
+        return Ok(Err(()));
+    }
+    let details = json!({"old":old.as_ref().map(show),"new":show(p)});
+    record(tx, lock, by, "account.login_provider", details).await?;
+    Ok(Ok(()))
+}
+
+/// False if the account had none.
+pub async fn remove_provider(
+    tx: &mut dyn Tx,
+    lock: &RightsLock,
+    by: &By,
+) -> Result<bool, StoreError> {
+    if !tx.delete_account_provider(lock).await? {
+        return Ok(false);
+    }
+    let details = json!({"new":null});
+    record(tx, lock, by, "account.login_provider", details).await?;
+    Ok(true)
 }
 
 /// Suspends the account, also again with another level or reason.

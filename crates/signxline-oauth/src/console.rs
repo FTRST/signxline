@@ -44,7 +44,17 @@ async fn login(
     crate::limits::check_login_page(&state, peer, now)?;
     // An invitation may belong to someone else. Keep the old session
     // until a successful sign-in replaces it.
-    let switch = state.oidc.is_some() && uri.query() == Some("switch=1");
+    let query = uri.query().unwrap_or_default().as_bytes();
+    let query: Vec<_> = url::form_urlencoded::parse(query).collect();
+    let given = |name: &str| query.iter().find(|(n, _)| n == name).map(|(_, v)| &**v);
+    let switch = state.callback_host().is_some() && given("switch") == Some("1");
+    // An invitation names the provider of its address.
+    let account = match given("account").and_then(|id| id.parse().ok()) {
+        Some(id) => crate::oidc::of_account(&state, id)
+            .await
+            .map_err(|e| server_error("store", &e))?,
+        None => None,
+    };
     let session = CookieKind::Session
         .read(&headers, state.dev_http)
         .filter(|_| !switch);
@@ -77,9 +87,17 @@ async fn login(
     let set = CookieKind::PreLogin
         .set(state.dev_http, &pre)
         .map_err(|e| server_error("cookie", &e))?;
+    let organisation = crate::oidc::offered(&state)
+        .await
+        .map_err(|e| server_error("store", &e))?;
+    let offer = match &account {
+        Some(p) => Some(crate::oidc::Offer::account(&state, p)),
+        None => crate::oidc::Offer::server(&state),
+    };
     let page = LoginPage {
         signup: state.signup.enabled,
-        oidc: state.oidc.as_deref(),
+        oidc: offer.as_ref(),
+        organisation: organisation && account.is_none(),
         key_name: "signxline",
         request_id: request.expose(),
         csrf: csrf::token(&state.keyring, pre.expose()).expose(),

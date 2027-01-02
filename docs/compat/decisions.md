@@ -3796,6 +3796,7 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   every account. It works with the authorization code flow, PKCE and a client secret.
 - **Rationale:** A provider for each account needs a way to find the account before the
   sign-in. That belongs to hosted operations (Plan 3.6).
+- **Since then:** An account can have a provider of its own beside it, see D-0318.
 
 ## D-0311: What names a person at a provider
 
@@ -3875,6 +3876,22 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   with a secret uses no PKCE, and a code leaks at another of its registered addresses,
   whoever has it can slip it into a sign-in at the application (RFC 9700 §4.5). PKCE
   prevents that and works with every key. Requiring either would shut out the SDKs.
+
+## D-0318: A login provider for an account
+
+- **Basis:** signxline's own choice, with OpenID Connect Core and RFC 9700 §4.4.
+- **Status:** Decided (#148).
+- **Decision:** The operator can give an account its own provider on the command line,
+  with the email domains it vouches for. A sign-in through it counts only for a user whose
+  address is in one of them, even if the user is linked. A domain has one provider, and
+  subdomains don't count by themselves. D-0311, D-0312 and D-0313 apply as well. Each
+  provider has its own callback address, and a sign-in ends when the provider's settings
+  change before it is done. The operator can make it the only way in for its
+  domains. People name their address to find it, and the answer depends on the domain
+  alone. Nobody in its domains can open the operator's page.
+- **Rationale:** The customer runs the provider, so it could claim any address. Only
+  the operator can check who owns a domain. The callback address of its own keeps a code of
+  one provider from reaching another. The answer doesn't tell who has a user.
 
 ## D-0350 Classes of account settings
 

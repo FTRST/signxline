@@ -260,6 +260,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "reflow_v2",
         sql: include_str!("../../migrations/sqlite/0040_reflow_v2.sql"),
     },
+    Migration {
+        version: 41,
+        name: "account_provider",
+        sql: include_str!("../../migrations/sqlite/0041_account_provider.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -5710,6 +5715,7 @@ crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);
 crate::brands::brand_tx!(SqliteTx);
 
 crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);
+crate::provider::provider_tx!(SqliteTx);
 crate::signing_groups::signing_group_tx!(SqliteTx, "", "", millis);
 
 crate::hosted::hosted_tx!(SqliteTx, SqliteRow, millis, from_millis, "");

@@ -73,6 +73,7 @@ async fn env_with_hosts(hosts: HostsConfig) -> Env {
     let state = OAuthState {
         signup: Default::default(),
         oidc: None,
+        account_oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),

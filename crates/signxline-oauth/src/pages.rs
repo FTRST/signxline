@@ -209,7 +209,9 @@ pub(crate) fn signed_out() -> Response {
 /// token, so it has no `Debug`.
 pub(crate) struct LoginPage<'a> {
     pub signup: bool,
-    pub oidc: Option<&'a crate::oidc::Oidc>,
+    pub oidc: Option<&'a crate::oidc::Offer>,
+    /// Some accounts have a login provider of their own.
+    pub organisation: bool,
     /// The integration key's name, shown to the user.
     pub key_name: &'a str,
     pub request_id: &'a str,
@@ -246,10 +248,17 @@ impl LoginPage<'_> {
             main.push_str(r#"<p><a href="/oauth/signup">Create an account</a></p>"#);
         }
         if let Some(provider) = self.oidc {
-            main.push_str(&format!(r#"<p><a class="provider" href="/oauth/oidc/start?request_id={}">Continue with {}</a></p>"#,escape(self.request_id),escape(&provider.name)));
-            if !provider.password_login() {
-                return client_page("Sign in", &main, self.redirect_uri);
-            }
+            main.push_str(&provider.link(self.request_id));
+        }
+        if self.organisation {
+            main.push_str(&format!(
+                r#"<p><a href="{}?request_id={}">Sign in with your organisation</a></p>"#,
+                crate::oidc::ORGANISATION,
+                escape(self.request_id)
+            ));
+        }
+        if self.oidc.is_some_and(|p| !p.passwords) {
+            return client_page("Sign in", &main, self.redirect_uri);
         }
         main.push_str(&format!(
             "<form method=\"post\" action=\"/oauth/login\">\n\
@@ -381,7 +390,7 @@ pub(crate) fn form_page(title: &str, main: &str, script: Option<&str>) -> Respon
     }
     page
 }
-fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
+pub(crate) fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
     let origin = form_origin(redirect_uri);
     if origin.is_none() && redirect_uri != crate::console::HOME {
         tracing::warn!(

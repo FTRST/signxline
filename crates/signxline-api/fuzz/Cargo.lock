@@ -3546,6 +3546,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signxline-connect",
  "signxline-core",
  "signxline-store",
  "thiserror",

@@ -54,6 +54,7 @@ async fn env() -> Env {
     let state = OAuthState {
         signup: Default::default(),
         oidc: None,
+        account_oidc: None,
         token_keys: TokenKeys::new(store.clone(), keyring.clone(), clock.clone()),
         store,
         keyring,

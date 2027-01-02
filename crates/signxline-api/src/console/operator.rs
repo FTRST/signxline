@@ -200,6 +200,18 @@ async fn answer(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::UserAuthenticationFailed)?;
+    // Whoever runs a customer's provider could sign in as this user.
+    if tx
+        .provider_of(&user.email)
+        .await
+        .map_err(store_error)?
+        .is_some()
+    {
+        return Err(Refusal::Named(
+            ApiError::UserLacksPermissions,
+            "organisation",
+        ));
+    }
     // The login asks for the code of everybody who has one. Who signs in
     // elsewhere has the provider's second factor.
     if user.password_hash.is_some() && tx.get_totp(user.id).await.map_err(store_error)?.is_none() {

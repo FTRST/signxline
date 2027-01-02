@@ -15,6 +15,7 @@ const emit = defineEmits<{ lost: []; close: [] }>();
 const reasons: Record<string, string> = {
   limit: "A limit is a whole number from 0 to 4294967295.",
   reason: "Give a reason of up to 500 characters, on one line.",
+  organisation: "Your address belongs to an account with a login provider of its own. This page needs another user.",
   second_factor: "This page needs a second factor. Ask whoever runs the server to turn it on with “signxline user totp enable”, then sign in again.",
 };
 const names: Record<string, string> = {

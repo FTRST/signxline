@@ -543,3 +543,84 @@ pub async fn hosted_calls_race(store: Arc<dyn Store>) {
         )
     );
 }
+
+pub async fn account_providers(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let a = team(&store, "A").await;
+    let b = team(&store, "B").await;
+    let at = OffsetDateTime::UNIX_EPOCH;
+    let domain = crate::email_domain(&a.sender.email);
+    let mut p = crate::AccountProvider {
+        account: a.account.id,
+        name: "Acme".into(),
+        issuer: "https://login.acme.test/".into(),
+        client_id: "signxline".into(),
+        client_secret: signxline_core::SealedSecret {
+            kek_id: "k".into(),
+            sealed: vec![1, 2],
+        },
+        secret_in_body: true,
+        required: true,
+        domains: vec!["acme.test".into(), domain.clone()],
+        revision: uuid::Uuid::new_v4(),
+    };
+    let mut tx = store.begin().await.unwrap();
+    assert!(!tx.has_providers().await.unwrap());
+    let lock = tx.change_rights(a.account.id).await.unwrap();
+    assert!(tx.set_account_provider(&lock, &p).await.unwrap());
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.has_providers().await.unwrap());
+    p.domains.sort();
+    for email in ["X@ACME.test", a.sender.email.as_str()] {
+        assert_eq!(tx.provider_of(email).await.unwrap(), Some(p.clone()));
+    }
+    for email in ["x@sub.acme.test", "x@acme.test.example", "acme.test", ""] {
+        assert_eq!(tx.provider_of(email).await.unwrap(), None, "{email}");
+    }
+    let users = tx.provider_users(a.account.id).await.unwrap();
+    assert!(users.contains(&a.sender.id));
+    assert!(tx.provider_users(b.account.id).await.unwrap().is_empty());
+    // A domain has one provider.
+    let lock = tx.change_rights(b.account.id).await.unwrap();
+    let other = crate::AccountProvider {
+        account: b.account.id,
+        domains: vec!["b.test".into(), "acme.test".into()],
+        ..p.clone()
+    };
+    assert!(!tx.set_account_provider(&lock, &other).await.unwrap());
+    tx.rollback().await.unwrap();
+
+    // Setting it again drops the domains that aren't named any more.
+    let mut tx = store.begin().await.unwrap();
+    let lock = tx.change_rights(a.account.id).await.unwrap();
+    p.domains = vec!["new.test".into()];
+    p.revision = uuid::Uuid::new_v4();
+    p.required = false;
+    p.secret_in_body = false;
+    assert!(tx.set_account_provider(&lock, &p).await.unwrap());
+    assert_eq!(tx.provider_of("x@acme.test").await.unwrap(), None);
+    let found = tx.account_provider(a.account.id).await.unwrap();
+    assert_eq!(found, Some(p));
+
+    // An attempt belongs to the revision that was asked.
+    let [state, request, pre] = [[1; 32], [2; 32], [3; 32]];
+    let until = at + time::Duration::minutes(1);
+    let [one, two] = [(); 2].map(|_| Some(uuid::Uuid::new_v4()));
+    for (stored, others) in [(None, [one, two]), (one, [None, two])] {
+        tx.put_oidc_attempt(state, request, pre, stored, until)
+            .await
+            .unwrap();
+        let matches = tx.oidc_attempt_matches(state, request, pre, stored).await;
+        assert!(matches.unwrap());
+        for other in others {
+            let matches = tx.oidc_attempt_matches(state, request, pre, other).await;
+            assert!(!matches.unwrap());
+        }
+    }
+    assert!(tx.delete_account_provider(&lock).await.unwrap());
+    assert!(!tx.delete_account_provider(&lock).await.unwrap());
+    assert_eq!(tx.provider_of("x@new.test").await.unwrap(), None);
+    tx.commit().await.unwrap();
+}

@@ -58,6 +58,8 @@ impl Default for LimitsConfig {
 pub struct OAuthState {
     pub signup: crate::signup::Config,
     pub oidc: Option<Arc<crate::oidc::Oidc>>,
+    /// For the providers of accounts. None without a public address.
+    pub account_oidc: Option<crate::oidc::AccountProviders>,
     pub store: Arc<dyn Store>,
     pub keyring: KeyRing,
     pub token_keys: TokenKeys,
@@ -77,6 +79,11 @@ pub struct OAuthState {
 }
 
 impl OAuthState {
+    /// The address whose host the providers know.
+    pub(crate) fn callback_host(&self) -> Option<&url::Url> {
+        let accounts = self.account_oidc.as_ref().map(|a| a.oauth_url());
+        self.oidc.as_ref().map(|o| &o.callback).or(accounts)
+    }
     /// The access tokens' `iss`: `https://` and the first OAuth host (spec
     /// §7.6). `https://` also in `dev` mode: the issuer names the server, not
     /// the transport of one request, so a token's `iss` does not change when

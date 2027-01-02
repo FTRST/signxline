@@ -9,7 +9,8 @@ organisation. The provider has to speak OpenID Connect and must
 
 The tests use [zeroauthy](https://github.com/occupysaas/zeroauthy) 1.0.0.
 
-One provider serves the whole server. Applications don't notice: they get the same
+One provider serves the whole server. An account can also have
+[a provider of its own](#a-provider-for-one-account). Applications don't notice: they get the same
 codes, tokens and consent page as before.
 
 ## Set it up
@@ -123,3 +124,50 @@ still have an old link, so use `user identity link` for them.
 A permission isn't tied to an issuer. One that hasn't been used yet also works with the new
 provider. If you don't want that, run `user identity unlink` for these users before the
 change.
+
+## A provider for one account
+
+On a server with several customers, each account can have its own provider, for the
+people with an address in certain domains. It works with or without a provider for the
+whole server. `oauth_url` must be set.
+
+**Check first that the domains belong to the customer.** Whoever runs the provider can
+sign in as everybody with an address there. Never enter a domain where anybody can get
+an address, such as a mail service's.
+
+1. Look up the account's ID. The callback address at the provider is
+   `<oauth_url>/oauth/oidc/callback/<account ID>`.
+2. Enter the provider. The client secret is read from standard input and stored
+   encrypted:
+
+   ```sh
+   signxline account login-provider set --account "$account" \
+     --name "Acme Login" --issuer https://login.acme.example/ \
+     --client-id signxline --client-secret-stdin \
+     --domain acme.example --domain acme.test < secret.txt
+   ```
+
+3. Allow the people who already have a user:
+   `signxline user identity allow --account "$account" --all`. This allows active users
+   in these domains without a link to this provider. `--account` also works with
+   `user identity link` and `unlink`.
+
+No restart is needed. The sign-in page then has the link "Sign in with your
+organisation". It asks for the email address and leads to the provider of its domain.
+An invitation names the provider itself.
+
+The provider counts for users with an address in its domains only, also for those who are
+linked. Subdomains don't count by themselves. A domain can have one provider.
+
+With `--required`, these addresses can't use a password, the server's provider or open
+sign-up. Sessions that have begun go on. Without it, people can choose.
+
+`set` replaces everything. Leave out `--client-secret-stdin` to keep the stored secret for
+the same issuer and client ID. `show` prints all but the secret, `remove` takes the
+provider away. Changes are in the account's audit log.
+
+signxline calls providers of accounts at public addresses only, unless
+`connect.allow_private_targets` is on. Their certificates must be valid for the system.
+
+People who may open the [operator's page](hosting.md#the-operators-page) need an address
+outside these domains.

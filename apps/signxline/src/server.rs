@@ -180,6 +180,7 @@ fn oauth_state_with(app: &App, oidc: Option<signxline_oauth::oidc::Oidc>) -> OAu
     OAuthState {
         signup: app.config.signup.clone(),
         oidc: oidc.map(Arc::new),
+        account_oidc: crate::config::account_providers(&app.config),
         store: app.store.clone(),
         keyring: app.keys.clone(),
         token_keys: TokenKeys::new(app.store.clone(), app.keys.clone(), clock.clone()),

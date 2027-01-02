@@ -14,8 +14,15 @@ pub(super) async fn callback(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Result<Response, PageError> {
+    let (req, _) = req.into_parts();
     let deadline = Instant::now() + std::time::Duration::from_secs(20);
-    let b = Browser::read(&state, peer, &req, Kind::OidcCallback)?;
+    // Each provider has a callback address of its own.
+    let account = req
+        .uri
+        .path()
+        .strip_prefix(PATHS[1])
+        .and_then(|rest| rest.strip_prefix('/'));
+    let b = Browser::read(&state, peer, &req, Kind::OidcCallback, account).await?;
     // The time limit ends with the provider's part. What follows changes the
     // database, and its outcome must reach the browser.
     let (claims, until) = match timeout_at(deadline, ask(&state, &b, deadline)).await {
@@ -36,7 +43,7 @@ pub(super) async fn callback(
         .await;
     }
     let old = CookieKind::Session
-        .read(req.headers(), state.dev_http)
+        .read(&req.headers, state.dev_http)
         .map(|v| random::hash(v.expose()));
     let session_id = random::token();
     let set = CookieKind::Session
@@ -77,7 +84,7 @@ async fn ask(state: &OAuthState, b: &Browser, deadline: Instant) -> Result<Answe
     let mut tx = state.store.begin().await.map_err(db)?;
     let (until, force) = b.pending(&mut *tx, state.clock.now()).await?;
     if !tx
-        .oidc_attempt_matches(hash, b.hash, b.binding)
+        .oidc_attempt_matches(hash, b.hash, b.binding, b.revision())
         .await
         .map_err(db)?
     {
@@ -171,31 +178,30 @@ async fn finish(
             None
         };
         let mut tx = state.store.begin().await.map_err(db)?;
-        let (user_id, expiry) =
-            match find_user(&mut *tx, &b.client.config.issuer, c, invite, &*state.clock)
-                .await
-                .map_err(db)?
-            {
-                Found::User(id, expiry) => (id, expiry),
-                Found::Conflict if attempt == 0 => {
-                    tx.rollback().await.map_err(db)?;
-                    continue;
-                }
-                other => {
-                    let kind = if let Found::Denied(reason) = other {
-                        reason
-                    } else {
-                        "conflict"
-                    };
-                    tracing::info!(kind, "OIDC login refused");
-                    tx.rollback().await.map_err(db)?;
-                    return Err(if kind == "suspended" {
-                        PageError::AccountUnavailable
-                    } else {
-                        PageError::NoIdentity
-                    });
-                }
-            };
+        let (user_id, expiry) = match find_user(&mut *tx, b, c, invite, &*state.clock)
+            .await
+            .map_err(db)?
+        {
+            Found::User(id, expiry) => (id, expiry),
+            Found::Conflict if attempt == 0 => {
+                tx.rollback().await.map_err(db)?;
+                continue;
+            }
+            other => {
+                let kind = if let Found::Denied(reason) = other {
+                    reason
+                } else {
+                    "conflict"
+                };
+                tracing::info!(kind, "OIDC login refused");
+                tx.rollback().await.map_err(db)?;
+                return Err(if kind == "suspended" {
+                    PageError::AccountUnavailable
+                } else {
+                    PageError::NoIdentity
+                });
+            }
+        };
         let now = state.clock.now();
         let session = LoginSession {
             session_hash,
@@ -226,28 +232,26 @@ async fn finish(
 
 async fn find_user(
     tx: &mut dyn Tx,
-    issuer: &str,
+    b: &Browser,
     c: &Claims,
     invite: Option<Invitation>,
     clock: &dyn crate::Clock,
 ) -> Result<Found, StoreError> {
+    let issuer = b.client.config.issuer.as_str();
     // At READ COMMITTED the statement after the lock sees a winning unlink.
     if let Some(link) = tx.identity(issuer, &c.subject).await? {
         tx.lock_seed_user(link.user_id).await?;
         if tx.identity(issuer, &c.subject).await?.as_ref() != Some(&link) {
             return Ok(Found::Denied("unlinked"));
         }
-        return Ok(
-            if tx
-                .get_user(link.user_id)
-                .await?
-                .is_some_and(|u| u.status == UserStatus::Active)
-            {
-                Found::User(link.user_id, None)
-            } else {
-                Found::Denied("inactive")
-            },
-        );
+        let user = tx.get_user(link.user_id).await?;
+        let Some(user) = user.filter(|u| u.status == UserStatus::Active) else {
+            return Ok(Found::Denied("inactive"));
+        };
+        if !account::vouches(tx, b.account.as_ref(), &user.email).await? {
+            return Ok(Found::Denied("domain"));
+        }
+        return Ok(Found::User(user.id, None));
     }
     let Some(email) = address(c) else {
         return Ok(Found::Denied("address"));
@@ -263,6 +267,10 @@ async fn find_user(
         };
         if user.status != UserStatus::Active {
             return Ok(Found::Denied("inactive"));
+        }
+        // The stored address counts: the database may compare others as equal.
+        if !account::vouches(tx, b.account.as_ref(), &user.email).await? {
+            return Ok(Found::Denied("domain"));
         }
         if let Some(link) = tx
             .identities_of(user.id)
@@ -295,6 +303,9 @@ async fn find_user(
         let Some(i) = tx.use_invitation(&lock, hash, clock.now()).await? else {
             return Ok(Found::Conflict);
         };
+        if !account::vouches(tx, b.account.as_ref(), &i.email).await? {
+            return Ok(Found::Denied("domain"));
+        }
         let at = clock.now();
         if i.expires <= at || tx.invitation_for(email, at).await? != invite {
             return Ok(Found::Conflict);

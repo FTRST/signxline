@@ -231,6 +231,8 @@ pub enum SecretPurpose {
     SealAuthority,
     /// The PKCS#8 of an account's seal key; the owner is the key's ID.
     SealKey,
+    /// The client secret at an account's login provider; the owner is the account's ID.
+    LoginProvider,
 }
 
 impl SecretPurpose {
@@ -245,6 +247,7 @@ impl SecretPurpose {
             SecretPurpose::ConnectHmac => "connect-hmac",
             SecretPurpose::SealAuthority => "seal-authority",
             SecretPurpose::SealKey => "seal-key",
+            SecretPurpose::LoginProvider => "login-provider",
         }
     }
 }

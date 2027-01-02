@@ -131,6 +131,16 @@ pub(crate) async fn login(
             .check(kind, &bucket, per_minute, now)
             .map_err(limited)?;
     }
+    // Whether the address has a user makes no difference here.
+    if let Some(email) = email {
+        let found = required(&state, email)
+            .await
+            .map_err(|e| server_error("store", &e))?;
+        if let Some(p) = found {
+            tracing::info!(reason = "organisation", "sign-in refused");
+            return Ok(crate::oidc::page(&state, &p, request_id, &redirect_uri));
+        }
+    }
     let password = match param(&params, "password") {
         Param::One(password) => Some(password),
         _ => None,
@@ -140,9 +150,13 @@ pub(crate) async fn login(
         let csrf = csrf::token(&state.keyring, pre.expose());
         // The email may be shown again, escaped; the password never.
         let shown = email.filter(|e| e.len() <= MAX_EMAIL_LEN).unwrap_or("");
+        let organisation = crate::oidc::offered(&state)
+            .await
+            .map_err(|e| server_error("store", &e))?;
         return Ok(LoginPage {
             signup: state.signup.enabled,
-            oidc: state.oidc.as_deref(),
+            oidc: crate::oidc::Offer::server(&state).as_ref(),
+            organisation,
             key_name: &key_name,
             request_id,
             csrf: csrf.expose(),
@@ -197,6 +211,14 @@ pub(crate) async fn login(
     }
     let next = continue_request(&state, request_id, &session_id).await;
     Ok(set_cookies_first(cookies, next))
+}
+
+async fn required(
+    state: &OAuthState,
+    email: &str,
+) -> Result<Option<signxline_store::AccountProvider>, StoreError> {
+    let mut tx = state.store.begin_read().await?;
+    crate::oidc::required_for(&mut *tx, email).await
 }
 
 /// Logs a refusal by its kind only, and returns it.
@@ -288,7 +310,8 @@ pub(crate) async fn read_request(
 /// the pre-login cookie `pre` to it, and deletes the session `old`, if
 /// given. Whether the session's user has TOTP, read in the same
 /// transaction (as `continue_request` reads it); `None`, with nothing
-/// written, when the request is no longer bound to `pre`.
+/// written, when the request is no longer bound to `pre` or the user may
+/// not use a password any more.
 async fn start_session(
     state: &crate::OAuthState,
     session: &LoginSession,
@@ -297,6 +320,15 @@ async fn start_session(
     old: Option<[u8; 32]>,
 ) -> Result<Option<bool>, StoreError> {
     let mut tx = state.store.begin().await?;
+    // The check of the password took a while, and was for the address as typed.
+    if let Some(user) = tx.get_user(session.user_id).await?
+        && crate::oidc::required_for(&mut *tx, &user.email)
+            .await?
+            .is_some()
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     let started = begin_session(&mut *tx, state, session, id_hash, pre, old).await?;
     if started.is_some() {
         tx.commit().await?;

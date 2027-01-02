@@ -9527,13 +9527,15 @@ async fn one_shot_identity_rows(store: Arc<dyn Store>) {
     tx.permit_identity(u.id, t).await.unwrap();
     assert!(!tx.take_identity_permit(u.id, t).await.unwrap());
     tx.permit_identity(u.id, plus(t, 1)).await.unwrap();
-    tx.put_oidc_attempt(old, request, pre, t).await.unwrap();
-    assert_eq!(tx.take_oidc_attempt(old, pre, t).await.unwrap(), None);
-    assert_eq!(tx.delete_expired_oauth(t).await.unwrap(), 1);
-    tx.put_oidc_attempt(old, request, pre, plus(t, 1))
+    tx.put_oidc_attempt(old, request, pre, None, t)
         .await
         .unwrap();
-    tx.put_oidc_attempt(state, request, pre, plus(t, 1))
+    assert_eq!(tx.take_oidc_attempt(old, pre, t).await.unwrap(), None);
+    assert_eq!(tx.delete_expired_oauth(t).await.unwrap(), 1);
+    tx.put_oidc_attempt(old, request, pre, None, plus(t, 1))
+        .await
+        .unwrap();
+    tx.put_oidc_attempt(state, request, pre, None, plus(t, 1))
         .await
         .unwrap();
     assert_eq!(tx.take_oidc_attempt(old, pre, t).await.unwrap(), None);

@@ -22,6 +22,8 @@ pub enum OidcError {
     IdToken(&'static str),
     #[error("deadline")]
     Late,
+    #[error("client secret")]
+    Secret,
 }
 pub struct Ask<'a> {
     pub state: &'a str,
@@ -163,10 +165,13 @@ pub(super) fn direct(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder 
 }
 impl Client {
     pub fn new(config: Arc<Oidc>, clock: Arc<dyn Clock>) -> Result<Self, OidcError> {
-        let http = direct(reqwest::Client::builder())
-            .tls_certs_merge(config.ca.clone())
-            .build()
-            .map_err(|_| OidcError::Metadata)?;
+        let mut http = direct(reqwest::Client::builder()).tls_certs_merge(config.ca.clone());
+        if let Some(private) = config.guard {
+            http = http
+                .dns_resolver(signxline_connect::client::guarded_resolver(private))
+                .pool_max_idle_per_host(0);
+        }
+        let http = http.build().map_err(|_| OidcError::Metadata)?;
         Ok(Self {
             config,
             clock,
@@ -180,6 +185,11 @@ impl Client {
     async fn read(&self, builder: RequestBuilder, error: OidcError) -> Result<Vec<u8>, OidcError> {
         timeout(std::time::Duration::from_secs(10), async {
             let request = builder.build().map_err(|_| error)?;
+            // The resolver never sees a host that is an address.
+            if let Some(private) = self.config.guard {
+                signxline_connect::guard::check_url(request.url().as_str(), private)
+                    .map_err(|_| error)?;
+            }
             #[cfg(any(test, all(feature = "oidc-testing", debug_assertions)))]
             if let Some(p) = &self.provider {
                 return bounded(p.respond(request).await, error).await;

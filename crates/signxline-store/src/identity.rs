@@ -51,17 +51,20 @@ pub trait IdentityTx: Send {
         state: [u8; 32],
         request: [u8; 32],
         pre: [u8; 32],
+        provider: Option<uuid::Uuid>,
     ) -> Result<bool, StoreError>;
     async fn console_expiry(
         &mut self,
         request: [u8; 32],
         pre: [u8; 32],
     ) -> Result<Option<OffsetDateTime>, StoreError>;
+    /// `provider` is the revision of the account's provider that is asked.
     async fn put_oidc_attempt(
         &mut self,
         state: [u8; 32],
         request: [u8; 32],
         pre: [u8; 32],
+        provider: Option<uuid::Uuid>,
         until: OffsetDateTime,
     ) -> Result<(), StoreError>;
     async fn take_oidc_attempt(
@@ -214,14 +217,17 @@ macro_rules! identity_tx {
                 state: [u8; 32],
                 request: [u8; 32],
                 pre: [u8; 32],
+                provider: Option<uuid::Uuid>,
             ) -> Result<bool, StoreError> {
                 Ok(sqlx::query(
                     "SELECT 1 FROM oidc_attempt
-                     WHERE state_hash=$1 AND request_hash=$2 AND pre_hash=$3",
+                     WHERE state_hash=$1 AND request_hash=$2 AND pre_hash=$3
+                       AND provider_revision IS NOT DISTINCT FROM $4",
                 )
                 .bind(state.to_vec())
                 .bind(request.to_vec())
                 .bind(pre.to_vec())
+                .bind(provider.map(|r| r.to_string()))
                 .fetch_optional(&mut *self.tx)
                 .await?
                 .is_some())
@@ -247,18 +253,20 @@ macro_rules! identity_tx {
                 state: [u8; 32],
                 request: [u8; 32],
                 pre: [u8; 32],
+                provider: Option<uuid::Uuid>,
                 until: OffsetDateTime,
             ) -> Result<(), StoreError> {
                 sqlx::query(
-                    "INSERT INTO oidc_attempt(state_hash,request_hash,pre_hash,expires_at)
-                     VALUES ($1,$2,$3,$4) ON CONFLICT(request_hash) DO UPDATE SET
+                    "INSERT INTO oidc_attempt(state_hash,request_hash,pre_hash,expires_at,provider_revision)
+                     VALUES ($1,$2,$3,$4,$5) ON CONFLICT(request_hash) DO UPDATE SET
                      state_hash=excluded.state_hash, pre_hash=excluded.pre_hash,
-                     expires_at=excluded.expires_at",
+                     expires_at=excluded.expires_at, provider_revision=excluded.provider_revision",
                 )
                 .bind(state.to_vec())
                 .bind(request.to_vec())
                 .bind(pre.to_vec())
                 .bind(($time)(until))
+                .bind(provider.map(|r| r.to_string()))
                 .execute(&mut *self.tx)
                 .await?;
                 Ok(())

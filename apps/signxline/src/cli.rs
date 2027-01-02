@@ -163,7 +163,53 @@ pub enum QuotaCommand {
     },
 }
 #[derive(Subcommand, Debug)]
+pub enum ProviderCommand {
+    /// Lets the people of these domains sign in with a provider of their own.
+    /// Be sure that the domains are the customer's: whoever runs the provider
+    /// can sign in as everybody with such an address. Replaces an older one.
+    Set {
+        #[arg(long)]
+        account: AccountId,
+        /// Shown on the button.
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        client_id: String,
+        /// Reads the client secret from standard input. Left out, the one
+        /// that is stored for this issuer and client ID stays.
+        #[arg(long)]
+        client_secret_stdin: bool,
+        #[arg(long, default_value = "basic", value_parser = ["basic", "post"])]
+        client_auth: String,
+        /// Repeat for more. Subdomains don't count.
+        #[arg(long, required = true)]
+        domain: Vec<String>,
+        /// Refuses passwords and the server's provider for these addresses.
+        #[arg(long)]
+        required: bool,
+        #[arg(skip)]
+        secret: Option<signxline_core::Secret>,
+    },
+    /// Prints it without the secret.
+    Show {
+        #[arg(long)]
+        account: AccountId,
+    },
+    Remove {
+        #[arg(long)]
+        account: AccountId,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum AccountCommand {
+    /// A login provider for the account's own people.
+    LoginProvider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
     Suspend {
         #[arg(long)]
         account: AccountId,
@@ -215,6 +261,9 @@ pub enum IdentityCommand {
         user: UserId,
         #[arg(long)]
         subject: String,
+        /// For the login provider of this account, not the server's.
+        #[arg(long)]
+        account: Option<AccountId>,
     },
     /// Vouch for the current addresses of the selected users.
     Allow {
@@ -224,11 +273,17 @@ pub enum IdentityCommand {
         all: bool,
         #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
+        /// For the login provider of this account, not the server's.
+        #[arg(long)]
+        account: Option<AccountId>,
     },
     /// Remove the configured issuer's link, revoke permission and end all login sessions.
     Unlink {
         #[arg(long)]
         user: UserId,
+        /// For the login provider of this account, not the server's.
+        #[arg(long)]
+        account: Option<AccountId>,
     },
 }
 
@@ -652,6 +707,23 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .map_err(Failure::other)
             }
             Command::Account {
+                command: AccountCommand::LoginProvider { mut command },
+            } => {
+                if let ProviderCommand::Set {
+                    client_secret_stdin: true,
+                    secret,
+                    ..
+                } = &mut command
+                {
+                    *secret = Some(read_password().map_err(Failure::other)?);
+                }
+                let output = crate::admin::account_provider(&app, command)
+                    .await
+                    .map_err(Failure::other)?;
+                print!("{output}");
+                Ok(())
+            }
+            Command::Account {
                 command: AccountCommand::Resume { account },
             } => crate::admin::suspension(&app, account, None)
                 .await
@@ -1067,10 +1139,10 @@ fn read_password() -> Result<signxline_core::Secret, String> {
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
-        .map_err(|e| format!("cannot read the password from standard input: {e}"))?;
+        .map_err(|e| format!("cannot read standard input: {e}"))?;
     let password = line.trim_end_matches(['\n', '\r']);
     if password.is_empty() {
-        return Err("the password on standard input is empty".into());
+        return Err("standard input is empty".into());
     }
     Ok(signxline_core::Secret(password.to_owned()))
 }

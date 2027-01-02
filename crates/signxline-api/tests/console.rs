@@ -476,6 +476,7 @@ fn hooked_login(e: &common::Env) -> Router {
     signxline_oauth::console::login_router(std::sync::Arc::new(OAuthState {
         signup: Default::default(),
         oidc: None,
+        account_oidc: None,
         token_keys: TokenKeys::new(store.clone(), e.ring.clone(), e.clock.clone()),
         store,
         keyring: e.ring.clone(),
@@ -8004,6 +8005,35 @@ async fn console_operator() {
         send(&app, accounts, &c, None, Some(&forged)).await.status(),
         403
     );
+
+    // Nor is a login that a customer controls.
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.b.id).await.unwrap();
+    let provider = signxline_store::AccountProvider {
+        account: e.b.id,
+        name: "Acme".into(),
+        issuer: "https://login.example.test".into(),
+        client_id: "signxline".into(),
+        client_secret: signxline_core::SealedSecret {
+            kek_id: "k".into(),
+            sealed: vec![1],
+        },
+        secret_in_body: false,
+        required: false,
+        domains: vec![signxline_store::email_domain(&e.sender_a.email)],
+        revision: uuid::Uuid::new_v4(),
+    };
+    assert!(tx.set_account_provider(&lock, &provider).await.unwrap());
+    tx.commit().await.unwrap();
+    let r = read(accounts).await;
+    assert_eq!(r.status(), 403);
+    let text = to_bytes(r.into_body(), 4096).await.unwrap();
+    let text: Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(text["reason"], "organisation");
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.b.id).await.unwrap();
+    assert!(tx.delete_account_provider(&lock).await.unwrap());
+    tx.commit().await.unwrap();
 
     // A password alone isn't enough. The page says why.
     let mut tx = e.store.begin().await.unwrap();
