@@ -1,16 +1,27 @@
 # Formula fields (`formulaTabs`), issue #127: design
 
-Status: draft of 2027-01-01. The choices in §§3–9 are the builder's; the
-maintainer hasn't seen them. The claim on #127 is confirmed (`claimed`
-label). §12 lists what the maintainer should look at first.
+Status: agreed, 2027-01-02. The maintainer answered the four questions of
+the first draft and raised one more point (F8) on 2027-01-02 08:15 UTC;
+§12 records the answers, and each is written into the section it changes.
+The choices still marked (D) are the builder's and are recorded as
+decisions. The claim on #127 is confirmed (`claimed` label).
 
-Sources: main at 4690f67f; the pinned swagger (`formulaTab` definition); the
+Sources: main at 4e7477c2; the pinned swagger (`formulaTab` definition); the
 developer guide pages *Calculated fields*, *Number fields* ("Use
 numericalTab values in calculations") and *Requesting payment with tabs*;
 the support pages *Calculated Fields*, *Mathematical Operations in
 Formulas* and *Floor and If Functions* (read without a login); DocuSign's
 example 038 (`responsiveSigning.js` and `demo_documents/order_form.html` of
-code-examples-node at the pinned commit 079c5eb2).
+code-examples-node at the pinned commit 079c5eb2); for anchors in HTML
+sources (§5.1), read on 2027-01-02: the how-to *How to create a signable
+HTML document* (`how-to/creating-signable-html`), whose request places the
+three formula tabs of the order form by `anchorString` (`/l1e/`, `/l2e/`,
+`/l3t/`) on a document given as `htmlDefinition.source`; the concept page
+*Responsive signing* ("Anchor tabs in the converted document will be
+preserved in the resulting HTML, anchored to their associated elements");
+and *Auto-Place (Anchor Tagging) Tabs* and the tabs reference ("Docusign
+does not remove or replace the text in the anchorString property. You can
+hide codified anchors by using the same font color as the background").
 
 ## 1. Purpose
 
@@ -146,17 +157,21 @@ other recipients' fields.
   31 January + 1 month = 28 or 29 February). `DateDiff(d1, d2)` is d1 − d2
   in days (guide). `Day(d)` is the day of the month, `Days(d)` the number
   of days in that month (guide).
-- **An empty number counts as 0** (D), so a total shows the lines filled
-  so far. **An empty date makes the formula empty** (D): there is no
-  sensible zero date.
+- **An empty number counts as 0** (agreed), so a total shows the lines
+  filled so far. **An empty date makes the formula empty** (agreed): there
+  is no sensible zero date. A required formula that is empty stops the
+  finish (agreed).
 - **Division by zero** makes the formula empty (D), and the page says why
   beside the field.
 
 ### 3.5 Rounding and how the value is written
 
 - `roundDecimalPlaces`: 0 to 2 accepted (the SOAP guide names 0 and 2;
-  1 is ours). Anything else is refused by name. When absent: 2 (D; the
-  docs give no default).
+  1 is ours). Anything else is refused by name. When absent: **2 places
+  for a formula over numbers, 0 for a formula over dates** (maintainer,
+  2027-01-02: with 2 everywhere, `DateDiff` would print `30.00` days). The
+  kind of a formula is already known from §3.2; a formula whose result is
+  a date ignores the places, as a date has none.
 - Rounding is half away from zero, as `numerical::render` already rounds.
   `Floor` rounds down before it (support page: 1.5 + 1.25 gives 2 with
   Floor, 3 without, at 0 places).
@@ -222,24 +237,41 @@ envelope is complete: at send, at template save, and at a tab change of a
 sent envelope (the whole envelope is read then anyway). A draft may hold
 a formula whose label names nothing yet; sending it is refused.
 
-### 5.1 HTML sources (example 38)
+### 5.1 HTML sources: anchors (example 38)
 
 Example 38 places its three formula tabs with `anchorString` (`/l1e/`,
-`/l2e/`, `/l3t/`) written in the HTML source in white text. D-0246 refuses
-a request tab on an HTML document unless a `{{"tabLabel": …}}` marker
-places it: anchors don't work in HTML sources today. So example 38 can't
-pass by formulas alone. Options:
+`/l2e/`, `/l3t/`) written in the HTML source in white text, and the public
+how-to *How to create a signable HTML document* sends the same request on
+an `htmlDefinition.source` document, so anchors in HTML sources are
+documented, not only seen in an example (CLEAN_ROOM.md). D-0246 refuses a
+request tab on an HTML document unless a `{{"tabLabel": …}}` marker places
+it. #127 adds anchors in HTML sources (maintainer, 2027-01-02; #189 is
+merged):
 
-1. **Anchors in HTML sources (recommended).** The reader finds the anchor
-   text in the source's text runs, removes it, and puts the field's spot
-   there, as a marker's spot; offsets are ignored (the layout places the
-   spot, as for markers). Removing the text means its colour doesn't
-   matter. It changes D-0246 and the reader #116 is changing (PR #189).
-2. **Leave D-0246 as is** and name example 38 "not offered" for anchors in
-   HTML instead of for formulas. The issue's "done when" would not be met.
+- **Where the field goes.** The reader (the one PR #189 extended) searches
+  the source's text runs for each anchor tab's `anchorString`, and the
+  field's spot goes at the start of each match, as a marker's spot goes
+  where the marker was. Offsets (`anchorXOffset`, `anchorYOffset`,
+  `anchorUnits`) are ignored: the layout places the spot, as for markers.
+- **Which text is removed.** Only text that the source makes invisible:
+  an anchor match whose colour in effect (inline `color` or `<font
+  color>`, inherited) equals the background in effect (white when none is
+  set) is removed with the field in its place. We ignore `color` when
+  drawing today, so that text would otherwise print in black. Any other
+  anchor text stays, and the field goes at its start: an anchor can be real
+  wording, such as `Signature:`, and removing it would change the contract.
+  White text that no tab names as an anchor stays as it is today.
+- **Matching** follows the rules we have for PDFs (D-0140 and the ones
+  after it): `anchorCaseSensitive`, `anchorMatchWholeWord`, every match
+  gets a field, `anchorIgnoreIfNotPresent` decides whether a missing anchor
+  is refused by name, and the same limits on matches.
+- A tab with both a marker and an anchor is placed by the marker alone,
+  as today's marker rule says, and its anchor is ignored (D).
+- The whole envelope's tabs are searched in every HTML document, as for
+  PDFs ("all documents in the envelope are searched").
 
-This needs the maintainer's word (§12, question 1), and the work starts
-after PR #189 merges.
+D-0246 is amended. Conformance entry of example 38 stays "not offered"
+until both this and the formulas are built; the pull request removes it.
 
 ## 6. The signing page
 
@@ -279,6 +311,15 @@ a correction, a template applied with values, and envelope send (sender
 values of inputs). A formula tab's stored value is therefore always the
 one its inputs give. An envelope that completes has its final values
 before it is sealed.
+
+**A formula of a recipient who has already finished** can change when a
+later recipient fills an input. The public pages we read (the guide
+*Calculated fields*, the support pages on formulas, the tabs reference)
+say nothing about it. So we allow it, as the maintainer suggested: other
+people's fields also fill in after someone signs. The envelope's history
+then gets one event per such change, `formula_changed_after_finish`, naming
+the formula field (its `tabId` and `tabLabel`) and its recipient, without
+the old or the new value. It is a decision of its own (D-0279).
 
 ## 8. Security
 
@@ -321,8 +362,16 @@ before it is sealed.
   type, cycle, payment, bounds); GET tabs and `form_data` return the value;
   templates carry formulas; Connect payload has the value.
 - Signing: a finish writes the value; a second recipient's finish updates a
-  formula of the first; the page's value is ignored (a test posts a wrong
-  one); a reference on a hidden document is refused; both databases.
+  formula of the first, and the history names that field without a value;
+  the page's value is ignored (a test posts a wrong one); a reference on a
+  hidden document is refused; both databases.
+- Anchors in HTML: a white anchor is removed and the field is at its
+  place; a black anchor (`Signature:`) stays and the field is at its
+  start; white text no tab names stays; case and whole-word matching, two
+  matches give two fields, a missing anchor refused unless
+  `anchorIgnoreIfNotPresent`; a tab with marker and anchor placed once.
+- Rounding: a `DateDiff` formula without `roundDecimalPlaces` shows `30`,
+  a sum without it shows `12.50`.
 - PDF: the sealed PDF draws the value (text extraction).
 - Conformance: example 38 in four languages; the "not offered" entry is
   removed.
@@ -330,34 +379,38 @@ before it is sealed.
 
 ## 11. Decisions
 
-IDs are not yet assigned: #127 is not a roadmap item and owns no block
-(§12, question 4). Provisional names:
+#127 uses the block D-0270 to D-0279, which no plan owns (maintainer,
+2027-01-02). The pull request adds a line about it under "Decision IDs" in
+`docs/paths/README.md`.
 
-| # | Decision |
+| ID | Decision |
 |---|---|
-| F1 | Grammar of §3.1: brackets only, one comparison giving 1/0, function names in any case |
-| F2 | Types of §3.2, no mixing of number and date references |
-| F3 | Inputs: number, numerical, date, date signed, formula; one field per label |
-| F4 | 128-bit decimal, 18 places, ±10^15, half away from zero |
-| F5 | Empty number = 0; empty date, division by zero → empty; required blocks finish |
-| F6 | `roundDecimalPlaces` 0–2, default 2; plain stored value; numerical format for display |
-| F7 | Bounds of §3.6; cycles refused |
-| F8 | Server works formulas out in every writing transaction that changes an input, for every recipient |
-| F9 | Page gets a tree and constants only for fields it could see; references to hidden documents refused |
+| D-0270 | Grammar of §3.1: brackets only, one comparison giving 1/0, function names in any case |
+| D-0271 | Types of §3.2, no mixing of number and date references |
+| D-0272 | Inputs: number, numerical, date, date signed, formula; one field per label |
+| D-0273 | 128-bit decimal, 18 places, ±10^15, half away from zero |
+| D-0274 | Empty number = 0; empty date, division by zero → empty; a required empty formula stops the finish |
+| D-0275 | `roundDecimalPlaces` 0–2; default 2 over numbers, 0 over dates; plain stored value; numerical format for display |
+| D-0276 | Bounds of §3.6; cycles refused |
+| D-0277 | Server works formulas out in every writing transaction that changes an input, for every recipient; page gets a tree and constants only for fields it could see; references to hidden documents refused |
+| D-0278 | Anchors in HTML sources (§5.1): field at the start of each match, offsets ignored, invisible anchor text removed, other text kept, PDF matching rules |
+| D-0279 | A formula of a finished recipient may change; the history names the field, without the value (§7) |
 
 Amended: D-0145 (`formulaTabs`, `formula` leave the refused lists),
-D-0246 (anchors in HTML, if question 1 says so), D-0261 (example 38).
+D-0246 (anchors in HTML sources), D-0261 (example 38).
 
-## 12. For the maintainer first
+## 12. The maintainer's answers (2027-01-02 08:15 UTC)
 
-1. **Anchors in HTML sources (§5.1).** Example 38 places its formula tabs by
-   anchor text inside the HTML source, which D-0246 refuses. Shall #127 add
-   anchors to HTML sources (find the text, remove it, place the field
-   there), after PR #189 merges? Otherwise the example can't pass.
-2. **Empty values (§3.4).** An empty number counts as 0, and a required
-   formula that can't be worked out (an empty date, division by zero)
-   stops the finish. Right, or should an empty input make the formula
-   empty?
-3. **Default rounding (§3.5).** The docs give none: 2 places when
-   `roundDecimalPlaces` is absent?
-4. **Decision IDs.** #127 owns no block. Which IDs shall it use?
+1. **Anchors in HTML sources: yes, as part of #127**, citing the public
+   page (the how-to above). Remove only text the source makes invisible;
+   other anchor text stays with the field at its start; white text no tab
+   names stays; matching as for PDFs (§5.1).
+2. **Empty inputs: agreed** (§3.4).
+3. **Rounding: 2 places over numbers, 0 over dates**, range 0 to 2 (§3.5).
+4. **Decision IDs: D-0270 to D-0279**, with a line in
+   `docs/paths/README.md` (§11).
+5. **F8:** if the public docs say nothing about a formula of someone who
+   has signed changing later, allow it, name the field in the history
+   without the value, as a decision of its own (§7, D-0279).
+
+With these in, the plan comes next.
