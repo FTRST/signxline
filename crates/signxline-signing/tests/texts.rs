@@ -1,5 +1,6 @@
 mod common;
-use axum::http::Method;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request};
 use common::{
     Signing, URL,
     rest::{on_both_databases, on_postgres},
@@ -8,7 +9,7 @@ use common::{
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_oauth::Clock;
-use signxline_sms::{Number, Outcome, Refusal, Texter};
+use signxline_sms::{BadReport, Number, Outcome, Refusal, Report, Texter};
 use std::sync::{Arc, Mutex};
 use time::Duration;
 use tokio::sync::Barrier;
@@ -18,6 +19,7 @@ on_both_databases! {
  additional_in_flight, legacy_delivery, each_message_by_its_way,second_reminder_by_mail,fifty_and_no_more,number_changed_on_the_way,
  opted_out_is_told,both_ways_at_once,no_provider_any_more,name_with_line_breaks,
  refused_after_removal, skipped_reminder, doubtful, busy_reminder, changed_additional, declined, completion, refused,
+ reported, reported_before_the_answer,
 }
 
 #[derive(Default)]
@@ -46,7 +48,7 @@ impl Provider {
 }
 #[async_trait::async_trait]
 impl Texter for Provider {
-    async fn text(&self, id: Uuid, to: &Number, body: &str) -> Outcome {
+    async fn text(&self, id: Uuid, to: &Number, body: &str, _: Option<&str>) -> Outcome {
         self.messages
             .lock()
             .unwrap()
@@ -64,6 +66,114 @@ impl Texter for Provider {
     fn calls(&self) -> bool {
         false
     }
+    fn report(&self, url: &str, _: &HeaderMap, body: &[u8]) -> Result<Report, BadReport> {
+        assert!(url.starts_with("https://sign.example/signing/texts/"));
+        let why = match body {
+            b"late" => return Ok(Report::Other),
+            b"bad" => return Err(BadReport::Malformed),
+            b"gone" => Refusal::NoSuchNumber,
+            b"stop" => Refusal::OptedOut,
+            _ => return Err(BadReport::Denied),
+        };
+        Ok(Report::Undelivered {
+            why,
+            code: Some("30005".into()),
+        })
+    }
+}
+async fn report(s: &Signing, id: &str, body: &'static str) -> u16 {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/signing/texts/{id}"))
+        .header("host", "sign.example")
+        .body(Body::from(body))
+        .unwrap();
+    s.request(request).await.status.as_u16()
+}
+/// The text that failed is told once, whatever else comes about it.
+async fn reported() {
+    let (s, p) = setup().await;
+    let e = s.sent(vec![both(1)]).await;
+    assert_eq!(s.mails().await.len(), 1);
+    let id = p.messages.lock().unwrap()[0].0.to_string();
+    for (body, status) in [("late", 204), ("bad", 400), ("forged", 403)] {
+        assert_eq!(report(&s, &id, body).await, status);
+    }
+    assert_eq!(report(&s, "none", "gone").await, 404);
+    let other = Uuid::new_v4().to_string();
+    assert_eq!(report(&s, &other, "gone").await, 204);
+    assert_eq!(s.count(e, "text_undelivered").await, 0);
+    assert!(s.mails().await.is_empty());
+
+    assert_eq!(report(&s, &id, "stop").await, 204);
+    assert_eq!(report(&s, &id, "gone").await, 204);
+    assert_eq!(s.count(e, "text_undelivered").await, 1);
+    let trail = s.trail(e).await;
+    let event = trail
+        .iter()
+        .find(|r| r.action == "text_undelivered")
+        .unwrap();
+    assert_eq!(event.details["provider_code"], "30005");
+    assert_eq!(event.details["recipient_id"], "1");
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 1);
+    assert!(mails[0].subject.contains("Text delivery failed"));
+    let path = format!("/envelopes/{e}/recipients");
+    let r = s.rest(Method::GET, &path, &json!({})).await;
+    assert_eq!(
+        r["signers"][0]["additionalNotifications"][0]["secondaryDeliveryStatus"],
+        "optedout"
+    );
+    // One that was refused at once was told already.
+    p.take();
+    resend(&s, e).await;
+    p.answer(Outcome::Refused {
+        why: Refusal::Other,
+        code: None,
+    });
+    let jobs = s.jobs().await;
+    s.mails().await;
+    s.mails().await;
+    for job in jobs {
+        let id = job.payload["mail"].as_str().unwrap();
+        assert_eq!(report(&s, id, "gone").await, 204);
+    }
+    assert!(s.mails().await.is_empty());
+    assert_eq!(s.count(e, "text_undelivered").await, 1);
+}
+async fn reported_before_the_answer() {
+    let (s, p) = setup().await;
+    let e = s.sent(vec![both(1)]).await;
+    let mut text = None;
+    for job in s.jobs().await {
+        let id = job.payload["mail"].as_str().unwrap().parse().unwrap();
+        let mut tx = s.env.store.begin().await.unwrap();
+        let mail = tx.mail(id).await.unwrap().unwrap();
+        tx.rollback().await.unwrap();
+        if mail.channel == signxline_store::Channel::Sms {
+            text = Some(job)
+        }
+    }
+    let job = text.unwrap();
+    let barrier = p.pause();
+    let early = async {
+        barrier.wait().await;
+        let id = job.payload["mail"].as_str().unwrap();
+        assert_eq!(report(&s, id, "stop").await, 204);
+        assert_eq!(report(&s, id, "stop").await, 204);
+        barrier.wait().await;
+    };
+    let (done, ()) = tokio::join!(s.deliver(&job), early);
+    done.unwrap();
+    assert_eq!(s.count(e, "text_undelivered").await, 1);
+    assert_eq!(s.count(e, "mail_sent").await, 1);
+    let path = format!("/envelopes/{e}/recipients");
+    let r = s.rest(Method::GET, &path, &json!({})).await;
+    assert_eq!(
+        r["signers"][0]["additionalNotifications"][0]["secondaryDeliveryStatus"],
+        "optedout"
+    );
+    assert_eq!(p.take().len(), 1);
 }
 async fn setup() -> (Signing, Arc<Provider>) {
     let p = Arc::new(Provider::default());

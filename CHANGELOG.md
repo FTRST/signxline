@@ -30,6 +30,8 @@ that a key is for an account's members only, or that a brand is for some groups 
   or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
   refused; before, all of these were ignored.
 - The API and webhooks give the reason of a recipient who declined (`declinedReason`).
+- If a text turns out not to have arrived, the sender gets a mail and the history says so.
+  Twilio and your own adapter can report it.
 
 ### Fixed
 

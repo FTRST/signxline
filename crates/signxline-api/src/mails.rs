@@ -24,6 +24,8 @@ pub enum MailEnd {
     /// It is given up or no longer applies, and the result of an attempt isn't
     /// known: it may have arrived.
     Unconfirmed,
+    /// A text was taken, but the provider says that it did not arrive.
+    Undelivered,
 }
 
 /// A mail of an envelope that ended.
@@ -88,6 +90,7 @@ pub async fn record_mail(
         MailEnd::Sent => "mail_sent",
         MailEnd::Failed => "mail_failed",
         MailEnd::Unconfirmed => "mail_unconfirmed",
+        MailEnd::Undelivered => "text_undelivered",
     };
     let kind = match mail.kind {
         MailKind::Reminder => "reminder",
@@ -134,7 +137,7 @@ pub async fn record_mail(
     if mail.envelope.status.is_open() {
         crate::signing_groups::holds(tx, &target, false).await?;
     }
-    if mail.channel == Channel::Sms && mail.end == MailEnd::Failed {
+    if mail.channel == Channel::Sms && matches!(mail.end, MailEnd::Failed | MailEnd::Undelivered) {
         crate::write::tell_sender(tx, &target, MailKind::TextFailed).await?;
     }
     let event = (audit_effect(action, details), mail.envelope.status);

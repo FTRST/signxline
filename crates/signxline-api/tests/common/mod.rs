@@ -1839,6 +1839,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     recipients_with_lost_codes(now: OffsetDateTime, max: u32) -> Result<Vec<RecipientAt>, StoreError>;
     begin_mail(id: Uuid) -> Result<bool, StoreError>;
     refuse_mail(id: Uuid) -> Result<bool, StoreError>;
+    text_undelivered(id: Uuid) -> Result<bool, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
     signing_place(token_hash: [u8; 32], view: bool) -> Result<Option<RecipientAt>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
