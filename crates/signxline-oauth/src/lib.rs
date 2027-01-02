@@ -34,6 +34,7 @@ pub mod random;
 mod reach;
 pub mod redirect;
 pub mod refresh_grant;
+mod revoke;
 pub mod routes;
 pub mod rsa;
 pub mod scopes;

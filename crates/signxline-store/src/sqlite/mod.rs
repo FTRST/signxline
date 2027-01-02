@@ -3255,6 +3255,23 @@ impl Tx for SqliteTx {
         }
     }
 
+    async fn refresh_token_family(
+        &mut self,
+        token_hash: [u8; 32],
+    ) -> Result<Option<crate::RefreshFamily>, StoreError> {
+        sqlx::query("SELECT family_id, integration_key_id FROM refresh_token WHERE token_hash = ?")
+            .bind(token_hash.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(|r| -> Result<crate::RefreshFamily, StoreError> {
+                Ok(crate::RefreshFamily {
+                    family_id: id(&r.try_get::<String, _>("family_id")?)?,
+                    integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+                })
+            })
+            .transpose()
+    }
+
     async fn insert_login_session(&mut self, s: &LoginSession) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO login_session (session_hash, user_id, created_at, expires_at, totp_passed,

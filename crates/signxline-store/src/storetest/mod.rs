@@ -124,6 +124,7 @@ const CASES: &[(&str, Case)] = cases![
     refresh_rotation_once_concurrently,
     refresh_reuse_reported,
     revoke_family_revokes_all_members,
+    refresh_family_is_read_in_every_state,
     take_auth_request_once_concurrently,
     rebind_auth_request_moves_binding,
     identity_constraints,
@@ -2279,6 +2280,61 @@ async fn revoke_family_revokes_all_members(store: Arc<dyn Store>) {
         RefreshUse::Live(other.clone()),
         "another family is untouched"
     );
+    tx.commit().await.unwrap();
+}
+
+async fn refresh_family_is_read_in_every_state(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let t = now();
+    let (f, g) = (Uuid::new_v4(), Uuid::new_v4());
+    let live = refresh_token(k.id, u.id, f, plus(t, 3600));
+    let used = refresh_token(k.id, u.id, f, plus(t, 3600));
+    let expired = refresh_token(k.id, u.id, g, plus(t, -60));
+    let mut tx = store.begin().await.unwrap();
+    for token in [&live, &used, &expired] {
+        tx.insert_refresh_token(token).await.unwrap();
+    }
+    let family = |family_id| {
+        Some(crate::RefreshFamily {
+            family_id,
+            integration_key_id: k.id,
+        })
+    };
+    assert_eq!(
+        tx.refresh_token_family(live.token_hash).await.unwrap(),
+        family(f)
+    );
+    assert_eq!(
+        tx.refresh_token_family(live.token_hash).await.unwrap(),
+        family(f),
+        "reading changes nothing"
+    );
+    assert_eq!(
+        tx.use_refresh_token(live.token_hash, t).await.unwrap(),
+        RefreshUse::Live(live.clone()),
+        "and leaves the token live"
+    );
+    assert!(matches!(
+        tx.use_refresh_token(used.token_hash, t).await.unwrap(),
+        RefreshUse::Live(_)
+    ));
+    assert_eq!(
+        tx.refresh_token_family(used.token_hash).await.unwrap(),
+        family(f),
+        "used"
+    );
+    assert_eq!(
+        tx.refresh_token_family(expired.token_hash).await.unwrap(),
+        family(g),
+        "expired"
+    );
+    tx.revoke_refresh_family(g, t).await.unwrap();
+    assert_eq!(
+        tx.refresh_token_family(expired.token_hash).await.unwrap(),
+        family(g),
+        "revoked"
+    );
+    assert_eq!(tx.refresh_token_family(hash()).await.unwrap(), None);
     tx.commit().await.unwrap();
 }
 
