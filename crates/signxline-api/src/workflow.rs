@@ -346,7 +346,11 @@ fn initial(f: &Fresh) -> bool {
 /// Whether nobody is reached yet though the envelope is sent, or nobody will be
 /// when this draft is.
 pub(crate) fn held(p: &WorkflowRow) -> bool {
-    p.released_at.is_none() && (p.armed_at.is_some() || initial_pause(p) || schedule(p).is_some())
+    p.released_at.is_none()
+        && (p.armed_at.is_some()
+            || p.trial_since.is_some()
+            || initial_pause(p)
+            || schedule(p).is_some())
 }
 
 /// A send that is not dispatched yet, or a new date for one.

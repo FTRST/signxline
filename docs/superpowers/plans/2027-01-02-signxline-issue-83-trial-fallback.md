@@ -98,8 +98,8 @@ dedupe `trial:<envelope>:<generation>`.
 - [x] Sends stop adding `trial_time`. Edits after dispatch never had a deadline, so `trial_time` is removed (spec §3.4 updated).
 - [x] Deadline passing while waiting for `TRIALS`, a slot, or running → `TrialEnd::Out`, not `ApiError::Busy` (both callers still answer `503` on `Out` until the fallback below); seam `Preparer::trial_deadline`; test `prepare_completion::a_trial_out_of_time`.
 - [x] Create: on `TrialEnd::Out` the send is written again held (`envelopes::hold_for_trial`: route `Held`, workflow armed, `trial_since = now`), audit `completion_trial_deferred`, job enqueued in the same transaction (`complete::enqueue_trial`, lane `trial:<account>`); answers `201` as today. Tests: `prepare_completion::a_trial_out_of_time` (create part), `prepare::trial_width_is_the_share` now expects the held send.
-- [ ] Draft send (`write.rs`, `TrialMode::Required` while `sending`): the same, as another pass of the write. Replays (`ATTEMPTS`) unchanged.
-- [ ] A bulk copy's send does not call `finish_copy` on fallback; payload carries the batch.
+- [x] Draft send (`write.rs`): `TrialEnd::Out` while `sending` gives `Pass::Hold(version)`; the next pass makes the request's change on a state whose route is held (the fresh workflow carries `trial_since` only while the change is made, then the policy is armed with it), skips the trial, audits `completion_trial_deferred` and enqueues the job. `workflow::held` counts `trial_since`. Replays (`ATTEMPTS`) unchanged. Test: `prepare_completion::a_trial_out_of_time` (draft part).
+- [ ] A bulk copy's send does not call `finish_copy` on fallback; payload carries the batch. (Code done in `write_once`; test still to write: a copy that falls back leaves the batch unsettled and the job's payload names the batch.)
 - [ ] Tests (test preparer with a passed deadline): create and PUT both answer `sent`, recipients `created`, no mail queued, one job queued; post-dispatch tab edit still `503` on a passed deadline.
 
 ### Task 4: the job — pass

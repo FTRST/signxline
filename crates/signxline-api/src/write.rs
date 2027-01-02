@@ -1953,6 +1953,9 @@ impl<T> Change<T> {
 enum Pass<T> {
     Done(T),
     Replay(u64, Box<crate::complete::TrialBudget>),
+    /// The send ran out of time for its completion trial: it is written
+    /// again at this version, held until the trial's job ends (#83).
+    Hold(u64),
 }
 
 /// The row a replay writes (spec §4 of #73): `computed` with the budget of
@@ -1991,14 +1994,20 @@ where
     let mut version = version;
     let mut budget = None;
     let mut run = 0;
+    let mut hold = false;
     loop {
-        match write_once(target, version, read_held, f, budget).await? {
+        match write_once(target, version, read_held, f, budget.take(), hold).await? {
             Pass::Done(value) => return Ok(value),
             Pass::Replay(base, prep) => {
                 run += 1;
                 version = Some(base);
                 budget = Some((prep, run));
             }
+            Pass::Hold(base) if !hold => {
+                version = Some(base);
+                hold = true;
+            }
+            Pass::Hold(_) => return Err(ApiError::Internal.into()),
         }
     }
 }
@@ -2264,6 +2273,7 @@ async fn write_once<T, F>(
     read_held: bool,
     f: &F,
     budget: Option<(Box<crate::complete::TrialBudget>, u32)>,
+    hold: bool,
 ) -> Result<Pass<T>, WriteError>
 where
     T: Send,
@@ -2309,10 +2319,23 @@ where
     {
         return Err(ApiError::EnvelopeDoesNotExist.into());
     }
-    let fresh = match &target.writer.signer {
+    let mut fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
+    // The draft's send waits for its completion trial in a job: the
+    // request's change is made on a state whose route is held, as for a
+    // scheduled send (#83, spec §3.1). The policy gets the hold below.
+    let unheld = fresh.workflow.clone();
+    if hold {
+        if fresh.envelope.sent_at.is_some() {
+            return Err(WriteError::Lost);
+        }
+        let p = fresh
+            .workflow
+            .get_or_insert_with(|| crate::notices::new_policy(target));
+        p.trial_since = Some(millis(target.now));
+    }
     if fresh.envelope.status == EnvelopeStatus::Created || target.writer.guard.is_some() {
         if !tx
             .lock_envelope(account, &viewer, envelope_id, target.kind)
@@ -2362,6 +2385,7 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    fresh.workflow = unheld;
     if let Some((id, _)) = change.brand {
         // Only its lock may change, which chooses nothing.
         if fresh.envelope.brand == Some(id) {
@@ -2584,6 +2608,9 @@ where
         let p = policy.get_or_insert_with(|| crate::notices::new_policy(target));
         edit.store(p);
     }
+    if hold {
+        policy.get_or_insert_with(|| crate::notices::new_policy(target));
+    }
     // A send that is held has no deadline yet: its clocks start with the
     // dispatch.
     let held = change.state.route_plan.phase == RoutePhase::Held;
@@ -2607,6 +2634,13 @@ where
     if let Some(p) = &mut policy {
         if sent && held && (sending || change.definition.is_some()) {
             crate::workflow::arm(p, target.now)?;
+        }
+        if hold {
+            // Only a send falls back.
+            if !sending {
+                return Err(ApiError::Internal.into());
+            }
+            p.trial_since = Some(millis(target.now));
         }
         if !sent {
             crate::workflow::disarm(p);
@@ -2790,12 +2824,23 @@ where
         connect_events = net_events(&fresh.state(), &change.state);
     }
     events.extend(route_events);
+    if hold {
+        let deferred = audit_effect(crate::complete::TRIAL_DEFERRED_ACTION, BTreeMap::new());
+        events.push((deferred, change.state.status));
+    }
     append_audit(&mut *tx, target, events).await?;
     if sending {
         let generation = policy.as_ref().map_or(0, |p| p.generation);
         crate::workflow::bind(&mut *tx, target, generation, &mut steps).await?;
     }
-    if trial == TrialMode::Required && target.state.preparer.trial() {
+    if hold {
+        let generation = policy.as_ref().ok_or(ApiError::Internal)?.generation;
+        let batch = bulk_batch.as_ref().map(|b| b.id.to_string());
+        crate::complete::enqueue_trial(&mut *tx, target, generation, batch)
+            .await
+            .map_err(store_error)?;
+    }
+    if trial == TrialMode::Required && target.state.preparer.trial() && !hold {
         let accepted = if let Some((prep, run)) = budget {
             let before = untried
                 .as_ref()
@@ -2817,8 +2862,11 @@ where
             }
             let prep = match crate::complete::trial(tx, target, change.deadline).await? {
                 crate::complete::TrialEnd::Done(prep) => prep,
-                // The fallback to a job comes with its handler (#83, Task 3).
-                crate::complete::TrialEnd::Out => return Err(ApiError::Busy.into()),
+                crate::complete::TrialEnd::Out if sending => {
+                    return Ok(Pass::Hold(fresh.envelope.version));
+                }
+                // An edit after the send has no deadline (spec §3.4).
+                crate::complete::TrialEnd::Out => return Err(ApiError::Internal.into()),
             };
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
@@ -2846,7 +2894,8 @@ where
     if reset && policy.as_ref().and_then(|p| p.expires_at).is_some() {
         crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?;
     }
-    if let Some(batch) = bulk_batch {
+    // A copy whose trial waits in a job is settled by the job (spec §6).
+    if let Some(batch) = bulk_batch.filter(|_| !hold) {
         crate::bulk::finish_copy(&mut *tx, target.state, &batch, envelope_id, None).await?;
     }
     if authority.as_ref().is_some_and(|h| {

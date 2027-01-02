@@ -582,7 +582,49 @@ async fn a_trial_out_of_time() {
     assert_eq!(jobs[0].payload["generation"], policy.generation);
     let op = ("Envelopes_PutEnvelope", Method::PUT);
     let send = json!({"status":"sent"});
+    let mails = e.faults.mails().len();
     let got = e.on_envelope(op, waiting, "", &token, Some(&send)).await;
-    assert_eq!(got.0.as_u16(), 503, "{got:?}");
-    assert_eq!(e.read_envelope(waiting).await.status.as_str(), "created");
+    assert_eq!(got.0.as_u16(), 200, "{got:?}");
+    assert_eq!(e.read_envelope(waiting).await.status.as_str(), "sent");
+    let mut tx = e.store.begin().await.unwrap();
+    let policy = tx.workflow(e.a.id, waiting).await.unwrap().unwrap();
+    let recipients = tx
+        .recipients(
+            e.a.id,
+            &e.admin_viewer(),
+            waiting,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(policy.phase, "armed");
+    assert!(policy.trial_since.is_some() && policy.armed_at.is_some());
+    assert!(!policy.manual_hold);
+    assert!(
+        recipients
+            .iter()
+            .all(|r| r.status == signxline_core::envelope::RecipientStatus::Created),
+        "{recipients:?}"
+    );
+    assert_eq!(e.faults.mails().len(), mails, "nobody is invited");
+    let audit = e.audit_records(waiting).await;
+    let deferred = audit
+        .iter()
+        .filter(|r| r.action == "completion_trial_deferred");
+    assert_eq!(deferred.count(), 1);
+    let jobs = e
+        .store
+        .claim_jobs(
+            "test",
+            &["completion_trial"],
+            20,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].payload["envelopeId"], waiting.to_string());
+    assert_eq!(jobs[0].payload["generation"], policy.generation);
+    assert_eq!(jobs[0].payload["batch"], serde_json::Value::Null);
 }
