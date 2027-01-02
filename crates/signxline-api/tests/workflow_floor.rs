@@ -164,6 +164,9 @@ async fn missing_policy() {
         notification: Some(json!({"version":1,"generation":1})),
         visibility_enabled: false,
         failure_code: None,
+        trial_since: None,
+        trial_runs: 0,
+        trial_timeouts: 0,
     };
     let mut tx = e.store.begin().await.unwrap();
     assert!(

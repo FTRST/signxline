@@ -942,7 +942,7 @@ async fn sms_upgrade() {
 async fn hosted_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
-    storetest::hosted::hosted_upgrade(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+    storetest::hosted::hosted_upgrade(Arc::new(SqliteStore::open(&url).await.unwrap()), &url).await;
 }
 
 #[tokio::test]

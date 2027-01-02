@@ -22,6 +22,12 @@ pub struct WorkflowRow {
     pub notification: Option<Value>,
     pub visibility_enabled: bool,
     pub failure_code: Option<String>,
+    /// When a send's completion trial fell back to a job (#83): one more
+    /// reason, beside a pause and a schedule, to wait before the dispatch.
+    pub trial_since: Option<i64>,
+    /// Attempts the trial job started, and those that reached their limit.
+    pub trial_runs: u32,
+    pub trial_timeouts: u32,
 }
 
 impl WorkflowRow {
@@ -46,12 +52,13 @@ impl WorkflowRow {
                     && self.send_due.is_none()
                     && !self.manual_hold
                     && !self.schedule_ready
+                    && self.trial_since.is_none()
             }
             "armed" => {
                 !released
                     && self.armed_at.is_some()
-                    && (self.manual_hold || self.send_due.is_some())
-                    && (!self.schedule_ready || self.manual_hold)
+                    && (self.manual_hold || self.send_due.is_some() || self.trial_since.is_some())
+                    && (!self.schedule_ready || self.manual_hold || self.trial_since.is_some())
             }
             "waiting" => released && self.current_step_id.is_some(),
             "routing" | "delivered" | "sealing" | "completed" | "declined" => {
@@ -63,6 +70,7 @@ impl WorkflowRow {
         if !valid
             || (!released && self.expires_at.is_some())
             || (self.schedule_ready && self.send_due.is_none())
+            || (self.trial_since.is_some() && self.phase != "armed")
             || (self.send_due.is_some() && self.armed_at.is_none())
             || (self.current_step_id.is_some()
                 && !matches!(self.phase.as_str(), "waiting" | "armed"))

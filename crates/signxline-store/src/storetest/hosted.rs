@@ -4,7 +4,7 @@ use crate::{
     SuspensionLevel,
 };
 
-pub async fn hosted_upgrade(store: Arc<dyn Store>) {
+pub async fn hosted_upgrade(store: Arc<dyn Store>, url: &str) {
     let all = store.migrations();
     // 0017 also has the name hosted.
     let before = all.iter().rposition(|m| m.name == "hosted").unwrap();
@@ -39,18 +39,19 @@ pub async fn hosted_upgrade(store: Arc<dyn Store>) {
             notification: None,
             visibility_enabled: false,
             failure_code: None,
+            trial_since: None,
+            trial_runs: 0,
+            trial_timeouts: 0,
         };
         if phase == "draft" {
             e.sent_at = None;
             e.status = EnvelopeStatus::Created;
             e.folder = Folder::Draft;
             assert!(
-                tx.update_with_policy(a, &t.sender(), &e, 1, Some(&policy))
+                tx.update_with_policy(a, &t.sender(), &e, 1, None)
                     .await
                     .unwrap()
             );
-        } else {
-            tx.put_workflow(&policy).await.unwrap();
         }
         for n in 1..=4 {
             let mut r = recipient(e.id, n, n);
@@ -74,6 +75,9 @@ pub async fn hosted_upgrade(store: Arc<dyn Store>) {
                 .unwrap()
         );
         tx.commit().await.unwrap();
+        // The store's writes name columns of later migrations: seed the
+        // policy as the server of this schema did.
+        seed_old_workflow(url, &policy).await;
     }
     store.migrate().await.unwrap();
     let mut tx = store.begin().await.unwrap();
@@ -88,6 +92,50 @@ pub async fn hosted_upgrade(store: Arc<dyn Store>) {
                 .unwrap(),
             if i == 0 { AlreadyCounted } else { Counted }
         );
+    }
+}
+
+/// Writes `p` with the columns of migration 0011 only.
+async fn seed_old_workflow(url: &str, p: &crate::WorkflowRow) {
+    use sqlx::Connection;
+    const INSERT: &str = "INSERT INTO workflow (envelope_id, generation, definition, phase,
+            current_step_id, manual_hold, schedule_ready, armed_at, send_due, released_at,
+            expires_at, notification, visibility_enabled, failure_code)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13)";
+    const VERSION: &str = "UPDATE envelope SET policy_version = $1 WHERE id = $2";
+    macro_rules! seed {
+        ($conn:expr) => {{
+            let mut conn = $conn;
+            let generation = i64::try_from(p.generation).unwrap();
+            sqlx::query(INSERT)
+                .bind(p.envelope_id.to_string())
+                .bind(generation)
+                .bind(p.definition.to_string())
+                .bind(&p.phase)
+                .bind(&p.current_step_id)
+                .bind(p.manual_hold)
+                .bind(p.schedule_ready)
+                .bind(p.armed_at)
+                .bind(p.send_due)
+                .bind(p.released_at)
+                .bind(p.expires_at)
+                .bind(p.visibility_enabled)
+                .bind(&p.failure_code)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            sqlx::query(VERSION)
+                .bind(generation)
+                .bind(p.envelope_id.to_string())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }};
+    }
+    if url.starts_with("sqlite:") {
+        seed!(sqlx::SqliteConnection::connect(url).await.unwrap());
+    } else {
+        seed!(sqlx::PgConnection::connect(url).await.unwrap());
     }
 }
 

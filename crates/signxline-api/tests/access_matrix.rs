@@ -92,6 +92,9 @@ async fn pair_integrity() {
         notification: Some(json!({"version":1})),
         visibility_enabled: true,
         failure_code: None,
+        trial_since: None,
+        trial_runs: 0,
+        trial_timeouts: 0,
     };
     let mut tx = e.store.begin().await.unwrap();
     tx.put_workflow(&row).await.unwrap();

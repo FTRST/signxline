@@ -712,6 +712,9 @@ pub(crate) fn new_policy(t: &Target<'_>) -> WorkflowRow {
         notification: None,
         visibility_enabled: false,
         failure_code: None,
+        trial_since: None,
+        trial_runs: 0,
+        trial_timeouts: 0,
     }
 }
 

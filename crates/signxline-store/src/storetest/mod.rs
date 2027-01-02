@@ -59,6 +59,7 @@ macro_rules! cases {
 }
 
 const CASES: &[(&str, Case)] = cases![
+    workflow_trial_hold,
     a_template_is_not_an_envelope,
     template_rows_are_kept,
     templates_are_listed,
@@ -9831,5 +9832,93 @@ async fn console_access_is_deleted_by_age(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     let before = t + time::Duration::milliseconds(1);
     assert_eq!(tx.delete_console_access(before).await.unwrap(), 2);
+    tx.commit().await.unwrap();
+}
+
+/// A send whose completion trial fell back to a job waits in `armed` with
+/// the trial as its only reason, and the job's counts are kept (#83).
+pub async fn workflow_trial_hold(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let a = t.account.id;
+    let at = OffsetDateTime::from_unix_timestamp(2678400).unwrap();
+    let mut e = envelope(&t, at);
+    e.status = EnvelopeStatus::Sent;
+    e.sent_at = Some(at);
+    e.folder = Folder::SentItems;
+    put_envelope(&store, &e).await;
+    let row = crate::WorkflowRow {
+        account_id: a,
+        envelope_id: e.id,
+        generation: 1,
+        definition: json!({"version":1}),
+        phase: "armed".into(),
+        current_step_id: None,
+        manual_hold: false,
+        schedule_ready: false,
+        armed_at: Some(1),
+        send_due: None,
+        released_at: None,
+        expires_at: None,
+        notification: None,
+        visibility_enabled: false,
+        failure_code: None,
+        trial_since: Some(7),
+        trial_runs: 3,
+        trial_timeouts: 2,
+    };
+    // A schedule that came due while the trial ran waits for the job.
+    let ready = crate::WorkflowRow {
+        send_due: Some(5),
+        schedule_ready: true,
+        ..row.clone()
+    };
+    ready.validate().unwrap();
+    // The trial is the only reason to wait only in `armed`.
+    for bad in [
+        crate::WorkflowRow {
+            trial_since: None,
+            ..row.clone()
+        },
+        crate::WorkflowRow {
+            phase: "routing".into(),
+            released_at: Some(2),
+            ..row.clone()
+        },
+        crate::WorkflowRow {
+            phase: "voided".into(),
+            ..row.clone()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    let mut tx = store.begin().await.unwrap();
+    let wrong = crate::WorkflowRow {
+        phase: "routing".into(),
+        released_at: Some(2),
+        ..row.clone()
+    };
+    assert!(matches!(
+        tx.put_workflow(&wrong).await,
+        Err(StoreError::Db(_))
+    ));
+    tx.put_workflow(&row).await.unwrap();
+    assert_eq!(
+        tx.workflow_at(a, e.id, Some(1)).await.unwrap(),
+        Some(row.clone())
+    );
+    // The job's pass clears the hold and keeps the counts.
+    let passed = crate::WorkflowRow {
+        generation: 2,
+        phase: "routing".into(),
+        released_at: Some(9),
+        trial_since: None,
+        ..row.clone()
+    };
+    tx.put_workflow(&passed).await.unwrap();
+    assert_eq!(
+        tx.workflow_at(a, e.id, Some(2)).await.unwrap(),
+        Some(passed)
+    );
     tx.commit().await.unwrap();
 }

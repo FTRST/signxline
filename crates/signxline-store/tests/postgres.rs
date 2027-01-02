@@ -1038,7 +1038,7 @@ async fn hosted_upgrade() {
     let Some((base, schema, url)) = new_schema().await else {
         return;
     };
-    storetest::hosted::hosted_upgrade(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    storetest::hosted::hosted_upgrade(Arc::new(PgStore::open(&url).await.unwrap()), &url).await;
     drop_schema(&base, &schema).await;
 }
 

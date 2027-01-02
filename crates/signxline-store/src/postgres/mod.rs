@@ -267,6 +267,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "whatsapp",
         sql: include_str!("../../migrations/postgres/0042_whatsapp.sql"),
     },
+    Migration {
+        version: 43,
+        name: "trial_hold",
+        sql: include_str!("../../migrations/postgres/0043_trial_hold.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never

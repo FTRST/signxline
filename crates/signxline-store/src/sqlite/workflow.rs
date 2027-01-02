@@ -380,6 +380,11 @@ impl WorkflowTx for SqliteTx {
                 .transpose()?,
             visibility_enabled: r.try_get("visibility_enabled")?,
             failure_code: r.try_get("failure_code")?,
+            trial_since: r.try_get("trial_since")?,
+            trial_runs: u32::try_from(r.try_get::<i64, _>("trial_runs")?)
+                .map_err(|_| StoreError::Db("invalid trial count".into()))?,
+            trial_timeouts: u32::try_from(r.try_get::<i64, _>("trial_timeouts")?)
+                .map_err(|_| StoreError::Db("invalid trial count".into()))?,
         };
         row.validate_sent(r.try_get("sent")?)?;
         Ok(Some(row))
@@ -408,8 +413,9 @@ impl WorkflowTx for SqliteTx {
         sqlx::query(
             "INSERT INTO workflow (envelope_id, generation, definition, phase, current_step_id,
                 manual_hold, schedule_ready, armed_at, send_due, released_at, expires_at,
-                notification, visibility_enabled, failure_code)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                notification, visibility_enabled, failure_code, trial_since, trial_runs,
+                trial_timeouts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (envelope_id) DO UPDATE SET
                 generation=excluded.generation,
                 definition=excluded.definition,
@@ -423,7 +429,10 @@ impl WorkflowTx for SqliteTx {
                 expires_at=excluded.expires_at,
                 notification=excluded.notification,
                 visibility_enabled=excluded.visibility_enabled,
-                failure_code=excluded.failure_code",
+                failure_code=excluded.failure_code,
+                trial_since=excluded.trial_since,
+                trial_runs=excluded.trial_runs,
+                trial_timeouts=excluded.trial_timeouts",
         )
         .bind(row.envelope_id.to_string())
         .bind(generation)
@@ -439,6 +448,9 @@ impl WorkflowTx for SqliteTx {
         .bind(row.notification.as_ref().map(to_json))
         .bind(row.visibility_enabled)
         .bind(&row.failure_code)
+        .bind(row.trial_since)
+        .bind(i64::from(row.trial_runs))
+        .bind(i64::from(row.trial_timeouts))
         .execute(&mut *self.tx)
         .await?;
         Ok(())

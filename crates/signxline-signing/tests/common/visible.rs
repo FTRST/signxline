@@ -75,6 +75,9 @@ pub async fn fixture(two: bool, missing: bool) -> (Signing, signxline_core::Enve
         notification: Some(json!({"version":1,"generation":1})),
         visibility_enabled: true,
         failure_code: None,
+        trial_since: None,
+        trial_runs: 0,
+        trial_timeouts: 0,
     };
     // Seed the frozen matrix in one transaction, before restoring send intent.
     let sent = e.read_envelope(id).await;

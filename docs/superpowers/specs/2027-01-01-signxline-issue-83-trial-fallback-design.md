@@ -301,6 +301,11 @@ PRs #188 and #189), both databases, first line `-- oldest-server: this`:
     ALTER TABLE workflow ADD COLUMN trial_runs INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE workflow ADD COLUMN trial_timeouts INTEGER NOT NULL DEFAULT 0;
 
+(PostgreSQL takes `BIGINT` for the two counts, so that both drivers read
+them as one 64-bit type; Task 1 of the plan. The store refuses
+`trial_since` outside `armed`, so a void or a dispatch clears it in the
+same write; the counts stay.)
+
 An older server would read an armed row with no schedule and no pause, and
 either dispatch it or refuse it as inconsistent; so no older server may run
 after the migration (agreed on #83; `0035` already says so for the next
