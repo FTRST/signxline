@@ -637,9 +637,13 @@ pub(super) async fn effects(
         MailInfo {
             members: to.and_then(RecipientRow::group_id).map(|id| counts[&id]),
             name: name.to_owned(),
-            channel: if text { "text" } else { "mail" },
+            channel: match to.and_then(RecipientRow::messaged) {
+                Some(phone) if text && phone.whatsapp() => "whatsapp",
+                _ if text => "text",
+                _ => "mail",
+            },
             email: if text {
-                to.and_then(|r| r.phone.as_ref().or(r.also.as_ref()))
+                to.and_then(RecipientRow::messaged)
                     .map(|p| format!("••••{}", &p.e164[p.e164.len() - 2..]))
                     .unwrap_or_default()
             } else {
@@ -691,9 +695,7 @@ pub(super) async fn effects(
             RecipientKind::CarbonCopy => "copy",
             _ if r.client_user_id.is_some() => "application",
             _ if r.host.is_some() => "host",
-            _ if r.phone.is_some() => "text",
-            _ if r.also.is_some() => "both",
-            _ => "mail",
+            _ => super::people::way(r).unwrap_or("mail"),
         },
         subject: own_or(&r.email_subject, &fresh.envelope.email_subject),
         body: own_or(&r.email_body, &fresh.envelope.email_blurb),

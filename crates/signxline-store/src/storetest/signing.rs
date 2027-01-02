@@ -526,6 +526,7 @@ impl Signing {
 
     async fn queue(&self, to: MailTarget, kind: MailKind) -> MailRow {
         let mail = MailRow {
+            whatsapp: false,
             channel: signxline_core::mail::Channel::Email,
             notice: None,
             carries_warning: false,
@@ -2533,6 +2534,7 @@ pub(super) async fn mails_end_once(store: Arc<dyn Store>) {
     // To nobody.
     let mut tx = s.store.begin().await.unwrap();
     let lost = MailRow {
+        whatsapp: false,
         channel: signxline_core::mail::Channel::Email,
         notice: None,
         carries_warning: false,
@@ -2701,6 +2703,7 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
         s.remove(2).await;
         s.insert(&s.second).await;
         let mail = MailRow {
+            whatsapp: false,
             channel: signxline_core::mail::Channel::Email,
             notice: Some(crate::NoticeStamp {
                 generation: 1,

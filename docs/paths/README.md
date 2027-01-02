@@ -138,6 +138,7 @@ named after its plan number: Plan N.M owns D-0NM0 to D-0NM9.
 - Plan 1.2 owns D-0120 to D-0129, Plan 2.3 owns D-0230 to D-0239, and so on.
 - Plan 1.4's block is shared: 1.4a has D-0140 to D-0144, 1.4b has D-0145 to
   D-0149.
+- Issues outside the plans get a free block: #136 has D-0380 to D-0389.
 - The IDs the sub-project 1 design reserved stay where they are: D-0003
   belongs to Plan 1.4b, and D-0004 to D-0006 to Plan 1.3.
 

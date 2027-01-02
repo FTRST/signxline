@@ -52,8 +52,10 @@ pub struct Host {
 #[derive(Clone)]
 pub enum Identification {
     EmailLink,
+    /// A link sent to their phone.
     TextLink {
         email: bool,
+        whatsapp: bool,
     },
     Phone {
         way: String,

@@ -125,6 +125,7 @@ fn plain_state(
         .as_ref()
         .is_some_and(|e| e.driver == signxline_mail::Driver::Smtp);
     state.sms = state.texter.as_ref().map(|p| p.calls());
+    state.whatsapp = state.texter.as_ref().is_some_and(|p| p.has_whatsapp());
     if let Some(signing) = &app.config.signing {
         state.session_idle = signing.session_idle();
         state.signing_url = Some(signing.url.clone());

@@ -4338,10 +4338,10 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   Removing or replacing the additional number ends signing and download
   links sent to it and sessions opened from them. Email links and their
   sessions stay valid. Restoring the number does not restore old links.
-- **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
+- **Not offered:** fax, offline delivery, and texts for groups, bulk
   copies, in-person signing or conditional recipients. The public page on the
   limits of SMS delivery excludes groups and bulk sending too, and the contract
-  has no number for a copy's recipient.
+  has no number for a copy's recipient. WhatsApp: see D-0380.
 
 ## D-0343: Which messages go by text, and their words
 
@@ -4444,6 +4444,25 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - Show delivery, numbers and checks in the console and mark texts in the
   review. Senders can set or remove them in a draft. Edits that leave them
   out keep the stored values.
+
+## D-0380: Delivery by WhatsApp
+
+- **Basis:** The public guide to SMS and WhatsApp delivery and its page of limits,
+  which treat both the same, the published API description, and Twilio's public
+  pages on WhatsApp templates. The templates and what follows from them are ours.
+- **Decision:** Take `WhatsApp` wherever `SMS` is taken (D-0342), if the operator
+  has set it up, with the same limits, counted together. A recipient has one way
+  to their phone, so WhatsApp and a text can't be combined for one person.
+- WhatsApp asks for templates approved beforehand. The operator names one for each of
+  our six messages, and a missing one stops the start. Their values are the name of
+  the brand or account and the part of the link after the host. `docs/whatsapp.md`
+  has words for them.
+- The same number by the other way is another contact. Changing the way ends the
+  links sent before and sends a new invitation. An opt-out counts for one way.
+- Nothing falls back to a text. The sender gets the mail of D-0344 or D-0349.
+- `allowWhatsAppDelivery` is on where it is set up, and false and fixed elsewhere.
+  Codes of the phone check stay texts and calls.
+- The history, the certificate and the console name WhatsApp.
 
 ## D-0360: Sign-up
 

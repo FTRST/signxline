@@ -9,7 +9,7 @@ use common::{
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_oauth::Clock;
-use signxline_sms::{BadReport, Number, Outcome, Refusal, Report, Texter};
+use signxline_sms::{BadReport, Notice, Number, Outcome, Refusal, Report, Texter};
 use std::sync::{Arc, Mutex};
 use time::Duration;
 use tokio::sync::Barrier;
@@ -19,7 +19,7 @@ on_both_databases! {
  additional_in_flight, legacy_delivery, each_message_by_its_way,second_reminder_by_mail,fifty_and_no_more,number_changed_on_the_way,
  opted_out_is_told,both_ways_at_once,no_provider_any_more,name_with_line_breaks,
  refused_after_removal, skipped_reminder, doubtful, busy_reminder, changed_additional, declined, completion, refused,
- reported, reported_before_the_answer,
+ reported, reported_before_the_answer, whatsapp, whatsapp_refused,
 }
 
 #[derive(Default)]
@@ -62,6 +62,24 @@ impl Texter for Provider {
     }
     async fn call(&self, _: Uuid, _: &Number, _: &str) -> Outcome {
         panic!("unexpected call")
+    }
+    async fn whatsapp(
+        &self,
+        id: Uuid,
+        to: &Number,
+        name: &str,
+        notice: &Notice<'_>,
+        _: Option<&str>,
+    ) -> Outcome {
+        let body = format!(
+            "whatsapp {} {name} {}",
+            notice.template(),
+            notice.link().unwrap_or("-")
+        );
+        self.text(id, to, &body, None).await
+    }
+    fn has_whatsapp(&self) -> bool {
+        true
     }
     fn calls(&self) -> bool {
         false
@@ -117,7 +135,7 @@ async fn reported() {
     assert_eq!(event.details["recipient_id"], "1");
     let mails = s.mails().await;
     assert_eq!(mails.len(), 1);
-    assert!(mails[0].subject.contains("Text delivery failed"));
+    assert!(mails[0].subject.contains("Phone message not delivered"));
     let path = format!("/envelopes/{e}/recipients");
     let r = s.rest(Method::GET, &path, &json!({})).await;
     assert_eq!(
@@ -179,6 +197,7 @@ async fn setup() -> (Signing, Arc<Provider>) {
     let p = Arc::new(Provider::default());
     let s = signing_with(URL, |api| {
         api.sms = Some(false);
+        api.whatsapp = true;
         api.texter = Some(p.clone());
     })
     .await;
@@ -773,4 +792,82 @@ async fn additional_in_flight() {
     s.enter("link", &email).await;
     assert!(s.mails().await.is_empty());
     s.enter("link", token(&p.take()[0])).await;
+}
+
+fn by_whatsapp(id: u32) -> Value {
+    json!({"recipientId":id.to_string(),"name":format!("Signer {id}"),"deliveryMethod":"WhatsApp","phoneNumber":number(1)})
+}
+/// Each message by its template. The same number by text is another contact.
+async fn whatsapp() {
+    let (mut s, p) = setup().await;
+    let e = s.sent(vec![by_whatsapp(1)]).await;
+    plan(&s, e).await;
+    let mut links = vec![];
+    for (days, template) in [(0, "invitation"), (1, "reminder"), (3, "warning")] {
+        if days > 0 {
+            day(&mut s, days).await;
+        }
+        assert!(s.mails().await.is_empty());
+        let sent = p.take();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].starts_with(&format!("whatsapp {template} ")),
+            "{sent:?}"
+        );
+        links.push(token(&sent[0]).to_owned());
+    }
+    s.enter("link", &links[2]).await;
+    s.change(
+        e,
+        json!({"recipientId":"1","deliveryMethod":"SMS","phoneNumber":number(1)}),
+    )
+    .await;
+    s.mails().await;
+    let sent = p.take();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("/s/") && !sent[0].starts_with("whatsapp"));
+    assert_ne!(s.open("link", &links[2]).await.status, 201);
+    let ways: Vec<_> = s
+        .trail(e)
+        .await
+        .into_iter()
+        .filter(|r| r.action == "mail_sent")
+        .map(|r| r.details["channel"].clone())
+        .collect();
+    assert_eq!(ways, ["whatsapp", "whatsapp", "whatsapp", "sms"]);
+    s.change(e, by_whatsapp(1)).await;
+    s.mails().await;
+    p.take();
+    s.void(e).await;
+    s.mails().await;
+    assert!(p.take()[0].starts_with("whatsapp voided "));
+}
+/// An opt-out from WhatsApp is none from texts.
+async fn whatsapp_refused() {
+    let (s, p) = setup().await;
+    let mut r = signer(1, 1);
+    r["additionalNotifications"] =
+        json!([{"secondaryDeliveryMethod":"WhatsApp","phoneNumber":number(1)}]);
+    p.answer(Outcome::Refused {
+        why: Refusal::OptedOut,
+        code: Some("63024".into()),
+    });
+    let e = s.sent(vec![r]).await;
+    s.mails().await;
+    let told = s.mails().await;
+    assert!(
+        told.iter()
+            .any(|m| m.subject.contains("Phone message not delivered"))
+    );
+    let path = format!("/envelopes/{e}/recipients");
+    let status = async || {
+        let r = s.rest(Method::GET, &path, &json!({})).await;
+        r["signers"][0]["additionalNotifications"][0]["secondaryDeliveryStatus"].clone()
+    };
+    assert_eq!(status().await, "optedout");
+    let trail = s.trail(e).await;
+    let failed = trail.iter().find(|r| r.action == "mail_failed").unwrap();
+    assert_eq!(failed.details["channel"], "whatsapp");
+    s.change(e, both(1)).await;
+    assert!(status().await.is_null());
 }

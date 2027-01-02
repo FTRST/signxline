@@ -259,6 +259,7 @@ async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
         .await
         .unwrap();
     let mail = MailRow {
+        whatsapp: false,
         channel: signxline_core::mail::Channel::Email,
         notice: None,
         carries_warning: false,

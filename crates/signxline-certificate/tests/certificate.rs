@@ -343,11 +343,17 @@ fn guest_and_host() {
 #[test]
 fn phone_evidence() {
     let fonts = Fonts::load(None).unwrap();
-    for email in [false, true] {
+    for (email, whatsapp, way) in [
+        (false, false, "Text"),
+        (true, false, "Email and text"),
+        (false, true, "WhatsApp"),
+        (true, true, "Email and WhatsApp"),
+    ] {
         let mut facts = sample();
-        facts.recipients[0].identification = vec![Identification::TextLink { email }];
+        facts.recipients[0].identification = vec![Identification::TextLink { email, whatsapp }];
         let text = pages(render(&facts, &fonts).unwrap()).concat();
-        assert!(text.contains(if email { "Email and text" } else { "Text" }));
+        assert!(text.contains(way));
+        assert_eq!(text.contains("WhatsApp"), whatsapp);
         assert!(!text.contains("Code by"));
         facts.recipients[0]
             .identification

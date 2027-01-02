@@ -39,6 +39,23 @@ fn legacy(v: &Value, field: &str) -> Result<String, ApiError> {
     parsed.map(|n| n.e164().into()).ok_or_else(|| bad(field))
 }
 
+/// The address for messages, if `way` names a way to a phone.
+fn address(way: &str, v: &Value, field: &str) -> Result<Option<Phone>, ApiError> {
+    let whatsapp = way.eq_ignore_ascii_case("WhatsApp");
+    if !whatsapp && !way.eq_ignore_ascii_case("SMS") {
+        return Ok(None);
+    }
+    let mut phone = number(v, field)?;
+    if whatsapp {
+        phone.e164.insert_str(0, signxline_store::WHATSAPP);
+    }
+    Ok(Some(phone))
+}
+/// The contract's word for the way to this number.
+fn way(p: &Phone) -> &'static str {
+    if p.whatsapp() { "WhatsApp" } else { "SMS" }
+}
+
 /// What a request says about the check of a recipient's phone.
 pub(crate) struct CheckInput<'a> {
     pub required: bool,
@@ -174,27 +191,30 @@ impl Contact {
             ..Self::default()
         };
         let method = r.delivery_method.as_deref().unwrap_or("email").trim();
-        if method.eq_ignore_ascii_case("SMS") {
-            c.phone = Some(number(
-                r.phone_number.as_ref().ok_or_else(|| bad("phoneNumber"))?,
-                "phoneNumber",
-            )?);
-        } else if !method.eq_ignore_ascii_case("email") {
-            return Err(bad("deliveryMethod"));
-        } else if r.phone_number.is_some() {
-            return Err(bad("phoneNumber"));
+        if method.eq_ignore_ascii_case("email") {
+            if r.phone_number.is_some() {
+                return Err(bad("phoneNumber"));
+            }
+        } else {
+            let given = r.phone_number.as_ref().unwrap_or(&Value::Null);
+            let phone = address(method, given, "phoneNumber")?;
+            c.phone = Some(phone.ok_or_else(|| bad("deliveryMethod"))?);
         }
         if let Some(items) = &r.additional_notifications
             && !items.is_empty()
         {
-            if items.len() != 1 || c.phone.is_some() || items[0]["secondaryDeliveryMethod"] != "SMS"
-            {
-                return Err(bad("additionalNotifications"));
+            let wrong = || bad("additionalNotifications");
+            if items.len() != 1 || c.phone.is_some() {
+                return Err(wrong());
             }
-            c.also = Some(number(
+            let also = address(
+                items[0]["secondaryDeliveryMethod"]
+                    .as_str()
+                    .unwrap_or_default(),
                 &items[0]["phoneNumber"],
                 "additionalNotifications.phoneNumber",
-            )?);
+            )?;
+            c.also = Some(also.ok_or_else(wrong)?);
         }
         c.check = CheckInput {
             required: r.require_id_lookup == Some(true),
@@ -236,13 +256,13 @@ pub fn show(r: &RecipientRow) -> Value {
         .as_ref()
         .map_or_else(|| json!({}), |c| c.given.clone());
     if let Some(p) = &r.phone {
-        v["deliveryMethod"] = json!("SMS");
+        v["deliveryMethod"] = json!(way(p));
         v["phoneNumber"] = p.given.clone()
     }
     if let Some(p) = &r.also {
         v["deliveryMethod"] = json!("email");
         v["additionalNotifications"] =
-            json!([{"secondaryDeliveryMethod":"SMS","phoneNumber":p.given}]);
+            json!([{"secondaryDeliveryMethod":way(p),"phoneNumber":p.given}]);
         if let Some(status) = &p.status {
             v["additionalNotifications"][0]["secondaryDeliveryStatus"] = json!(status);
         }
@@ -283,7 +303,7 @@ pub fn validate<'a>(
     rows: impl Iterator<Item = &'a RecipientRow>,
     old: &[RecipientRow],
     slot: Option<u32>,
-    allowed: (bool, bool),
+    allowed: crate::account_settings::Phones,
 ) -> Result<(), ApiError> {
     let mut count = 0;
     for r in rows {
@@ -306,10 +326,10 @@ pub fn validate<'a>(
         if r.phone.is_some() && r.also.is_some() {
             return Err(bad("additionalNotifications"));
         }
-        if r.phone.is_some() || r.also.is_some() {
+        if let Some(phone) = r.messaged() {
             count += 1;
             if count > 10
-                || (!allowed.0
+                || (!allowed.allows(phone)
                     && !before.is_some_and(|o| {
                         o.number() == r.number()
                             && o.also.as_ref().map(|p| &p.e164) == r.also.as_ref().map(|p| &p.e164)
@@ -324,7 +344,7 @@ pub fn validate<'a>(
         }
         if let Some(c) = &r.check
             && (!r.kind.can_act()
-                || (!allowed.1
+                || (!allowed.check
                     && !before
                         .is_some_and(|o| o.check.as_ref().is_some_and(|v| v.key() == c.key()))))
         {
@@ -353,7 +373,7 @@ pub(crate) async fn list(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let enabled = crate::account_settings::phones(&mut *tx, &state, caller.account.id)
         .await?
-        .1;
+        .check;
     tx.rollback().await.map_err(store_error)?;
     let mut items = vec![];
     if enabled && active {

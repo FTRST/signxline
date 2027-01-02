@@ -468,6 +468,7 @@ async fn missing_member_mail() {
     let mut tx = s.env.store.begin().await.unwrap();
     let id = uuid::Uuid::new_v4();
     tx.insert_mail(&signxline_store::MailRow {
+        whatsapp: false,
         channel: signxline_core::mail::Channel::Email,
         notice: None,
         carries_warning: false,

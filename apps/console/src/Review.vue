@@ -64,6 +64,7 @@ const words = {
   kinds: { signer: "Signs", carbonCopy: "Gets a copy", certifiedDelivery: "Has to view it" },
   methods: {
     text: "Invited by text.", both: "Invited by email and text.",
+    whatsapp: "Invited by WhatsApp.", bothWhatsapp: "Invited by email and WhatsApp.",
     mail: "Invited by email.", host: "Their host is invited by email and hands over the device.",
     application: "Gets no invitation. Your own application has to open the signing page for them.",
     copy: "Gets no invitation.", decided: "Invited once the answers decide who it is.",
@@ -203,6 +204,8 @@ const warnings = computed(() => (made.value?.warnings ?? []).map(key => {
   const [kind, id] = key.split(":");
   return { key, text: kind === "overlap" ? words.overlap : visible(kind), problem: { target: "field", path: id, message: kind } as Problem };
 }));
+/** Messages to a phone don't have the sender's words. */
+const mailed = (one: Delivery) => ![one.method, person(one.id)?.delivery].some(way => way === "text" || way === "whatsapp");
 const groups = computed(() => {
   const all = new Map<number, Delivery[]>();
   for (const one of made.value?.delivery ?? []) all.set(one.order, [...all.get(one.order) ?? [], one]);
@@ -263,7 +266,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
               </p>
               <p>{{ label(words.methods, one.method) }} <bdi>{{ person(one.id)?.number }}</bdi> <bdi>{{ person(one.id)?.check }}</bdi> <template v-if="person(one.id)?.hasCode">{{ words.code }}</template>
                 <template v-if="one.method !== 'decided'">{{ one.completionCopy ? words.copied : words.uncopied }}</template></p>
-              <dl v-if="one.method !== 'text'">
+              <dl v-if="mailed(one)">
                 <dt>{{ words.subject }}</dt><dd><bdi>{{ visible(one.subject) }}</bdi></dd>
                 <template v-if="one.body"><dt>{{ words.body }}</dt><dd class="body"><bdi>{{ one.body }}</bdi></dd></template>
               </dl>
@@ -282,7 +285,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
           <p v-if="!rows.length">{{ words.nobody }}</p>
           <ul v-else>
             <li v-for="(row, i) in rows" :key="i">
-              {{ label(words.mail, row.kind) }} {{ row.channel === "text" ? "by text" : "by mail" }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <span v-if="row.members !== undefined">({{ row.members }} {{ row.members === 1 ? "member" : "members" }})</span> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
+              {{ label(words.mail, row.kind) }} {{ row.channel === "whatsapp" ? "by WhatsApp" : row.channel === "text" ? "by text" : "by mail" }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <span v-if="row.members !== undefined">({{ row.members }} {{ row.members === 1 ? "member" : "members" }})</span> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
             </li>
           </ul>
         </template>

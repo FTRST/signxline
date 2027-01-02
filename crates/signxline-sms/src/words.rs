@@ -66,6 +66,51 @@ pub fn decline(name: &str) -> String {
     )
 }
 
+/// What a message to a recipient is about, with its link if it has one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Notice<'a> {
+    Invitation(&'a str),
+    Reminder(&'a str),
+    Warning(&'a str),
+    Completed(&'a str),
+    Voided,
+    Declined,
+}
+
+impl<'a> Notice<'a> {
+    /// The words of a text.
+    pub fn text(&self, name: &str) -> String {
+        match self {
+            Self::Invitation(link) => invitation(name, link),
+            Self::Reminder(link) => reminder(name, link),
+            Self::Warning(link) => warning(name, link),
+            Self::Completed(link) => completed(name, link),
+            Self::Voided => void(name),
+            Self::Declined => decline(name),
+        }
+    }
+    pub fn link(&self) -> Option<&'a str> {
+        match self {
+            Self::Invitation(link)
+            | Self::Reminder(link)
+            | Self::Warning(link)
+            | Self::Completed(link) => Some(link),
+            Self::Voided | Self::Declined => None,
+        }
+    }
+    /// The name of its approved WhatsApp template in the configuration.
+    pub fn template(&self) -> &'static str {
+        match self {
+            Self::Invitation(_) => "invitation",
+            Self::Reminder(_) => "reminder",
+            Self::Warning(_) => "warning",
+            Self::Completed(_) => "completed",
+            Self::Voided => "voided",
+            Self::Declined => "declined",
+        }
+    }
+}
+
 pub fn code(code: &str) -> String {
     format!("Your signxline code is {code}. It expires in 10 minutes. Keep it private.")
 }

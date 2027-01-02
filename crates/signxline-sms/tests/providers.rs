@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use signxline_sms::{Number, Outcome, Refusal, SmsConfig, texter, words};
+use signxline_sms::{Notice, Number, Outcome, Refusal, SmsConfig, texter, words};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -211,4 +211,68 @@ async fn calls_are_optional() {
     let dev = config(json!({"driver":"http","url":"http://adapter.test","secret":"key"}));
     assert!(texter(&dev, true).is_ok());
     assert!(texter(&dev, false).is_err());
+}
+
+fn templates() -> Value {
+    let sid = |n: u32| format!("HX{n:032x}");
+    json!({"invitation":sid(1),"reminder":sid(2),"warning":sid(3),"completed":sid(4),"voided":sid(5),"declined":sid(6)})
+}
+
+#[test]
+fn whatsapp_config() {
+    let with = |whatsapp: Value| {
+        serde_json::from_value::<SmsConfig>(
+            json!({"driver":"twilio","account_sid":"ACtest","auth_token":"s","from":"+14155550100","whatsapp":whatsapp}),
+        )
+        .ok()
+        .and_then(|cfg| texter(&cfg, false).ok())
+    };
+    assert!(
+        with(json!({"from":"+14155550100","templates":templates()}))
+            .unwrap()
+            .has_whatsapp()
+    );
+    assert!(!with(Value::Null).unwrap().has_whatsapp());
+    let mut missing = templates();
+    missing.as_object_mut().unwrap().remove("declined");
+    let mut short = templates();
+    short["reminder"] = json!("HX1");
+    for bad in [
+        json!({"templates":templates()}),
+        json!({"from":"whatsapp:+14155550100","templates":templates()}),
+        json!({"from":"+14155550100"}),
+        json!({"from":"+14155550100","templates":missing}),
+        json!({"from":"+14155550100","templates":short}),
+    ] {
+        assert!(with(bad.clone()).is_none(), "{bad}");
+    }
+}
+
+/// An adapter gets the template's name, its values and the whole text.
+#[tokio::test]
+async fn whatsapp_for_adapters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sms");
+    for on in [false, true] {
+        let cfg = config(json!({"driver":"log","dir":dir,"whatsapp":on}));
+        let driver = texter(&cfg, false).unwrap();
+        assert_eq!(driver.has_whatsapp(), on);
+        let link = "https://sign.example.org/signing/s/abc";
+        let notice = Notice::Reminder(link);
+        let outcome = driver
+            .whatsapp(Uuid::nil(), &number(), "North\nWind", &notice, None)
+            .await;
+        if !on {
+            assert!(matches!(outcome, Outcome::Refused { .. }));
+            continue;
+        }
+        assert_eq!(outcome, Outcome::Taken);
+        let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            json!({"id":Uuid::nil(),"to":"+14155550100","kind":"whatsapp","template":"reminder",
+                "name":"North Wind","link":link,"body":words::reminder("North Wind", link)})
+        );
+    }
 }

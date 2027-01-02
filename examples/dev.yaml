@@ -88,11 +88,15 @@ signing:
 #   auth_token_file: /run/secrets/twilio  # or auth_token, never both
 #   from: "+14155550100"                 # or messaging_service: MG... for texts only
 #   calls: true                          # off by default for every driver
+#   whatsapp:                            # approved templates, see docs/whatsapp.md
+#     from: "+14155550100"
+#     templates: {invitation: HX..., reminder: HX..., warning: HX..., completed: HX..., voided: HX..., declined: HX...}
 # The http driver posts JSON to your adapter with a bearer secret. Use the
 # Idempotency-Key (also id) to drop repeats. Each request has to, kind and
 # either body (text) or code (call). HTTP needs loopback or dev mode. A text
 # also has report: where to POST {"status": "undelivered"} with the same secret
-# if it doesn't arrive.
+# if it doesn't arrive. With whatsapp: true it also gets the kind whatsapp, see
+# docs/whatsapp.md.
 # sms:
 #   driver: http
 #   url: https://adapter.example.com/send

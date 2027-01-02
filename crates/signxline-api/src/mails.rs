@@ -40,6 +40,8 @@ pub struct EndedMail<'a> {
     pub notice: Option<signxline_store::NoticeStamp>,
     pub end: MailEnd,
     pub channel: Channel,
+    /// By WhatsApp and not as a text.
+    pub whatsapp: bool,
     pub refusal: Option<&'a str>,
 }
 
@@ -57,6 +59,7 @@ pub(crate) async fn settle_removed(
             envelope,
             notice: mail.notice,
             channel: mail.channel,
+            whatsapp: mail.whatsapp,
             refusal: None,
             kind: mail.kind,
             to: Some(recipient.recipient_id),
@@ -105,7 +108,8 @@ pub async fn record_mail(
     };
     let mut details = BTreeMap::from([("mail".to_owned(), kind.to_owned())]);
     if mail.channel == Channel::Sms {
-        details.insert("channel".into(), "sms".into());
+        let channel = if mail.whatsapp { "whatsapp" } else { "sms" };
+        details.insert("channel".into(), channel.into());
     }
     if let Some(code) = mail.refusal {
         // A provider can echo the destination in its error.
@@ -226,7 +230,7 @@ pub(crate) async fn targets(
     };
     let mut targets = mail_targets(r, &members, kind);
     if kind == MailKind::Reminder
-        && let Some(phone) = r.phone.as_ref().or(r.also.as_ref())
+        && let Some(phone) = r.messaged()
         && tx.text_reminded(r.recipient_id_guid, &phone.e164).await?
     {
         targets.retain(|(c, _)| *c != Channel::Sms);

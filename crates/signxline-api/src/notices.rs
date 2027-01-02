@@ -325,6 +325,7 @@ async fn queue_notice(
         enqueue_mail(
             tx,
             &MailRow {
+                whatsapp: false,
                 channel,
                 id: Uuid::new_v4(),
                 to,

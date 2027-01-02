@@ -77,6 +77,16 @@ pub(super) fn fixed(fresh: &Fresh) -> bool {
     ruled(fresh) || fresh.recipients.iter().any(|r| r.host.is_some())
 }
 
+/// How messages reach the phone of this person, if they do.
+pub(super) fn way(row: &signxline_store::RecipientRow) -> Option<&'static str> {
+    Some(match (row.messaged()?.whatsapp(), row.also.is_some()) {
+        (false, false) => "text",
+        (false, true) => "both",
+        (true, false) => "whatsapp",
+        (true, true) => "bothWhatsapp",
+    })
+}
+
 pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
     let all = ruled(fresh);
     let person = |row: &signxline_store::RecipientRow| Person {
@@ -89,19 +99,9 @@ pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
         eligible: row.kind == RecipientKind::Signer,
         role: row.role_name.clone(),
         incomplete: row.incomplete_role(None),
-        delivery: if row.phone.is_some() {
-            "text"
-        } else if row.also.is_some() {
-            "both"
-        } else {
-            "email"
-        },
-        number: row
-            .phone
-            .as_ref()
-            .or(row.also.as_ref())
-            .map(|p| p.e164.clone()),
-        address: row.phone.as_ref().or(row.also.as_ref()).map(|p| Address {
+        delivery: way(row).unwrap_or("email"),
+        number: row.messaged().map(|p| p.number().to_owned()),
+        address: row.messaged().map(|p| Address {
             country_code: p.given["countryCode"].as_str().unwrap_or_default().into(),
             number: p.given["number"].as_str().unwrap_or_default().into(),
         }),
@@ -202,6 +202,8 @@ enum Delivery {
     Email {},
     Text { address: Address },
     Both { address: Address },
+    Whatsapp { address: Address },
+    BothWhatsapp { address: Address },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -226,15 +228,20 @@ impl PersonInput {
         if let Some(delivery) = self.delivery {
             input.delivery_method = Some("email".into());
             input.additional_notifications = Some(vec![]);
+            let whatsapp = matches!(
+                delivery,
+                Delivery::Whatsapp { .. } | Delivery::BothWhatsapp { .. }
+            );
+            let way = if whatsapp { "WhatsApp" } else { "SMS" };
             match delivery {
                 Delivery::Email {} => {}
-                Delivery::Text { address } => {
-                    input.delivery_method = Some("SMS".into());
+                Delivery::Text { address } | Delivery::Whatsapp { address } => {
+                    input.delivery_method = Some(way.into());
                     input.phone_number = Some(json!(address));
                 }
-                Delivery::Both { address } => {
+                Delivery::Both { address } | Delivery::BothWhatsapp { address } => {
                     input.additional_notifications = Some(vec![json!({
-                        "secondaryDeliveryMethod":"SMS", "phoneNumber":address
+                        "secondaryDeliveryMethod":way, "phoneNumber":address
                     })]);
                 }
             }

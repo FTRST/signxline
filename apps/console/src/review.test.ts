@@ -238,3 +238,17 @@ it("reports lost access while checking whether a send arrived", async () => {
     expect(page.unavailable).toHaveBeenCalledOnce();
   } finally { page.close(); vi.useRealTimers(); }
 });
+
+it("shows the sender's words only to those who get mail", async () => {
+  for (const delivery of ["text", "whatsapp", "bothWhatsapp"] as const) {
+    const people = [...ready.people, { ...ready.people[1], id: "3", name: "Pat", kind: "carbonCopy" as const, delivery }];
+    const { root, press, close } = await open({ ...ready, people }, [full]);
+    try {
+      await press("Review before sending");
+      await vi.waitFor(() => expect(shown(root)).toContain("can be sent as shown"));
+      expect(shown(root).includes("Copy subject")).toBe(delivery === "bothWhatsapp");
+    } finally {
+      close();
+    }
+  }
+});

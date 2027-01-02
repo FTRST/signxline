@@ -46,7 +46,7 @@ const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
      r.auth_version AS at_auth_version";
 
-const MAIL_COLUMNS: &str = "m.id, m.channel, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
+const MAIL_COLUMNS: &str = "m.id, m.channel, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning, m.whatsapp";
 
 fn lock_row(r: &SqliteRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
     Ok(CodeLock {
@@ -146,6 +146,7 @@ fn mail_row(r: &SqliteRow) -> Result<MailRow, StoreError> {
         _ => return Err(StoreError::Db("invalid mail channel".into())),
     };
     mail.carries_warning = r.try_get("carries_warning")?;
+    mail.whatsapp = r.try_get("whatsapp")?;
     if let Some(generation) = r.try_get("generation")? {
         mail.notice = Some(crate::NoticeStamp {
             generation,
@@ -1442,6 +1443,7 @@ impl SigningTx for SqliteTx {
         if m.channel == crate::Channel::Sms && !matches!(m.to, MailTarget::Recipient(_)) {
             return Err(StoreError::Db("invalid text target".into()));
         }
+        let mut whatsapp = false;
         let (recipient, envelope, address) = match m.to {
             MailTarget::Sender(envelope) => (None, Some(envelope.to_string()), None),
             MailTarget::Member(guid, member) => {
@@ -1474,6 +1476,7 @@ impl SigningTx for SqliteTx {
                 .fetch_optional(&mut *self.tx)
                 .await?;
                 let email = email.ok_or_else(|| missing("the recipient"))?;
+                whatsapp = m.channel == crate::Channel::Sms && email.starts_with(crate::WHATSAPP);
                 let address = address_hash(&guid, m.channel.as_str(), &email);
                 (Some(guid), None, Some(address.to_vec()))
             }
@@ -1481,8 +1484,8 @@ impl SigningTx for SqliteTx {
         sqlx::query(
             "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
                                        address_hash, generation, occurrence, address_version,
-                                       carries_warning,member_id,channel,contact_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, (SELECT link_version FROM recipient WHERE recipient_id_guid=?2))",
+                                       carries_warning,member_id,channel,whatsapp,contact_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, (SELECT link_version FROM recipient WHERE recipient_id_guid=?2))",
         )
         .bind(m.id.to_string())
         .bind(recipient)
@@ -1496,6 +1499,7 @@ impl SigningTx for SqliteTx {
         .bind(m.carries_warning)
         .bind(m.to.member().map(|m| m.0.to_string()))
         .bind(m.channel.as_str())
+        .bind(whatsapp)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1612,7 +1616,7 @@ impl SigningTx for SqliteTx {
         sqlx::query(
             "UPDATE email_outbox SET status = ?3
              WHERE recipient_guid = ?1 AND status = ?2 AND (in_doubt > 0 OR generation IS NOT NULL)
-             RETURNING id, channel, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
+             RETURNING id, channel, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning, whatsapp",
         )
         .bind(guid.to_string())
         .bind(MailStatus::Queued.as_str())

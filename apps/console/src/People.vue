@@ -19,13 +19,13 @@ const words = {
   edit: (name: string) => `Change ${name}`, remove: (name: string) => `Remove ${name}`,
   kind: "Part", name: "Name", email: "Email address", order: "Turn (1 is first)",
   code: "New access code", keep: "Leave this empty to keep the current code.", clear: "Remove the current access code",
-  delivery: "Send the invitation by", address: "Number for texts", country: "Country code", number: "Phone number",
+  delivery: "Send the invitation by", address: "Number for messages", country: "Country code", number: "Phone number",
   check: "Phone check", numbers: "Numbers for the check", addNumber: "Add a number",
   hint: "Start with + and the country code. Without + we use country code 1.",
   entry: (i: number) => `Number ${i + 1}`, drop: (i: number) => `Remove number ${i + 1}`,
   bad: "Check the country code and phone number.",
   apply: "Apply", cancel: "Cancel",
-  invalid: "Enter a name and a turn of 1 or more. Give an email address unless sending by text alone.",
+  invalid: "Enter a name and a turn of 1 or more. Give an email address unless sending by text or WhatsApp alone.",
   removing: (name: string) => `Remove ${name} from this draft?`,
   kept: "This person can't be removed here, because these fields were made from a text or a form:",
   fields: (n: number) => n === 1 ? "1 field belongs to this person:" : `${count.format(n)} fields belong to this person:`,
@@ -38,6 +38,11 @@ const locked = computed(() => !ready(props.work));
 const form = computed(() => props.work.form);
 const current = computed(() => people.value.find(p => p.id === form.value?.id));
 const sms = computed(() => props.work.base?.allowSmsDelivery);
+const whatsapp = computed(() => props.work.base?.allowWhatsappDelivery);
+const offered = (method: string) => method === "email" || !!(method.toLowerCase().endsWith("whatsapp") ? whatsapp.value : sms.value);
+/** Without set-up nobody has to read about WhatsApp. */
+const ways = computed(() => Object.entries(invitations).filter(([method]) => offered(method) || method === current.value?.delivery
+  || !method.toLowerCase().endsWith("whatsapp")));
 const auth = computed(() => props.work.base?.allowPhoneAuthentication);
 
 async function numberAt(index?: number) {
@@ -57,7 +62,7 @@ const heirs = computed(() => people.value.filter(p => p.eligible && p.id !== lea
 const called = (person: Person) => visible(person.name || person.role || person.id);
 // The server decides. This only catches what is plainly unfinished.
 const complete = computed(() => !!form.value?.name.trim() && (/^[^\s@]+@[^\s@]+$/.test(form.value.email.trim())
-  || (!form.value.email.trim() && form.value.delivery === "text"))
+  || (!form.value.email.trim() && ["text", "whatsapp"].includes(form.value.delivery)))
   && /^[1-9]\d{0,8}$/.test(form.value.order.trim()));
 
 async function save(edit: Edit) {
@@ -112,7 +117,7 @@ async function apply() {
     return;
   }
   const delivery = typed.delivery === "email" ? { method: typed.delivery } : { method: typed.delivery, address: typed.address };
-  if ((sms.value || delivery.method === "email") && !sameContact(now, { delivery })) edit.delivery = delivery;
+  if (offered(delivery.method) && !sameContact(now, { delivery })) edit.delivery = delivery;
   const check = typed.check === "none" ? { method: typed.check } : { method: typed.check, numbers: typed.numbers };
   if (typed.kind !== "carbonCopy" && (auth.value || check.method === "none") && !sameContact(now, { check })) edit.check = check;
   if (typed.id) edit.id = typed.id;
@@ -178,13 +183,13 @@ async function remove() {
         </label>
         <label>{{ words.name }} <input v-model="form.name" name="name" autocomplete="off" /></label>
         <label>{{ words.email }} <input v-model="form.email" name="email" type="text" inputmode="email" autocomplete="off" /></label>
-        <label v-if="sms || current?.address">{{ words.delivery }}
+        <label v-if="sms || whatsapp || current?.address">{{ words.delivery }}
           <select v-model="form.delivery" name="delivery">
-            <option v-for="(text, method) in invitations" :key="method" :value="method"
-              :disabled="!sms && method !== 'email' && method !== current?.delivery">{{ text }}</option>
+            <option v-for="[method, text] in ways" :key="method" :value="method"
+              :disabled="!offered(method) && method !== current?.delivery">{{ text }}</option>
           </select>
         </label>
-        <fieldset v-if="form.delivery !== 'email'" :disabled="!sms">
+        <fieldset v-if="form.delivery !== 'email'" :disabled="!offered(form.delivery)">
           <legend>{{ words.address }}</legend>
           <label>{{ words.country }} <input v-model="form.address.countryCode" name="country" inputmode="tel" autocomplete="off"
             :aria-invalid="work.badNumber === -1" :aria-describedby="work.badNumber === -1 ? 'bad-address' : undefined" /></label>

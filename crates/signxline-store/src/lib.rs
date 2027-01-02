@@ -73,7 +73,7 @@ pub use envelopes::{
     AuditEventRow, CustomFieldRow, Delivery, DisclosureRow, DocumentReflow, DocumentRow,
     EnvelopeFilter, EnvelopeKind, EnvelopeOrder, EnvelopeRow, GroupPlace, Host, Person, Phone,
     PhoneCheck, Purge, RecipientRow, ReflowKind, ReflowSettings, SenderFilter, SourceDocument,
-    StoredReflow, TemplateFilter, TemplateOrder, TemplateRow, Viewer,
+    StoredReflow, TemplateFilter, TemplateOrder, TemplateRow, Viewer, WHATSAPP,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};

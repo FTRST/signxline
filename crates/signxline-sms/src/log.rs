@@ -9,14 +9,16 @@ use uuid::Uuid;
 pub(crate) struct Log {
     dir: PathBuf,
     calls: bool,
+    whatsapp: bool,
 }
 
 impl Log {
-    pub(crate) fn new(dir: &Path, calls: bool) -> Result<Self, SmsConfigError> {
+    pub(crate) fn new(dir: &Path, calls: bool, whatsapp: bool) -> Result<Self, SmsConfigError> {
         prepare(dir).map_err(|_| SmsConfigError("dir must be writable and private (mode 0700)"))?;
         Ok(Self {
             dir: dir.into(),
             calls,
+            whatsapp,
         })
     }
 }
@@ -25,6 +27,9 @@ impl Log {
 impl Provider for Log {
     fn supports_calls(&self) -> bool {
         self.calls
+    }
+    fn supports_whatsapp(&self) -> bool {
+        self.whatsapp
     }
     async fn send(&self, message: Message<'_>) -> Outcome {
         let dir = self.dir.clone();

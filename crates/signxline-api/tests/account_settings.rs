@@ -116,6 +116,7 @@ fn defaults() -> Value {
         },
         "allowSMSDelivery": "false",
         "allowPhoneAuthentication": "false",
+        "allowWhatsAppDelivery": "false",
         "allowBulkSend": "true",
         "allowSigningGroups": "true",
         "maximumSigningGroups": "50",

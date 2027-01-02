@@ -195,7 +195,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
-  allowSmsDelivery?: boolean; allowPhoneAuthentication?: boolean;
+  allowSmsDelivery?: boolean; allowWhatsappDelivery?: boolean; allowPhoneAuthentication?: boolean;
   folder?: string; purgeAt?: string;
   documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[]; missing: Missing[];
   fields: FieldInfo[]; fieldTypes: FieldType[];
@@ -297,7 +297,7 @@ export type Edit = { op: TextOp; value: string }
   | { op: "removePerson"; id: string; deleteIds: string[]; assign: Assignment[] };
 export type Kind = "signer" | "carbonCopy" | "certifiedDelivery";
 export interface Address { countryCode: string; number: string }
-export type Invitation = { method: "email" } | { method: "text" | "both"; address: Address };
+export type Invitation = { method: "email" } | { method: "text" | "both" | "whatsapp" | "bothWhatsapp"; address: Address };
 export type Verification = { method: "none" } | { method: "text" | "call"; numbers: string[] };
 /** Without an accessCode the stored one stays, an empty one removes it. */
 export interface PersonEdit { op: "person"; id?: string; kind: Kind; name: string; email: string; order: number; accessCode?: string; delivery?: Invitation; check?: Verification }
@@ -305,7 +305,7 @@ export interface Assignment { fieldId: string; ownerId: string }
 export interface Person extends Id {
   address?: Address | null; verification?: Verification | null;
   kind: Kind; name: string; email: string; order: number;
-  delivery?: "email" | "text" | "both"; number?: string | null; check?: string | null;
+  delivery?: Invitation["method"]; number?: string | null; check?: string | null;
   embedded: boolean; eligible: boolean; role?: string; incomplete: boolean; hasCode: boolean; locked: boolean;
 }
 /** Those who act together, in the order of their turns. */
@@ -404,7 +404,7 @@ export type Proposal = { action: "move"; folder: "recyclebin" } | { action: "res
 export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
 export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
 /** Sent `now`, `later` with their turn, or at the `end`. */
-export interface MailInfo { channel?: "mail" | "text"; members?: number; name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
+export interface MailInfo { channel?: "mail" | "text" | "whatsapp"; members?: number; name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
 export interface Problem { target: "envelope" | "file" | "person" | "field" | "text"; path: string; message: string }
 /** What an action would do. Without a token it can't be confirmed. */
 export interface Review {

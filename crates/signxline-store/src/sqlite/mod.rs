@@ -265,6 +265,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "account_provider",
         sql: include_str!("../../migrations/sqlite/0041_account_provider.sql"),
     },
+    Migration {
+        version: 42,
+        name: "whatsapp",
+        sql: include_str!("../../migrations/sqlite/0042_whatsapp.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers

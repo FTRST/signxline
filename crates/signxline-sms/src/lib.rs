@@ -12,6 +12,7 @@ pub use report::{BadReport, Report};
 use reqwest::header::HeaderMap;
 use signxline_core::Secret;
 use uuid::Uuid;
+pub use words::Notice;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Number(Secret);
@@ -106,6 +107,21 @@ pub trait Texter: Send + Sync {
     async fn text(&self, id: Uuid, to: &Number, body: &str, report: Option<&str>) -> Outcome;
     async fn call(&self, id: Uuid, to: &Number, code: &str) -> Outcome;
     fn calls(&self) -> bool;
+    /// Sends the approved template of `notice` by WhatsApp, with the name of the
+    /// brand or account.
+    async fn whatsapp(
+        &self,
+        _id: Uuid,
+        _to: &Number,
+        _name: &str,
+        _notice: &Notice<'_>,
+        _report: Option<&str>,
+    ) -> Outcome {
+        Outcome::refused()
+    }
+    fn has_whatsapp(&self) -> bool {
+        false
+    }
     /// Reads what came to the address `url`, once it is sure who sent it.
     fn report(&self, _url: &str, _headers: &HeaderMap, _body: &[u8]) -> Result<Report, BadReport> {
         Err(BadReport::Denied)
@@ -131,12 +147,23 @@ enum Content<'a> {
     Call {
         code: &'a str,
     },
+    Whatsapp {
+        template: &'static str,
+        name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link: Option<&'a str>,
+        /// The words of the text, for a provider that takes them.
+        body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        report: Option<&'a str>,
+    },
 }
 
 #[async_trait]
 trait Provider: Send + Sync {
     async fn send(&self, message: Message<'_>) -> Outcome;
     fn supports_calls(&self) -> bool;
+    fn supports_whatsapp(&self) -> bool;
     fn read_report(
         &self,
         _url: &str,
@@ -170,6 +197,33 @@ impl<T: Provider> Texter for T {
     }
     fn calls(&self) -> bool {
         self.supports_calls()
+    }
+    async fn whatsapp(
+        &self,
+        id: Uuid,
+        to: &Number,
+        name: &str,
+        notice: &Notice<'_>,
+        report: Option<&str>,
+    ) -> Outcome {
+        if !self.supports_whatsapp() {
+            return Outcome::refused();
+        }
+        self.send(Message {
+            id,
+            to: to.e164(),
+            content: Content::Whatsapp {
+                template: notice.template(),
+                name: &words::sender(name),
+                link: notice.link(),
+                body: &notice.text(name),
+                report,
+            },
+        })
+        .await
+    }
+    fn has_whatsapp(&self) -> bool {
+        self.supports_whatsapp()
     }
     fn report(&self, url: &str, headers: &HeaderMap, body: &[u8]) -> Result<Report, BadReport> {
         self.read_report(url, headers, body)
