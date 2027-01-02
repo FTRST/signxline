@@ -1,7 +1,7 @@
 use crate::*;
 use signxline_core::{
     layout::{Direction, FontId, Metrics},
-    tabs::{TabType, default_size},
+    tabs::{RADIO_SIZE, TabType, default_size},
 };
 use signxline_fonts::Fonts;
 use unicode_bidi::{BidiInfo, Level, ParagraphBidiInfo};
@@ -34,6 +34,17 @@ pub(crate) struct Line {
     pub height: f32,
     pub baseline: f32,
     pub pieces: Vec<Piece>,
+    /// A line that is one picture (#116): no pieces, its height the
+    /// picture's, its baseline the picture's bottom.
+    pub picture: Option<LinePicture>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct LinePicture {
+    /// Its place in the layout's pictures.
+    pub index: usize,
+    pub width: f32,
+    /// No `alt`: drawn as an artifact.
+    pub decorative: bool,
 }
 #[derive(Clone)]
 pub(crate) struct Piece {
@@ -61,6 +72,9 @@ impl SpotKind {
             Self::Text => TabType::Text,
             Self::Number => TabType::Number,
             Self::Checkbox => TabType::Checkbox,
+            Self::List => TabType::List,
+            Self::Note => TabType::Note,
+            Self::Radio => TabType::RadioGroup,
             Self::Company => TabType::Company,
             Self::Title => TabType::Title,
         }
@@ -189,14 +203,36 @@ pub(crate) fn lines(
                 if spans[span].0 != end
                     || a.width.is_some_and(|w| {
                         !(24..=400).contains(&w)
-                            || matches!(a.kind, SpotKind::Sign | SpotKind::Checkbox)
+                            || matches!(
+                                a.kind,
+                                SpotKind::Sign | SpotKind::Checkbox | SpotKind::Radio
+                            )
                     })
                 {
                     return Err(Invalid);
                 }
-                let (w, h) = default_size(a.kind.tab(), None, None, (a.width.map(u32::from), None))
-                    .ok_or(Invalid)?;
+                // A radio has the size of a radio of a JSON group (D-0003).
+                let (w, h) = if a.kind == SpotKind::Radio {
+                    RADIO_SIZE
+                } else {
+                    default_size(a.kind.tab(), None, None, (a.width.map(u32::from), None))
+                        .ok_or(Invalid)?
+                };
                 p.width = w as f32;
+                // A field the source gave no width to takes the room there
+                // is, down to the narrowest width a source may ask for: a
+                // table of four columns has cells narrower than a text
+                // field's usual 120 points (example 038, #116).
+                if a.width.is_none()
+                    && !matches!(
+                        a.kind,
+                        SpotKind::Sign | SpotKind::Checkbox | SpotKind::Radio
+                    )
+                    && p.width > width
+                    && width >= 24.
+                {
+                    p.width = width.floor();
+                }
                 p.ascent = h as f32;
                 p.descent = 2.5;
                 p.spot = Some(a.clone());
@@ -460,6 +496,7 @@ fn finish(
         height: baseline + below,
         baseline,
         pieces,
+        picture: None,
     }))
 }
 
@@ -526,6 +563,30 @@ mod tests {
             lines(&[spot], 140., &style, &fonts, 50_000).unwrap()[0].baseline,
             40.
         );
+        // A field without a width takes the room there is, down to 24.
+        let field = |width| FilledInline::Spot {
+            attrs: Spot {
+                id: "qty".into(),
+                role: "a".into(),
+                kind: SpotKind::Number,
+                label: None,
+                width,
+                required: None,
+            },
+        };
+        let laid = lines(&[field(None)], 100.5, &style, &fonts, 50_000).unwrap();
+        assert_eq!(laid[0].pieces[0].width, 100.);
+        let laid = lines(&[field(None)], 300., &style, &fonts, 50_000).unwrap();
+        assert_eq!(laid[0].pieces[0].width, 120.);
+        assert!(matches!(
+            lines(&[field(None)], 23., &style, &fonts, 50_000),
+            Err(RenderError::SpotTooWide(id)) if id == "qty"
+        ));
+        // A width the source asked for is kept, or refused.
+        assert!(matches!(
+            lines(&[field(Some(120))], 100., &style, &fonts, 50_000),
+            Err(RenderError::SpotTooWide(id)) if id == "qty"
+        ));
         let marked = lines(
             &[
                 FilledInline::Text {

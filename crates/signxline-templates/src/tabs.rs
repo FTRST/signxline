@@ -32,6 +32,7 @@ impl Rendered {
                     | SpotKind::Title
                     | SpotKind::Company
                     | SpotKind::Checkbox
+                    | SpotKind::List
             ) {
                 tab.required = Some(s.required.to_string());
             }

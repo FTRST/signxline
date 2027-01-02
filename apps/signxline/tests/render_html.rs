@@ -44,6 +44,8 @@ fn job(source: &[u8]) -> HtmlJob {
             label: None,
             required: None,
             width: None,
+            group_name: None,
+            values: Vec::new(),
         }],
         made_at: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
     }
@@ -199,7 +201,14 @@ mod child {
 
     #[test]
     fn the_child_answers_as_this_process_does() {
-        for source in [SOURCE.as_bytes(), b"<p>a<img src=x></p>", b"\xff"] {
+        // A picture is decoded and written again inside the child (#116).
+        let picture = b"<p>a<img alt=\"dot\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\"></p>";
+        for source in [
+            SOURCE.as_bytes(),
+            b"<p>a<img src=x></p>",
+            b"\xff",
+            picture.as_slice(),
+        ] {
             let job = job(source);
             let mut expected = summary(&local(&job));
             if expected.get("refused").is_none() {

@@ -72,6 +72,10 @@ pub fn router(state: Arc<SigningState>) -> Router {
             get(crate::reflow::reflow),
         )
         .route(
+            "/signing/api/sessions/{id}/documents/{doc}/reflow/images/{n}",
+            get(crate::reflow::picture),
+        )
+        .route(
             "/signing/api/sessions/{id}/documents/{doc}/pages/{page}/text",
             get(crate::content::text),
         )

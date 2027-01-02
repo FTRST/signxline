@@ -3243,10 +3243,11 @@ explicit opt-out.
 
 - **Basis:** DocuSign's guide lists the HTML tags a responsive document may
   use. What happens to the rest is not described.
-- **Status:** Built in Plan 2.4.
+- **Status:** Built in Plan 2.4; images and merged cells added for issue
+  #116.
 - **Decision:** Map each listed tag to the template format's blocks and
   spots, or refuse it by name. Refuse `<sub>`, `<sup>`, `<s>`, `<strike>`,
-  `<del>`, `<script>`, images, merged cells, the inline styles that strike
+  `<del>`, `<script>`, `<map>`, `<picture>`, the inline styles that strike
   text or set it as a subscript or superscript, and text hidden by inline
   style (`display: none`, `visibility: hidden`, zero size or opacity, the
   `font` shorthand with a zero size included, the `hidden` attribute), and
@@ -3265,10 +3266,41 @@ explicit opt-out.
   unknown font size, is refused. A list inside a heading becomes lines of
   the heading. Ignore `<style>`, `<link>` and `<base>` and log their names.
   `number` is a spot kind of the resolved document only.
+  - **Images (#116).** `<img>` is read when `src` is a `data:` URL of a PNG,
+    JPEG or GIF; any other source is refused by name. The render worker
+    decodes it, after checking the header against 4096 pixels a side,
+    16 million pixels, 64 MiB decoded for the whole source and 100 pictures,
+    and writes it again (PNG and GIF as an 8-bit PNG showing the first
+    frame, JPEG as a JPEG at quality 90), turned first the way its Exif
+    orientation says, as a browser shows it; only those bytes, at most 8 MiB
+    for all pictures, are kept and drawn. `alt` (200 characters, like
+    `title`) tags it as a `Figure`; without `alt` it is an artifact.
+    `width` and `height` (whole pixels read as points, 1 to 10000) size it,
+    one of them keeping the ratio, neither giving its pixel size at 72 per
+    inch, and it is made smaller to fit its column and one page. The
+    styles that size a picture are refused on `<img>` by name, so one way
+    sizes it. An image inside a paragraph, list item or cell starts a block
+    of its own there (the PDF and the text view show the same; nothing is
+    lost, and true inline pictures would be a change of their own, agreed
+    with the maintainer on #116); inside a heading, or carrying a field, it
+    is refused.
+    A style that shows a picture (`url(…)`, `image-set(…)`, `element(…)`,
+    …, whatever the property) is refused by name, since dropping it would
+    hide a picture; gradients are dropped like any other look.
+  - **Merged cells (#116).** `colspan` and `rowspan` take 1 to 12, in
+    digits. Cells are placed on the grid as a browser places them; a cell
+    overlapping one coming down from above, a `rowspan` past the last row,
+    or an empty column before a covered one is refused naming the row.
+    Spanned columns count toward the 12. Rows joined by a `rowspan` move to
+    the next page together; a group taller than one page is
+    `UNABLE_TO_LOAD_DOCUMENT`. Rules stop where a merged cell passes, and
+    the PDF tags carry `ColSpan` and `RowSpan`. Native templates still
+    refuse spans.
 - **Rationale:** The signer must see what the sender wrote. Ignoring a tag
-  that hides or strikes text would change what is signed.
-- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4 and §4.3; [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/). Images, merged cells and the
-  refused field kinds are the follow-up in issue #116.
+  that hides or strikes text would change what is signed. A browser fills a
+  hole in a table and moves the cells after it, so a table that isn't
+  filled exactly would look different to the signer than to the sender.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4 and §4.3; [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/); [issue #116 design](../superpowers/specs/2027-01-01-signxline-116-responsive-sources-design.md), §3 and §4.
 
 ## D-0242: The fields of `htmlDefinition`
 
@@ -3340,12 +3372,23 @@ explicit opt-out.
 ## D-0244: The phone-friendly view
 
 - **Basis:** signxline's own signing page.
-- **Status:** Built in Plan 2.4.
+- **Status:** Built in Plan 2.4; the tree's pictures, cell spans and list, radio and note spots added for issue #116.
 - **Decision:** The signing app fetches a JSON tree for each document when it
   is opened and draws it with its own components, never the sender's markup.
   It honours `maxScreenWidth` and the toggle. Another recipient's field shows
   only its kind. When a field of the signer was moved or added after the
   layout, the document has no tree and shows its pages.
+  - **Issue #116.** The tree gains `image` nodes (`ref`, `width`, `height`,
+    `alt`); the app fetches picture `ref` from
+    `GET /signing/api/sessions/{id}/documents/{doc}/reflow/images/{n}`,
+    which answers the stored bytes with a fixed `Content-Type`, `nosniff`,
+    `inline` and `private, no-store`, under the same access as the tree,
+    and 404 past the last picture. Table cells carry `colspan` and
+    `rowspan` when not 1. A list is the signer's `select`, a radio is one
+    option of its group's field, a note the read-only text the pages show;
+    another signer's is `{"other": "list"}`, `"radio"` or `"note"` and its
+    text isn't sent. The previews write a picture as `<img>` with a `data:`
+    URL of the stored bytes.
 - **Rationale:** Sender HTML must never run in the signing page.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §6.
 
@@ -3376,24 +3419,44 @@ explicit opt-out.
 
 - **Basis:** DocuSign's guide describes field tags and JSON markers. Many
   details are not described.
-- **Status:** Built in Plan 2.4.
-- **Decision:** Take fields from `data-ds-type` tags in ten kinds and from
-  `{{"tabLabel": ...}}` markers that a request tab names. A request tab on an
+- **Status:** Built in Plan 2.4; list, radioGroup and note fields and the narrowing of wide fields added for issue #116.
+- **Decision:** Take fields from `data-ds-type` tags in thirteen kinds and from
+  `{{"tabLabel": ...}}` and `{{"groupName": ..., "value": ...}}` markers
+  that a request tab names. A request tab on an
   HTML document loses its position and anchor fields; without a marker it is
   refused, with a message that anchors don't work in HTML sources. A tag
   without a role or recipient takes the only signer; `name` is optional and
   generated as `<kind>_<n>`; `<ds-signature>` counts as empty. Accept
   `value`, `checked`, `readonly` and `maxlength` where the tab type has the
-  field; refuse `disabled`, `pattern`, conditional and shared attributes and
-  the kinds `list`, `radioGroup` and `note`. A tag's field is required
+  field; refuse `disabled`, `pattern`, conditional and shared attributes. A
+  tag's field is required
   unless it says `required="false"`, a checkbox optional unless it says
   `required`. `width` (24 to 400 points) sizes a tag's field or a marker's
   tab in the layout, except a signature's or a checkbox's, which have their
   own size (on a tag it is refused, on a marker's tab ignored). A marker's tab
   takes the size the layout gave its spot: its `width` and `height` become
   the spot's, a `fontSize` doesn't make it taller, and `scaleValue` is
-  ignored and logged. Each placed field passes the
+  ignored and logged. A field without a `width` (other than a signature, a
+  checkbox or a radio) that is wider than the room on its line narrows to
+  that room, down to 24 points, and its tab takes that width: a text or
+  number field's usual 120 points don't fit a cell of a table of four
+  columns (example 038's form, #116). Each placed field passes the
   same tab rules as a JSON tab, and a refusal names the field in the source.
+  - **List, radio and note fields (#116).** `list` comes from
+    `<select data-ds-type="list">` with 1 to 100 `<option>`s (text and
+    `value` 1 to 100 characters each, at most one `selected`, no other
+    attribute, no `optgroup` or other content), or from a `listTabs` item's
+    marker, which keeps its `listItems`. A radio group comes from
+    `<input type="radio" data-ds-type="radioGroup" name="G" value="V">`
+    (our choice: the guide shows none) — the radios of one name are one
+    `radioGroupTabs` item of one recipient, with unique values and at most
+    one `checked` — or from the guide's `{{"groupName": "G", "value":
+    "V"}}` markers, one for each radio of a request's group, whose values
+    must then be unique and not blank. A radio tag may not take a request
+    group's name. `note` comes from `data-ds-type="note"` with a `value` or
+    its text (not both), or from a `noteTabs` item's marker; `required`,
+    `readonly`, `maxlength` and `checked` on it are refused by name. These
+    kinds pass the account's switches as JSON tabs do.
   A field is never dropped without a word: one on `<li>`, on a table's own
   tags (`tr`, `td`, `th`, `thead`, `tbody`, `tfoot`, `caption`) or on a tag
   the reader passes over (`style`, `col`, …) is refused by name, and
@@ -3430,12 +3493,20 @@ explicit opt-out.
 ## D-0249: Storage of a reflowed document
 
 - **Basis:** signxline's own storage.
-- **Status:** Built in Plan 2.4.
+- **Status:** Built in Plan 2.4; version 2 of the stored document and its migration added for issue #116.
 - **Decision:** One migration adds nullable `reflow_kind`,
   `reflow_document`, `reflow_max_screen_width`, `reflow_toggle`,
   `reflow_header_label` and `reflow_remove_empty_tags` to `document`; the
   HTML as sent is the document's existing source. Replacing, deleting or
   purging a document also removes its source. Parse with `html5ever`.
+  - **Issue #116.** Pictures are kept inside the stored resolved document,
+    as base64 of the rewritten bytes; no new column or table. A document
+    with pictures, merged cells, or list, radio or note spots is stored as
+    version 2, and every other document as version 1, as before. A server
+    older than #116 answers `500` for a version-2 document, so a migration
+    of its own that changes no table is marked `oldest-server: this`: all
+    servers stop once for the upgrade instead of failing a signer midway
+    (maintainer, #116).
 - **Rationale:** Older documents read NULL and behave as before. Servers older
   than the migration must not replace such a document, so it is marked
   `oldest-server: this`.

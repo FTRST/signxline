@@ -13,6 +13,8 @@ The desktop app has versions and releases of its own.
 
 Stop **all** servers and workers before `signxline migrate`. An older one doesn't know
 that a key is for an account's members only, or that a brand is for some groups only.
+An older one also can't show a signer an HTML document with pictures, merged cells,
+lists, radio groups or notes, and would answer with an error.
 
 ### Added
 
@@ -36,6 +38,9 @@ that a key is for an account's members only, or that a brand is for some groups 
   or `email` with `user_name`) and sorted (`order_by`, `order`). Orders it can't do are
   refused; before, all of these were ignored.
 - The API and webhooks give the reason of a recipient who declined (`declinedReason`).
+- HTML sources (`documents[].htmlDefinition`) can hold pictures as `data:` PNG,
+  JPEG or GIF, merged table cells, and drop-down lists, radio groups and notes.
+  Signers see them in the text view too.
 - If a text turns out not to have arrived, the sender gets a mail and the history says so.
   Twilio and your own adapter can report it.
 - The console has a page for the operator of the server: all accounts with their use, limits

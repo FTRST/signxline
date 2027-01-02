@@ -184,14 +184,18 @@ fn refused_tags_named() {
 
 #[test]
 fn merged_cells_and_hidden_text_refused() {
-    refused(
-        "<table><tr><td colspan=\"2\">x</td></tr></table>",
-        "colspan other than 1",
-    );
-    refused(
-        "<table><tr><td rowspan=\"3\">x</td></tr></table>",
-        "rowspan other than 1",
-    );
+    for span in ["0", "13", "2x", "", "1.5", "+2", "002"] {
+        refused(
+            &format!("<table><tr><td colspan=\"{span}\">x</td></tr></table>"),
+            "colspan must be a whole number from 1 to 12",
+        );
+    }
+    for span in ["0", "13", "2x", "", "1.5", "+2", "002"] {
+        refused(
+            &format!("<table><tr><td rowspan=\"{span}\">x</td></tr></table>"),
+            "rowspan must be a whole number from 1 to 12",
+        );
+    }
     for style in [
         "display:none",
         "DISPLAY : NONE !important",
@@ -381,10 +385,16 @@ fn field_elements() {
     }
     refused(
         "<span data-ds-type=\"radioGroup\"></span>",
-        "\"radioGroup\"",
+        "A radioGroup field is an <input",
     );
-    refused("<span data-ds-type=\"list\"></span>", "\"list\"");
-    refused("<span data-ds-type=\"note\"></span>", "\"note\"");
+    refused(
+        "<span data-ds-type=\"list\"></span>",
+        "A list field is a <select>",
+    );
+    refused(
+        "<span data-ds-type=\"note\"></span>",
+        "A note field needs its text",
+    );
     refused(
         "<ds-signature data-ds-type=\"text\"></ds-signature>",
         "contradicts",
@@ -516,6 +526,244 @@ fn field_attributes() {
     );
 }
 
+/// #116, spec §5.1: a `<select data-ds-type="list">` is a drop-down whose
+/// `<option>`s are its items; its options are never read as text.
+#[test]
+fn list_fields() {
+    let doc = read(
+        "<p>Colour: <select data-ds-type=\"list\" name=\"colour\" title=\"Pick one\">\
+         <option value=\"r\">Red</option>\n  <option value=\"g\" selected>  Dark\n green </option>\
+         </select> done</p>",
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>Colour: <span data-ds-type=\"list\" data-ds-role=\"Signer\" data-tab-label=\"colour\">Pick one</span> done</p></div>"
+    );
+    let t = &doc.tabs[0];
+    assert_eq!((t.spot.as_str(), t.kind), ("colour", SpotKind::List));
+    let items: Vec<_> = t
+        .input
+        .list_items
+        .iter()
+        .map(|i| (i.text.as_deref(), i.value.as_deref(), i.selected.as_deref()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            (Some("Red"), Some("r"), None),
+            (Some("Dark green"), Some("g"), Some("true"))
+        ]
+    );
+    assert_eq!(t.input.required.as_deref(), Some("true"));
+    assert!(doc.filled.has_new_field_kinds());
+    assert!(
+        !read("<p><span data-ds-type=\"text\"></span></p>")
+            .unwrap()
+            .filled
+            .has_new_field_kinds()
+    );
+    // A list in a table cell is found too.
+    assert!(read(
+        "<table><tr><td><select data-ds-type=\"list\"><option value=\"a\">A</option></select></td></tr></table>"
+    )
+    .unwrap()
+    .filled
+    .has_new_field_kinds());
+    let opt = |o: &str| format!("<p><select data-ds-type=\"list\">{o}</select></p>");
+    refused(&opt(""), "1 to 100 options");
+    refused(
+        &opt(&"<option value=\"v\">t</option>".repeat(101)),
+        "1 to 100 options",
+    );
+    read(&opt(&"<option value=\"v\">t</option>".repeat(100))).unwrap();
+    refused(
+        &opt("<option value=\"a\" selected>A</option><option value=\"b\" selected>B</option>"),
+        "At most one option",
+    );
+    refused(&opt("<option>A</option>"), "needs a value");
+    refused(&opt("<option value=\"\">A</option>"), "needs a value");
+    refused(
+        &opt("<option value=\"a\"> </option>"),
+        "text must be 1 to 100",
+    );
+    refused(
+        &opt(&format!("<option value=\"a\">{}</option>", "x".repeat(101))),
+        "text must be 1 to 100",
+    );
+    read(&opt(&format!(
+        "<option value=\"{0}\">{0}</option>",
+        "x".repeat(100)
+    )))
+    .unwrap();
+    refused(
+        &opt(&format!("<option value=\"{}\">A</option>", "x".repeat(101))),
+        "needs a value",
+    );
+    refused(
+        &opt("<option value=\"a\" style=\"display:none\">A</option>"),
+        "takes only value and selected: style",
+    );
+    refused(
+        &opt("<optgroup label=\"g\"><option value=\"a\">A</option></optgroup>"),
+        "<optgroup> isn't read",
+    );
+    refused(&opt("hello<option value=\"a\">A</option>"), "not text");
+    for a in ["value=\"a\"", "checked", "maxlength=\"3\""] {
+        refused(
+            &format!(
+                "<p><select data-ds-type=\"list\" {a}><option value=\"a\">A</option></select></p>"
+            ),
+            "isn't taken by a list field",
+        );
+    }
+    refused(
+        "<p><input data-ds-type=\"list\"></p>",
+        "A list field is a <select>",
+    );
+}
+
+#[test]
+fn note_fields() {
+    // The text inside is the note's value, never read as text of the page.
+    let doc = read(
+        "<p>See <span data-ds-type=\"note\" name=\"n\" title=\"Terms\">  Pay\n within  30 days </span> now</p>",
+    )
+    .unwrap();
+    assert_eq!(
+        html(&doc.filled).unwrap(),
+        "<div lang=\"en\"><p>See <span data-ds-type=\"note\" data-ds-role=\"Signer\" data-tab-label=\"n\">Terms</span> now</p></div>"
+    );
+    let t = &doc.tabs[0];
+    assert_eq!((t.spot.as_str(), t.kind), ("n", SpotKind::Note));
+    assert_eq!(t.input.value.as_deref(), Some("Pay within 30 days"));
+    // A note is read-only: its tab says nothing of required.
+    assert_eq!(t.input.required, None);
+    assert!(doc.filled.has_new_field_kinds());
+    // Or its value.
+    let doc = read("<p><span data-ds-type=\"note\" value=\"Hello\"></span></p>").unwrap();
+    assert_eq!(doc.tabs[0].input.value.as_deref(), Some("Hello"));
+    refused(
+        "<p><span data-ds-type=\"note\" value=\"a\">b</span></p>",
+        "not both",
+    );
+    refused(
+        "<p><span data-ds-type=\"note\">  </span></p>",
+        "A note field needs its text",
+    );
+    refused(
+        "<p><span data-ds-type=\"note\" value=\" \"></span></p>",
+        "A note field needs its text",
+    );
+    refused(
+        "<p><span data-ds-type=\"note\">a <b>b</b></span></p>",
+        "holds only text",
+    );
+    for a in ["required", "readonly", "maxlength=\"3\"", "checked"] {
+        refused(
+            &format!("<p><span data-ds-type=\"note\" {a}>x</span></p>"),
+            "isn't taken by a note field",
+        );
+    }
+}
+
+#[test]
+fn radio_fields() {
+    // The radios of one name are one group; each is a spot of its own.
+    let source = "<p>Pay by <input type=\"radio\" data-ds-type=\"radioGroup\" name=\"pay\" value=\"Card\" checked> card \
+         or <input type=\"Radio\" data-ds-type=\"radioGroup\" name=\"pay\" value=\"Bank\" title=\"Bank\"> bank</p>";
+    let doc = read(source).unwrap();
+    assert_eq!(doc.tabs.len(), 2);
+    let (a, b) = (&doc.tabs[0], &doc.tabs[1]);
+    assert_eq!((a.kind, b.kind), (SpotKind::Radio, SpotKind::Radio));
+    assert_ne!(a.spot, b.spot);
+    for t in [a, b] {
+        assert_eq!(t.input.group_name.as_deref(), Some("pay"));
+        assert_eq!(t.input.tab_label, None);
+        assert_eq!(t.input.required.as_deref(), Some("true"));
+    }
+    assert_eq!(a.input.value.as_deref(), Some("Card"));
+    assert_eq!(a.input.selected.as_deref(), Some("true"));
+    assert_eq!(
+        (b.input.value.as_deref(), b.input.selected.as_deref()),
+        (Some("Bank"), None)
+    );
+    assert!(doc.filled.has_new_field_kinds());
+    // The group survives the render worker's pipe.
+    let wire: HtmlTab = serde_json::from_value(serde_json::to_value(a).unwrap()).unwrap();
+    assert_eq!(wire.input.group_name.as_deref(), Some("pay"));
+    // Each radio is laid out with a radio's size.
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(r.spots.len(), 2);
+    assert!(
+        r.spots.iter().all(|s| (s.width, s.height) == (12, 12)),
+        "{:?}",
+        r.spots
+    );
+    let radio =
+        |attrs: &str| format!("<p><input type=\"radio\" data-ds-type=\"radioGroup\" {attrs}></p>");
+    refused(&radio("value=\"a\""), "A radio needs a name");
+    refused(&radio("name=\"g\""), "A radio's value must be");
+    refused(&radio("name=\"g\" value=\" \""), "A radio's value must be");
+    refused(
+        &radio(&format!("name=\"g\" value=\"{}\"", "a".repeat(101))),
+        "A radio's value must be",
+    );
+    assert!(read(&radio(&format!("name=\"g\" value=\"{}\"", "a".repeat(100)))).is_ok());
+    refused(
+        &radio("name=\"g\" value=\"a\" maxlength=\"3\""),
+        "maxlength isn't taken by a radio",
+    );
+    refused(
+        &radio("name=\"g\" value=\"a\" width=\"40\""),
+        "width isn't taken by a radio field",
+    );
+    refused(
+        "<p><span data-ds-type=\"radioGroup\" name=\"g\" value=\"a\"></span></p>",
+        "field is an <input type=",
+    );
+    refused(
+        "<p><input type=\"checkbox\" data-ds-type=\"radioGroup\" name=\"g\" value=\"a\"></p>",
+        "field is an <input type=",
+    );
+    refused(
+        &format!(
+            "{}{}",
+            radio("name=\"g\" value=\"a\""),
+            radio("name=\"g\" value=\"a\"")
+        ),
+        "Two radios of the group",
+    );
+    refused(
+        &format!(
+            "{}{}",
+            radio("name=\"g\" value=\"a\" checked"),
+            radio("name=\"g\" value=\"b\" checked")
+        ),
+        "More than one radio of the group",
+    );
+    // A group is one recipient's.
+    let two = [signer("1", "Buyer"), signer("2", "Seller")];
+    let p = problems(read_html(
+        &format!(
+            "{}{}",
+            radio("name=\"g\" value=\"a\" data-ds-role=\"Buyer\""),
+            radio("name=\"g\" value=\"b\" data-ds-role=\"Seller\"")
+        ),
+        &settings(),
+        &two,
+        &[],
+    ));
+    assert!(p.contains("are for different recipients"), "{p}");
+    // The kind name alone is no field kind of a source.
+    refused(
+        "<p><input type=\"radio\" data-ds-type=\"radio\" name=\"g\" value=\"a\"></p>",
+        "isn't a field kind",
+    );
+}
+
 fn tab(label: &str, anchor: bool) -> MarkerTab {
     MarkerTab {
         kind: SpotKind::Text,
@@ -525,7 +773,120 @@ fn tab(label: &str, anchor: bool) -> MarkerTab {
         label: Some("Label".into()),
         required: Some(true),
         width: Some(100),
+        group_name: None,
+        values: Vec::new(),
     }
+}
+
+fn radio_tab(group: &str, values: &[&str]) -> MarkerTab {
+    MarkerTab {
+        kind: SpotKind::Radio,
+        recipient_id: "1".into(),
+        tab_label: String::new(),
+        anchor: false,
+        label: None,
+        required: None,
+        width: None,
+        group_name: Some(group.into()),
+        values: values.iter().map(|v| (*v).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn radio_markers() {
+    let s = settings();
+    let one = [signer("1", "Signer")];
+    // Each radio of a request group is placed by its own marker.
+    let doc = read_html(
+        "<p>{{\"groupName\": \"pay\", \"value\": \"Card\"}} card or \
+         {{ \"value\": \"Bank\", \"groupName\": \"pay\" }} bank</p>",
+        &s,
+        &one,
+        &[radio_tab("pay", &["Card", "Bank"])],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let placed: Vec<_> = doc
+        .tabs
+        .iter()
+        .map(|t| {
+            (
+                t.kind,
+                t.marker,
+                t.input.group_name.as_deref(),
+                t.input.value.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        placed,
+        [
+            (SpotKind::Radio, Some(0), Some("pay"), Some("Card")),
+            (SpotKind::Radio, Some(0), Some("pay"), Some("Bank")),
+        ]
+    );
+    assert_ne!(doc.tabs[0].spot, doc.tabs[1].spot);
+    assert!(doc.filled.has_new_field_kinds());
+    // The value survives the render worker's pipe.
+    let wire: HtmlTab =
+        serde_json::from_value(serde_json::to_value(&doc.tabs[1]).unwrap()).unwrap();
+    assert_eq!(wire.input.value.as_deref(), Some("Bank"));
+    let card = "{{\"groupName\": \"pay\", \"value\": \"Card\"}}";
+    let pay = [radio_tab("pay", &["Card", "Bank"])];
+    // A radio without its marker.
+    let p = problems(read_html(&format!("<p>{card}</p>"), &s, &one, &pay));
+    assert!(
+        p.contains("tabs/0 missing") && p.contains("\"Bank\""),
+        "{p}"
+    );
+    // Two markers for one radio.
+    let p = problems(read_html(&format!("<p>{card}{card}</p>"), &s, &one, &pay));
+    assert!(p.contains("more than one marker"), "{p}");
+    // A value or a group the request hasn't got.
+    let p = problems(read_html(
+        "<p>{{\"groupName\": \"pay\", \"value\": \"Cash\"}}</p>",
+        &s,
+        &one,
+        &pay,
+    ));
+    assert!(p.contains("no radio with the value \"Cash\""), "{p}");
+    let p = problems(read_html(&format!("<p>{card}</p>"), &s, &one, &[]));
+    assert!(
+        p.contains("No radio group") && p.contains("reference"),
+        "{p}"
+    );
+    let p = problems(read_html(
+        &format!("<p>{card}</p>"),
+        &s,
+        &one,
+        &[radio_tab("pay", &["Card"]), radio_tab("pay", &["Card"])],
+    ));
+    assert!(p.contains("Several radio groups"), "{p}");
+    // A tabLabel marker doesn't name a radio group.
+    let p = problems(read_html(
+        "<p>{{\"tabLabel\": \"\"}}</p>",
+        &s,
+        &one,
+        &[radio_tab("pay", &["Card"])],
+    ));
+    assert!(p.contains("No tab of this document"), "{p}");
+    // A marker with other keys.
+    let p = problems(read_html(
+        "<p>{{\"groupName\": \"pay\", \"value\": \"Card\", \"x\": 1}}</p>",
+        &s,
+        &one,
+        &pay,
+    ));
+    assert!(p.contains("must be"), "{p}");
+    // A radio tag can't join a request group.
+    let p = problems(read_html(
+        &format!(
+            "<p>{card} <input type=\"radio\" data-ds-type=\"radioGroup\" name=\"pay\" value=\"Bank\"></p>"
+        ),
+        &s,
+        &one,
+        &pay,
+    ));
+    assert!(p.contains("radio tags name a group of their own"), "{p}");
 }
 
 #[test]
@@ -901,7 +1262,502 @@ fn styles_are_tokenized_as_css_tokenizes_them() {
             "The style display: none",
         );
     }
-    shown("<p style=\"background:url('a;b');color:red\">x</p>");
-    shown("<p style=\"background:url(a/*b*/c);color:red\">x</p>");
+    // A `;` or comment inside `url(…)` is its own text: only the picture
+    // is refused (spec §3.4), never a declaration read out of it.
+    for style in [
+        "background:url('a;display:none');color:red",
+        "background:url(a/*;display:none*/c);color:red",
+    ] {
+        let p = problems(read(&format!("<p style=\"{style}\">x</p>")));
+        assert!(
+            p.contains("The style background shows a picture") && !p.contains("display"),
+            "{style}: {p}"
+        );
+    }
     shown("<p style=\"font-family:'a)b';color:rgb(0,0,0)\">x</p>");
+}
+
+#[test]
+fn merged_rows_kept() {
+    // A cell spans its rows; the cells of the rows below go in the first
+    // columns it doesn't cover, and a short row is filled at its end.
+    assert_eq!(
+        shown(
+            "<table><tr><th>a</th><th>b</th><th>c</th></tr>\
+             <tr><td rowspan=\"2\">x</td><td>y</td><td>z</td></tr>\
+             <tr><td>v</td></tr>\
+             <tr><td colspan=\"2\" rowspan=\"2\">w</td><td>u</td></tr>\
+             <tr><td>t</td></tr></table>"
+        ),
+        "<table><tr><th><p>a</p></th><th><p>b</p></th><th><p>c</p></th></tr>\
+         <tr><td rowspan=\"2\"><p>x</p></td><td><p>y</p></td><td><p>z</p></td></tr>\
+         <tr><td><p>v</p></td><td><p></p></td></tr>\
+         <tr><td colspan=\"2\" rowspan=\"2\"><p>w</p></td><td><p>u</p></td></tr>\
+         <tr><td><p>t</p></td></tr></table>"
+    );
+    // A row without cells counts when a cell spans rows, as in a browser.
+    assert_eq!(
+        shown("<table><tr><td rowspan=\"2\">x</td><td>y</td></tr><tr></tr></table>"),
+        "<table><tr><td rowspan=\"2\"><p>x</p></td><td><p>y</p></td></tr>\
+         <tr><td><p></p></td></tr></table>"
+    );
+    // The reflowed tree carries the span, and the stored form too.
+    let doc = read("<table><tr><td rowspan=\"2\">x</td><td>y</td></tr><tr><td>z</td></tr></table>")
+        .unwrap();
+    let tree = reflow_tree(&doc.filled, |_| None).unwrap().to_string();
+    assert!(tree.contains(r#""rowspan":2"#), "{tree}");
+    assert_eq!(tree.matches("rowspan").count(), 1, "{tree}");
+    assert!(doc.filled.has_merged_cells());
+    // What was read is laid out, a field in a cell spanning rows too.
+    let doc = read(
+        "<table><tr><td rowspan=\"2\">x <ds-signature></ds-signature></td><td>a</td></tr>\
+         <tr><td>b</td></tr></table>",
+    )
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(r.spots.len(), 1);
+}
+
+#[test]
+fn merged_rows_must_fit_the_grid() {
+    // A cell of a row below that runs into a cell coming down.
+    refused(
+        "<table><tr><td>a</td><td rowspan=\"2\">b</td></tr>\
+         <tr><td colspan=\"2\">c</td></tr></table>",
+        "/html[1]/body[1]/table[1]/tbody[1]/tr[2] invalid Row 2 of the table \
+         has a cell that overlaps one coming down from a row above.",
+    );
+    // A span below the last row.
+    refused(
+        "<table><tr><td>a</td></tr><tr><td rowspan=\"2\">b</td></tr></table>",
+        "Row 2 of the table has a rowspan that reaches below the table's last row.",
+    );
+    // An empty column before one a cell from above covers.
+    refused(
+        "<table><tr><td>a</td><td>b</td><td rowspan=\"2\">c</td></tr>\
+         <tr><td>d</td></tr></table>",
+        "Row 2 of the table leaves column 2 empty before a cell coming down from a row above.",
+    );
+    // Columns a span brings down count toward the 12.
+    refused(
+        "<table><tr><td colspan=\"11\">a</td><td rowspan=\"2\">b</td></tr>\
+         <tr><td colspan=\"11\">c</td><td>d</td></tr></table>",
+        "at most 12 columns",
+    );
+}
+
+#[test]
+fn merged_columns_kept() {
+    // A cell spans its columns; a short row is filled at its end.
+    assert_eq!(
+        shown(
+            "<table><tr><th>a</th><th>b</th><th>c</th></tr>\
+             <tr><td colspan=\"2\">x</td><td>y</td></tr>\
+             <tr><td colspan=\" 3 \">z</td></tr><tr><td>w</td></tr></table>"
+        ),
+        "<table><tr><th><p>a</p></th><th><p>b</p></th><th><p>c</p></th></tr>\
+         <tr><td colspan=\"2\"><p>x</p></td><td><p>y</p></td></tr>\
+         <tr><td colspan=\"3\"><p>z</p></td></tr>\
+         <tr><td><p>w</p></td><td><p></p></td><td><p></p></td></tr></table>"
+    );
+    // The reflowed tree carries the span, and leaves out a span of one.
+    let doc =
+        read("<table><tr><td colspan=\"2\">x</td></tr><tr><td colspan=\"1\">y</td></tr></table>")
+            .unwrap();
+    let tree = reflow_tree(&doc.filled, |_| None).unwrap().to_string();
+    assert!(tree.contains(r#""colspan":2"#), "{tree}");
+    assert_eq!(tree.matches("colspan").count(), 1, "{tree}");
+    // The stored form of a document without merged cells is unchanged.
+    let plain = read("<table><tr><td>x</td></tr></table>").unwrap();
+    let json = serde_json::to_string(&plain.filled).unwrap();
+    assert!(!json.contains("colspan"), "{json}");
+    // Spans count toward the 12 columns.
+    refused(
+        "<table><tr><td colspan=\"12\">x</td><td>y</td></tr></table>",
+        "at most 12 columns",
+    );
+    // What was read is laid out, a field in a merged cell too.
+    let doc = read(
+        "<table><tr><th>a</th><th>b</th></tr>\
+         <tr><td colspan=\"2\">x <ds-signature></ds-signature></td></tr></table>",
+    )
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    assert_eq!(r.spots.len(), 1);
+}
+
+#[test]
+fn a_row_covered_from_above_is_kept() {
+    // Every column of the second row comes down from the first: the row
+    // stays, empty, as in a browser, and the document lays out.
+    let source = "<table><tr><td rowspan=\"2\">x</td><td rowspan=\"2\">y</td></tr><tr></tr>\
+                  <tr><td>a</td><td>b</td></tr></table>";
+    assert_eq!(
+        shown(source),
+        "<table><tr><td rowspan=\"2\"><p>x</p></td><td rowspan=\"2\"><p>y</p></td></tr>\
+         <tr></tr><tr><td><p>a</p></td><td><p>b</p></td></tr></table>"
+    );
+    let doc = read(source).unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+}
+
+/// A `data:` URL of a `w` × `h` PNG.
+fn png_url(w: u32, h: u32) -> String {
+    use base64::Engine;
+    let image =
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([9, 99, 199])));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    )
+}
+
+fn figure(doc: &HtmlDocument) -> Vec<Figure> {
+    doc.filled.pictures().into_iter().cloned().collect()
+}
+
+#[test]
+fn pictures_are_blocks_of_their_own() {
+    let src = png_url(30, 20);
+    // In a paragraph, a picture ends the text before it and starts a block.
+    let doc = read(&format!(
+        "<p>Before <img src=\"{src}\" alt=\" Our logo \"> after</p>"
+    ))
+    .unwrap();
+    assert!(doc.filled.has_pictures());
+    let out = html(&doc.filled).unwrap();
+    assert!(
+        out.starts_with("<div lang=\"en\"><p>Before</p><img alt=\"Our logo\" width=\"30\" height=\"20\" src=\"data:image/png;base64,"),
+        "{out}"
+    );
+    assert!(out.ends_with("\"><p>after</p></div>"), "{out}");
+    let f = &figure(&doc)[0];
+    assert_eq!(
+        (f.format, f.pixel_width, f.pixel_height, f.alt.as_deref()),
+        (PictureFormat::Png, 30, 20, Some("Our logo"))
+    );
+    // The ratio is kept from one of width and height.
+    let doc = read(&format!("<p><img src=\"{src}\" width=\"90\"></p>")).unwrap();
+    assert_eq!((figure(&doc)[0].width, figure(&doc)[0].height), (90, 60));
+    let doc = read(&format!("<p><img src=\"{src}\" height=\"10\"></p>")).unwrap();
+    assert_eq!((figure(&doc)[0].width, figure(&doc)[0].height), (15, 10));
+    let doc = read(&format!(
+        "<p><img src=\"{src}\" width=\"5\" height=\"50\"></p>"
+    ))
+    .unwrap();
+    assert_eq!((figure(&doc)[0].width, figure(&doc)[0].height), (5, 50));
+    // Kept from the ratio past 10000, both shrink together.
+    let tall = png_url(1, 400);
+    let doc = read(&format!("<p><img src=\"{tall}\" width=\"100\"></p>")).unwrap();
+    assert_eq!(
+        (figure(&doc)[0].width, figure(&doc)[0].height),
+        (25, 10_000)
+    );
+    // Without alt, or with a blank one, it only decorates.
+    let doc = read(&format!("<p><img src=\"{src}\" alt=\"  \"></p>")).unwrap();
+    assert_eq!(figure(&doc)[0].alt, None);
+    assert!(html(&doc.filled).unwrap().contains("<img alt=\"\" width"));
+    // In a list item and a table cell, and alone in an element
+    // removeEmptyTags names.
+    let doc = read(&format!(
+        "<ul><li><img src=\"{src}\">x</li></ul><table><tr><td><img src=\"{src}\"></td></tr></table>"
+    ))
+    .unwrap();
+    assert_eq!(figure(&doc).len(), 2);
+    let doc = read_html(
+        &format!("<p>a</p><div><img src=\"{src}\"></div>"),
+        &HtmlSettings {
+            remove_empty_tags: vec!["div".into()],
+            ..settings()
+        },
+        &[signer("1", "Signer")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(figure(&doc).len(), 1);
+    // Without pictures, nothing changes.
+    assert!(!read("<p>a</p>").unwrap().filled.has_pictures());
+    // The signing app's tree numbers them in order.
+    let doc = read(&format!(
+        "<p><img src=\"{src}\" alt=\"A\"></p><ul><li><img src=\"{src}\" width=\"6\"></li></ul>"
+    ))
+    .unwrap();
+    let tree = reflow_tree(&doc.filled, |_| None).unwrap();
+    assert_eq!(
+        tree[0],
+        serde_json::json!({"type": "image", "ref": 0, "width": 30, "height": 20, "alt": "A"})
+    );
+    assert_eq!(
+        tree[1]["content"][0]["content"][0],
+        serde_json::json!({"type": "image", "ref": 1, "width": 6, "height": 4, "alt": ""})
+    );
+    // pictures() keeps the same order, the one the route fetches by.
+    let widths: Vec<u32> = doc.filled.pictures().iter().map(|f| f.width).collect();
+    assert_eq!(widths, [30, 6]);
+}
+
+/// A picture taller than the page is made smaller, also for a cell's space.
+#[test]
+fn a_tall_picture_fits_the_page_and_a_cell() {
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let src = png_url(100, 1000);
+    for source in [
+        format!("<p><img src=\"{src}\"></p>"),
+        format!("<table><tr><td><img src=\"{src}\"></td></tr></table>"),
+    ] {
+        let doc = read(&source).unwrap();
+        let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH);
+        assert!(r.is_ok(), "{}", source.replace(&src, ""));
+    }
+}
+
+/// Spec §3.4: a style that shows a picture is refused by name, since
+/// dropping it would hide the picture; quoted text isn't a function.
+#[test]
+fn pictures_in_styles_refused_by_name() {
+    for (style, function) in [
+        ("background-image:url(a.png)", "url"),
+        ("background:#fff URL('a.png') no-repeat", "url"),
+        ("list-style-image:url(data:image/png;base64,AA==)", "url"),
+        ("border-image:url(a.png) 30 round", "url"),
+        ("content:url(a.png)", "url"),
+        ("cursor:url(a.cur), auto", "url"),
+        ("mask:url(#m)", "url"),
+        ("background-image:image-set('a.png' 1x)", "image-set"),
+        (
+            "background-image:-webkit-image-set(url(a.png) 1x)",
+            "-webkit-image-set",
+        ),
+        (
+            "background-image:cross-fade(url(a.png), url(b.png))",
+            "cross-fade",
+        ),
+        ("background-image:element(#logo)", "element"),
+        ("background-image:image('a.png')", "image"),
+        ("background-image:src('a.png') !important", "src"),
+        ("color:red;/* x */background:url(a.png)", "url"),
+    ] {
+        refused(
+            &format!("<p style=\"{}\">Logo</p>", style.replace('"', "&quot;")),
+            &format!("shows a picture with {function}(…)"),
+        );
+    }
+    refused(
+        "<table><tr><td style=\"background:url(a.png)\">x</td></tr></table>",
+        "The style background shows a picture",
+    );
+    // Quoted text, a function that only ends in \"url\" and a gradient
+    // aren't pictures of the sender's: they are dropped like other looks.
+    shown("<p style=\"font-family:'url(x)'\">x</p>");
+    shown("<p style=\"font-family:&quot;image(a)&quot;\">x</p>");
+    shown("<p style=\"x:myurl(a)\">x</p>");
+    shown("<p style=\"x:#url(a);y:@url(a)\">x</p>");
+    shown("<p style=\"background:linear-gradient(red, blue)\">x</p>");
+}
+
+#[test]
+fn pictures_refused_by_name() {
+    let src = png_url(4, 4);
+    refused("<p><img></p>", "<img> needs a src");
+    refused(
+        "<p><img src=\"https://example.com/a.png\"></p>",
+        "must be a data: URL of a PNG, JPEG or GIF",
+    );
+    refused(
+        "<p><img src=\"data:image/png;base64,%%\"></p>",
+        "isn't valid base64",
+    );
+    refused(
+        &format!(
+            "<p><img src=\"{}\"></p>",
+            src.replace("image/png", "image/jpeg")
+        ),
+        "can't be read as the format",
+    );
+    for bad in ["0", "10001", "1.5", "+4", "12px", ""] {
+        refused(
+            &format!("<p><img src=\"{src}\" width=\"{bad}\"></p>"),
+            "The attribute width of <img> must be a whole number",
+        );
+        refused(
+            &format!("<p><img src=\"{src}\" height=\"{bad}\"></p>"),
+            "The attribute height of <img> must be a whole number",
+        );
+    }
+    refused(
+        &format!("<p><img src=\"{src}\" alt=\"{}\"></p>", "a".repeat(201)),
+        "at most 200 characters",
+    );
+    refused(
+        &format!("<p><img src=\"{src}\" alt=\"a\u{202e}b\"></p>"),
+        "without control or direction characters",
+    );
+    for style in [
+        "width: 10px",
+        "MAX-WIDTH:100%",
+        "transform: scale(2)",
+        "object-fit: cover",
+    ] {
+        refused(
+            &format!("<p><img src=\"{src}\" style=\"{style}\"></p>"),
+            "of <img> isn't read: size it with its width and height attributes",
+        );
+    }
+    refused(
+        &format!("<h1>T <img src=\"{src}\"></h1>"),
+        "<img> can't be inside a heading",
+    );
+    refused(
+        &format!("<p><img src=\"{src}\" data-ds-type=\"text\"></p>"),
+        "A field can't be on <img>",
+    );
+    for t in ["map", "picture"] {
+        refused(
+            &format!("<p>a<{t}>x</{t}></p>"),
+            "use <img> with a data: URL",
+        );
+    }
+    // 100 pictures are read; the 101st is a limit.
+    let many = format!("<p><img src=\"{src}\"></p>").repeat(100);
+    assert_eq!(figure(&read(&many).unwrap()).len(), 100);
+    let p = problems(read(&format!("{many}<p><img src=\"{src}\"></p>")));
+    assert!(
+        p.contains("/html[1]/body[1]/p[101]/img[1] limit The source has more than 100 images."),
+        "{p}"
+    );
+    // A picture too large is a limit found from its header.
+    refused(
+        &format!("<p><img src=\"{}\"></p>", png_url(4097, 1)),
+        "larger than 4096 pixels a side",
+    );
+}
+
+#[test]
+fn pictures_lay_out() {
+    let src = png_url(30, 20);
+    let doc = read(&format!(
+        "<p>a</p><p><img src=\"{src}\" alt=\"Logo\"></p><ul><li><img src=\"{src}\"></li></ul>\
+         <table><tr><td>x <img src=\"{src}\"> y</td><td>z</td></tr></table>"
+    ))
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+/// The spot below a picture, the PDF's Figure tags' alt texts, and for each
+/// picture drawn on page 1 whether it is drawn as an artifact.
+fn below_picture(attrs: &str) -> (PlacedSpot, Vec<String>, Vec<bool>) {
+    let src = png_url(40, 30);
+    let doc = read(&format!(
+        "<p><img src=\"{src}\" {attrs}></p><p><input data-ds-type=\"text\" name=\"t\"></p>"
+    ))
+    .unwrap();
+    let fonts = signxline_fonts::Fonts::load(None).unwrap();
+    let r = render(&doc.filled, &fonts, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+    let pdf = lopdf::Document::load_mem(&r.pdf).unwrap();
+    let alts = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter(|d| d.get(b"S").ok().and_then(|s| s.as_name().ok()) == Some(b"Figure"))
+        .map(|d| {
+            let alt = d.get(b"Alt").unwrap().as_str().unwrap();
+            String::from_utf8_lossy(alt).into_owned()
+        })
+        .collect();
+    let page = *pdf.get_pages().get(&1).unwrap();
+    let content = lopdf::content::Content::decode(&pdf.get_page_content(page)).unwrap();
+    let (mut open, mut drawn) = (vec![], vec![]);
+    for op in content.operations {
+        match op.operator.as_str() {
+            "BDC" | "BMC" => open.push(op.operands[0].as_name().unwrap().to_vec()),
+            "EMC" => {
+                open.pop();
+            }
+            "Do" => drawn.push(open.last().map(Vec::as_slice) == Some(b"Artifact")),
+            _ => (),
+        }
+    }
+    (r.spots.into_iter().next().unwrap(), alts, drawn)
+}
+
+#[test]
+fn pictures_are_drawn_at_their_size_or_smaller() {
+    // Letter, one-inch margins: a column 468 points wide, 648 high.
+    let (spot, alts, drawn) = below_picture("width=\"400\" height=\"300\" alt=\"Logo\"");
+    assert_eq!(spot.page, 1);
+    assert!((372..402).contains(&spot.y), "{spot:?}");
+    assert_eq!(alts, vec!["Logo".to_owned()]);
+    assert_eq!(drawn, vec![false], "a Figure's content");
+    // Wider than the column: 468 × 234.
+    let (spot, _, _) = below_picture("width=\"2000\" height=\"1000\"");
+    assert!((306..336).contains(&spot.y), "{spot:?}");
+    // Taller than a page: 324 × 648, and the text goes on the next page.
+    let (spot, _, _) = below_picture("width=\"1000\" height=\"2000\"");
+    assert_eq!(spot.page, 2);
+    assert!(spot.y < 110, "{spot:?}");
+    // Without alt, a picture is no Figure: it only decorates.
+    let (_, alts, drawn) = below_picture("");
+    assert!(alts.is_empty());
+    assert_eq!(drawn, vec![true], "drawn as an artifact");
+}
+
+/// A PNG of two rows of noise, one after the other: small as sent, since
+/// the sender's encoder finds each row again, but written again by the
+/// worker's encoder it is about as large as its pixels.
+fn noisy_png_url(w: u32, h: u32) -> String {
+    use base64::Engine;
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut seed: u32 = 7;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 24) as u8
+    };
+    let rows: Vec<Vec<u8>> = (0..2)
+        .map(|_| (0..w * 3).map(|_| noise()).collect())
+        .collect();
+    let raw: Vec<u8> = (0..h)
+        .flat_map(|y| rows[(y % 2) as usize].clone())
+        .collect();
+    let mut out = std::io::Cursor::new(Vec::new());
+    PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::NoFilter)
+        .write_image(&raw, w, h, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    )
+}
+
+#[test]
+fn pictures_of_a_source_share_their_limits() {
+    // 64 MiB of decoded pixels for the whole source: four pictures of
+    // 2048 x 2048 take it all, a fifth is a limit.
+    let big = format!("<p><img src=\"{}\"></p>", png_url(2048, 2048));
+    assert_eq!(figure(&read(&big.repeat(4)).unwrap()).len(), 4);
+    let p = problems(read(&big.repeat(5)));
+    assert!(
+        p.contains("/html[1]/body[1]/p[5]/img[1] limit The image is larger than 4096 pixels a side or 16 million pixels, or the source's images take more than 64 MiB once decoded."),
+        "{p}"
+    );
+    // 8 MiB of rewritten bytes for the whole source: one noisy picture of
+    // about 3 MiB passes, the third is a limit.
+    let noisy = format!("<p><img src=\"{}\"></p>", noisy_png_url(1024, 1024));
+    assert!(noisy.len() < 200_000, "{}", noisy.len());
+    let one = figure(&read(&noisy).unwrap());
+    let kept = one[0].data.len() * 3 / 4;
+    assert!((2_900_000..4_100_000).contains(&kept), "{kept}");
+    assert_eq!(figure(&read(&noisy.repeat(2)).unwrap()).len(), 2);
+    let p = problems(read(&noisy.repeat(3)));
+    assert!(
+        p.contains("/html[1]/body[1]/p[3]/img[1] limit The source's images take more than 8 MiB once written again."),
+        "{p}"
+    );
 }

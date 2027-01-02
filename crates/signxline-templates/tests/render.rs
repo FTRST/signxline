@@ -392,7 +392,9 @@ fn malformed_and_extreme() {
             content: vec![TableRow {
                 content: vec![TableCell {
                     attrs: Cell {
-                        colwidth: Some([0]),
+                        colwidth: Some(vec![0]),
+                        colspan: 1,
+                        rowspan: 1,
                     },
                     content: vec![para("x")],
                 }],
@@ -718,4 +720,477 @@ fn debugging_shows_nothing_of_the_contract() {
     let done = render(&sized(10., vec![para("Zebra")]), &fonts(), DATE).unwrap();
     let shown = format!("{done:?}");
     assert!(shown.contains("pages: 1") && shown.len() < 80, "{shown}");
+}
+
+fn spanning(content: Vec<FilledBlock>, colspan: u16) -> FilledBlock {
+    TableCell {
+        attrs: Cell {
+            colwidth: None,
+            colspan,
+            rowspan: 1,
+        },
+        content,
+    }
+}
+
+#[test]
+fn a_merged_cell_spans_its_columns() {
+    // Long text in a cell of four columns takes about a quarter of the
+    // lines it takes in a cell of one, so the paragraph after it comes
+    // pages earlier.
+    let long = vec![para(&"word ".repeat(400))];
+    let header = || TableRow {
+        content: ["A", "B", "C", "D"]
+            .iter()
+            .map(|t| cell(vec![para(t)], true))
+            .collect(),
+    };
+    let table = |merged: bool| Table {
+        content: vec![
+            header(),
+            TableRow {
+                content: if merged {
+                    vec![spanning(long.clone(), 4)]
+                } else {
+                    let mut row = vec![spanning(long.clone(), 1)];
+                    row.extend((0..3).map(|_| cell(vec![para("")], false)));
+                    row
+                },
+            },
+        ],
+    };
+    let end = |merged| page_of(&words(&sized(10., vec![table(merged), para("End")])), "End");
+    let (merged, single) = (end(true), end(false));
+    assert!(merged == 0 && single >= 2, "{merged} {single}");
+}
+
+#[test]
+fn a_merged_cell_is_tagged_with_its_span() {
+    // A screen reader learns from the tag which columns a merged cell covers.
+    let table = Table {
+        content: vec![
+            TableRow {
+                content: vec![cell(vec![para("A")], true), cell(vec![para("B")], true)],
+            },
+            TableRow {
+                content: vec![spanning(vec![para("x")], 2)],
+            },
+        ],
+    };
+    let done = render(&sized(10., vec![table]), &fonts(), DATE).unwrap();
+    let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+    let spans: Vec<i64> = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter_map(|d| d.get(b"A").ok())
+        .flat_map(|a| match a {
+            lopdf::Object::Array(list) => list.clone(),
+            other => vec![other.clone()],
+        })
+        .filter_map(|a| a.as_dict().ok()?.get(b"ColSpan").ok()?.as_i64().ok())
+        .collect();
+    assert_eq!(spans, vec![2]);
+}
+
+#[test]
+fn merged_cells_must_fill_the_grid() {
+    let fonts = fonts();
+    let two = TableRow {
+        content: vec![cell(vec![para("a")], false), cell(vec![para("b")], false)],
+    };
+    let with = |second: Vec<FilledBlock>| {
+        sized(
+            10.,
+            vec![Table {
+                content: vec![two.clone(), TableRow { content: second }],
+            }],
+        )
+    };
+    // Two columns, filled by one cell spanning both: laid out.
+    assert!(render(&with(vec![spanning(vec![para("x")], 2)]), &fonts, DATE).is_ok());
+    // Spanning more or fewer columns than the table has, or none.
+    for span in [0, 1, 3] {
+        assert!(render(&with(vec![spanning(vec![para("x")], span)]), &fonts, DATE).is_err());
+    }
+    // A width for each spanned column, no more and no fewer.
+    let widths = |w: Vec<u32>| TableCell {
+        attrs: Cell {
+            colwidth: Some(w),
+            colspan: 2,
+            rowspan: 1,
+        },
+        content: vec![para("x")],
+    };
+    assert!(render(&with(vec![widths(vec![1, 2])]), &fonts, DATE).is_ok());
+    assert!(render(&with(vec![widths(vec![1])]), &fonts, DATE).is_err());
+    assert!(render(&with(vec![widths(vec![1, 2, 3])]), &fonts, DATE).is_err());
+    // More than 12 columns through spans.
+    let wide = sized(
+        10.,
+        vec![Table {
+            content: vec![TableRow {
+                content: vec![spanning(vec![para("x")], 12), spanning(vec![para("y")], 1)],
+            }],
+        }],
+    );
+    assert!(render(&wide, &fonts, DATE).is_err());
+}
+
+fn down(content: Vec<FilledBlock>, rowspan: u16) -> FilledBlock {
+    TableCell {
+        attrs: Cell {
+            rowspan,
+            ..Default::default()
+        },
+        content,
+    }
+}
+
+fn tr(content: Vec<FilledBlock>) -> FilledBlock {
+    TableRow { content }
+}
+
+#[test]
+fn rows_joined_by_a_merged_cell_stay_on_one_page() {
+    // Three rows joined by a cell spanning them never start on one page
+    // and end on the next, wherever the table falls.
+    let table = Table {
+        content: vec![
+            tr(vec![
+                down(vec![tall("s", 3)], 3),
+                cell(vec![para("r1")], false),
+            ]),
+            tr(vec![cell(vec![para("r2")], false)]),
+            tr(vec![cell(vec![para("r3")], false)]),
+        ],
+    };
+    let mut split = false;
+    for before in 36..=48 {
+        let pages = words(&sized(10., vec![tall("b", before), table.clone()]));
+        let at = |w| page_of(&pages, w);
+        assert!(
+            at("r1") == at("r3") && at("s1") == at("s3"),
+            "{before}: {pages:?}"
+        );
+        split |= at("r1") > at("b1");
+    }
+    // Some of those positions had to move the rows to the next page.
+    assert!(split);
+}
+
+#[test]
+fn a_cell_spanning_rows_adds_lines_to_its_last_row() {
+    // A long cell spanning two short rows pushes what follows the table
+    // down, as far as its text reaches.
+    let table = |lines| Table {
+        content: vec![
+            tr(vec![
+                down(vec![tall("s", lines)], 2),
+                cell(vec![para("r1")], false),
+            ]),
+            tr(vec![cell(vec![para("r2")], false)]),
+        ],
+    };
+    let end = |lines| {
+        let body = vec![tall("b", 5), table(lines), para("End")];
+        page_of(&words(&sized(10., body)), "End")
+    };
+    let (short, long) = (end(2), end(40));
+    assert!(short == 0 && long == 1, "{short} {long}");
+}
+
+#[test]
+fn spans_must_fit_the_grid_exactly() {
+    let fonts = fonts();
+    let draw =
+        |rows: Vec<FilledBlock>| render(&sized(10., vec![Table { content: rows }]), &fonts, DATE);
+    let c = |t: &str| cell(vec![para(t)], false);
+    // | a | b |
+    // |   | c |
+    assert!(
+        draw(vec![
+            tr(vec![down(vec![para("a")], 2), c("b")]),
+            tr(vec![c("c")])
+        ])
+        .is_ok()
+    );
+    // A span below the last row.
+    assert!(draw(vec![tr(vec![down(vec![para("a")], 2), c("b")])]).is_err());
+    // The row below has one cell too many: it would stick out.
+    assert!(
+        draw(vec![
+            tr(vec![down(vec![para("a")], 2), c("b")]),
+            tr(vec![c("c"), c("d")])
+        ])
+        .is_err()
+    );
+    // A cell across two columns would overlap the span coming down into
+    // the second.
+    let wide = TableCell {
+        attrs: Cell {
+            colspan: 2,
+            ..Default::default()
+        },
+        content: vec![para("x")],
+    };
+    assert!(
+        draw(vec![
+            tr(vec![c("a"), down(vec![para("b")], 2), c("c")]),
+            tr(vec![wide, c("y")]),
+        ])
+        .is_err()
+    );
+    // A hole: the row below has no cell beside the span.
+    assert!(draw(vec![tr(vec![down(vec![para("a")], 2), c("b")]), tr(vec![])]).is_err());
+    // A row covered entirely from above is fine.
+    assert!(
+        draw(vec![
+            tr(vec![down(vec![para("a")], 2), down(vec![para("b")], 2)]),
+            tr(vec![]),
+            tr(vec![c("c"), c("d")]),
+        ])
+        .is_ok()
+    );
+    // A span of none.
+    assert!(draw(vec![tr(vec![down(vec![para("a")], 0), c("b")])]).is_err());
+}
+
+#[test]
+fn rows_joined_taller_than_a_page_are_refused() {
+    let fonts = fonts();
+    let table = |lines| Table {
+        content: vec![
+            tr(vec![
+                down(vec![tall("s", lines)], 2),
+                cell(vec![para("r1")], false),
+            ]),
+            tr(vec![cell(vec![para("r2")], false)]),
+        ],
+    };
+    assert!(render(&sized(10., vec![table(40)]), &fonts, DATE).is_ok());
+    assert!(matches!(
+        render(&sized(10., vec![table(120)]), &fonts, DATE),
+        Err(RenderError::Invalid)
+    ));
+}
+
+#[test]
+fn a_cell_spanning_rows_is_tagged_with_its_span() {
+    let table = Table {
+        content: vec![
+            tr(vec![down(vec![para("a")], 2), cell(vec![para("b")], false)]),
+            tr(vec![cell(vec![para("c")], false)]),
+        ],
+    };
+    let done = render(&sized(10., vec![table]), &fonts(), DATE).unwrap();
+    let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+    let spans: Vec<(i64, bool)> = pdf
+        .objects
+        .values()
+        .filter_map(|o| o.as_dict().ok())
+        .filter_map(|d| d.get(b"A").ok())
+        .flat_map(|a| match a {
+            lopdf::Object::Array(list) => list.clone(),
+            other => vec![other.clone()],
+        })
+        .filter_map(|a| {
+            let a = a.as_dict().ok()?;
+            Some((a.get(b"RowSpan").ok()?.as_i64().ok()?, a.has(b"ColSpan")))
+        })
+        .collect();
+    assert_eq!(spans, vec![(2, false)]);
+}
+
+/// A small random number source, the same on every run.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+#[test]
+fn random_grids_keep_every_cell_and_each_joined_group_on_one_page() {
+    // Tables of random cells spanning columns and rows, after paragraphs of
+    // random length so that they fall across page ends: each cell's text is
+    // drawn once, and the rows a cell spans are on one page.
+    let mut dice = Dice(0x5eed_1160);
+    let mut repeats = 0;
+    for round in 0..150 {
+        let (columns, rows) = (1 + dice.roll(5), 1 + dice.roll(10));
+        // Where each cell starts and how far it reaches.
+        let mut placed = vec![];
+        let mut taken = vec![vec![false; columns]; rows];
+        let mut table = vec![];
+        // Some tables have a header row, repeated on the pages it reaches.
+        let header = rows > 1 && dice.roll(2) == 0;
+        for r in 0..rows {
+            let mut row = vec![];
+            let mut c = 0;
+            while c < columns {
+                if taken[r][c] {
+                    c += 1;
+                    continue;
+                }
+                let free = (c..columns).take_while(|&k| !taken[r][k]).count();
+                let across = 1 + dice.roll(free.min(3));
+                let down = if header && r == 0 {
+                    1
+                } else {
+                    1 + dice.roll((rows - r).min(3))
+                };
+                for line in &mut taken[r..r + down] {
+                    line[c..c + across].fill(true)
+                }
+                let name = format!("t{r}x{c}y");
+                let lines = 1 + dice.roll(3);
+                let attrs = Cell {
+                    colwidth: None,
+                    colspan: across as u16,
+                    rowspan: down as u16,
+                };
+                let content = vec![tall(&name, lines)];
+                row.push(if header && r == 0 {
+                    TableHeader { attrs, content }
+                } else {
+                    TableCell { attrs, content }
+                });
+                placed.push((r, down, name, lines));
+                c += across
+            }
+            table.push(tr(row))
+        }
+        let before = dice.roll(60);
+        let mut body = vec![Table { content: table }];
+        if before > 0 {
+            body.insert(0, tall("b", before))
+        }
+        let pages = words(&sized(10., body));
+        let all: Vec<&String> = pages.iter().flatten().collect();
+        let mut page = std::collections::HashMap::new();
+        let mut repeated = 0;
+        for (row, _, name, lines) in &placed {
+            for n in 1..=*lines {
+                let word = format!("{name}{n}");
+                let times = all.iter().filter(|w| ***w == word).count();
+                if header && *row == 0 {
+                    // Once on the first page of the table, once more on
+                    // some of the pages after it.
+                    assert!(times >= 1, "round {round}: {word} in {pages:?}");
+                } else {
+                    assert_eq!(times, 1, "round {round}: {word} in {pages:?}");
+                }
+                page.insert(word.clone(), page_of(&pages, &word));
+            }
+        }
+        // The groups of rows joined by spans, as in the layout.
+        let mut first = 0;
+        while first < rows {
+            let mut last = first + 1;
+            let mut r = first;
+            while r < last {
+                for (row, down, ..) in &placed {
+                    if *row == r {
+                        last = last.max(r + down)
+                    }
+                }
+                r += 1
+            }
+            if last - first > 1 {
+                let on: std::collections::HashSet<usize> = placed
+                    .iter()
+                    .filter(|(row, ..)| (first..last).contains(row))
+                    .flat_map(|(_, _, name, lines)| {
+                        (1..=*lines)
+                            .map(|n| page[&format!("{name}{n}")])
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                assert_eq!(on.len(), 1, "round {round}: rows {first}..{last} {pages:?}");
+            }
+            first = last
+        }
+        // A small header is drawn again on each page the rows reach.
+        if header {
+            let heads: Vec<String> = placed
+                .iter()
+                .filter(|(row, ..)| *row == 0)
+                .flat_map(|(_, _, name, lines)| (1..=*lines).map(move |n| format!("{name}{n}")))
+                .collect();
+            let start = page[&heads[0]];
+            let end = page.values().copied().max().unwrap();
+            for (n, words) in pages.iter().enumerate().take(end + 1).skip(start + 1) {
+                assert!(
+                    heads.iter().all(|h| words.contains(h)),
+                    "round {round}: page {n} {pages:?}"
+                );
+                repeated += 1
+            }
+        }
+        repeats += repeated;
+    }
+    // Some tables with a header went on to another page.
+    assert!(repeats >= 5, "{repeats}");
+}
+
+#[test]
+fn random_spans_are_laid_out_or_refused() {
+    // Any numbers of cells and spans, fitting or not: the layout never stops
+    // the process, and what it lays out has each cell's text once.
+    let fonts = fonts();
+    let mut dice = Dice(0x0bad_5a11);
+    let mut laid = 0;
+    for round in 0..2000 {
+        let rows = 1 + dice.roll(5);
+        let mut names = vec![];
+        let table: Vec<FilledBlock> = (0..rows)
+            .map(|r| {
+                tr((0..dice.roll(5))
+                    .map(|c| {
+                        let name = format!("t{r}x{c}y");
+                        names.push(name.clone());
+                        TableCell {
+                            attrs: Cell {
+                                colwidth: match dice.roll(6) {
+                                    0 => Some(
+                                        (0..dice.roll(4)).map(|_| dice.roll(3) as u32).collect(),
+                                    ),
+                                    _ => None,
+                                },
+                                // Mostly spans that can fit, some that can't.
+                                colspan: [1, 1, 1, 2, 3, 0][dice.roll(6)],
+                                rowspan: [1, 1, 1, 2, 3, 0][dice.roll(6)],
+                            },
+                            content: vec![para(&name)],
+                        }
+                    })
+                    .collect())
+            })
+            .collect();
+        let f = sized(10., vec![Table { content: table }]);
+        let Ok(done) = render(&f, &fonts, DATE) else {
+            continue;
+        };
+        laid += 1;
+        let pdf = lopdf::Document::load_mem(&done.pdf).unwrap();
+        let text: Vec<String> = (1..=done.pages)
+            .flat_map(|n| {
+                let t = pdf.extract_text(&[n]).unwrap();
+                t.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+            })
+            .collect();
+        for name in &names {
+            assert_eq!(
+                text.iter().filter(|w| *w == name).count(),
+                1,
+                "round {round}: {name} in {text:?}"
+            );
+        }
+    }
+    // Some of them fit.
+    assert!(laid > 20, "{laid}");
 }

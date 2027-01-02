@@ -7,7 +7,7 @@
 //! - The request's tabs whose `documentId` names an HTML-source document are
 //!   taken out before the other tabs are checked ([`take_marker_tabs`]): each
 //!   is placed by its `{{"tabLabel": …}}` marker, so its position fields don't
-//!   apply. A tab of such a document whose type is outside the ten spot kinds
+//!   apply. A tab of such a document whose type is outside the spot kinds
 //!   is `INVALID_REQUEST_PARAMETER` naming it; so is one without `tabLabel`.
 //! - The sender's problems with a source are `INVALID_REQUEST_PARAMETER`
 //!   naming the place in the source (or the tab) and what is wrong
@@ -24,10 +24,11 @@ use time::OffsetDateTime;
 use signxline_core::AccountId;
 use signxline_core::envelope::RecipientKind;
 use signxline_core::envelope::caller_id;
-use signxline_core::tabs::{TabInput, TabType};
+use signxline_core::tabs::{RadioInput, TabInput, TabType};
 use signxline_store::{DocumentReflow, ReflowKind, ReflowSettings};
 use signxline_templates::{
-    Font, HtmlRecipient, HtmlSettings, MarkerTab, Page, PageSize, PlacedSpot, Problems, SpotKind,
+    Font, HtmlRecipient, HtmlSettings, HtmlTab, MarkerTab, Page, PageSize, PlacedSpot, Problems,
+    SpotKind,
 };
 
 use crate::error::ApiError;
@@ -40,8 +41,19 @@ use crate::render::{
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
-/// The version of the stored resolved document (`reflow_document`).
-pub const REFLOW_VERSION: u8 = 1;
+/// The newest version of the stored resolved document (`reflow_document`)
+/// this server reads. Version 2 has merged cells, list, note and radio fields and pictures (#116); a document without
+/// them is still written as version 1, so a server older than them reads it.
+pub const REFLOW_VERSION: u8 = 2;
+
+/// The version a resolved document is stored with: the oldest that holds it.
+fn stored_version(filled: &signxline_templates::Filled) -> u8 {
+    if filled.has_merged_cells() || filled.has_new_field_kinds() || filled.has_pictures() {
+        2
+    } else {
+        1
+    }
+}
 
 /// The page of an HTML source. The public pages say nothing of it: our
 /// choice, US Letter with one-inch margins, a serif face at 11 points.
@@ -65,7 +77,7 @@ pub fn html_title(name: &str, document_id: u32) -> String {
 /// The language of a source without `<html lang>`.
 pub const DEFAULT_LANGUAGE: &str = "en";
 
-/// The spot kind of a tab type, for the ten kinds an HTML source has.
+/// The spot kind of a tab type, for the kinds an HTML source has.
 pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
     Some(match tab_type {
         TabType::SignHere => SpotKind::Sign,
@@ -78,6 +90,9 @@ pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
         TabType::Text => SpotKind::Text,
         TabType::Number => SpotKind::Number,
         TabType::Checkbox => SpotKind::Checkbox,
+        TabType::List => SpotKind::List,
+        TabType::Note => SpotKind::Note,
+        TabType::RadioGroup => SpotKind::Radio,
         _ => return None,
     })
 }
@@ -95,6 +110,9 @@ pub fn tab_type(kind: SpotKind) -> TabType {
         SpotKind::Text => TabType::Text,
         SpotKind::Number => TabType::Number,
         SpotKind::Checkbox => TabType::Checkbox,
+        SpotKind::List => TabType::List,
+        SpotKind::Note => TabType::Note,
+        SpotKind::Radio => TabType::RadioGroup,
     }
 }
 
@@ -211,7 +229,7 @@ pub struct ReadReflow {
 pub fn stored_reflow(bytes: &[u8]) -> Result<ReadReflow, ApiError> {
     let read: ReadDocument =
         serde_json::from_slice(bytes).map_err(|e| ApiError::internal("reflow document", &e))?;
-    if read.version != REFLOW_VERSION {
+    if !(1..=REFLOW_VERSION).contains(&read.version) {
         return Err(ApiError::internal(
             "reflow document",
             &"an unknown version of the resolved document",
@@ -293,6 +311,9 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
         path: format!("{}.{field}", m.item.path()),
     };
     let kind = spot_kind(m.item.tab_type).ok_or_else(|| at("documentId"))?;
+    if kind == SpotKind::Radio {
+        return radio_marker_tab(m, recipient_id);
+    }
     let tab_label = match input.tab_label.as_deref().map(str::trim) {
         Some(label) if !label.is_empty() => label.to_owned(),
         _ => return Err(at("tabLabel")),
@@ -332,7 +353,76 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
         label: input.tooltip.clone(),
         required,
         width,
+        group_name: None,
+        values: Vec::new(),
     })
+}
+
+/// The marker tab of a request's `radioGroupTabs` item (#116, spec §5.2):
+/// its `groupName` and each radio's `value`, which its marker names. So
+/// that a marker names one radio, the values of a group are its own and not
+/// blank; a value is the radio's name on the phone, so it keeps to a
+/// field label's characters.
+fn radio_marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> {
+    let input = &m.item.input;
+    let at = |field: &str| ApiError::InvalidParameterAt {
+        path: format!("{}.{field}", m.item.path()),
+    };
+    let group = match input.group_name.as_deref() {
+        // The group's name labels each radio's spot in the layout.
+        Some(g) if !g.trim().is_empty() && signxline_templates::spot_label_ok(g) => g.to_owned(),
+        _ => return Err(at("groupName")),
+    };
+    let mut values = Vec::with_capacity(input.radios.len());
+    for (i, r) in input.radios.iter().enumerate() {
+        match r.value.as_deref() {
+            Some(v)
+                if !v.trim().is_empty()
+                    && signxline_templates::spot_label_ok(v)
+                    && !values.iter().any(|seen| seen == v) =>
+            {
+                values.push(v.to_owned())
+            }
+            _ => return Err(at(&format!("radios[{i}].value"))),
+        }
+    }
+    if values.is_empty() {
+        return Err(at("radios"));
+    }
+    Ok(MarkerTab {
+        kind: SpotKind::Radio,
+        recipient_id: recipient_id.to_string(),
+        tab_label: String::new(),
+        anchor: input.radios.iter().any(|r| r.anchor.text.is_some()),
+        label: None,
+        required: None,
+        width: None,
+        group_name: Some(group),
+        values,
+    })
+}
+
+/// The request's `radioGroupTabs` item `item` with each radio at the spot
+/// its marker got (`members`, matched by value) and its anchor fields
+/// cleared: the markers place it.
+fn placed_radio_group(
+    mut item: TabItem,
+    document_id: u32,
+    members: &[(&HtmlTab, &PlacedSpot)],
+) -> Result<TabItem, ApiError> {
+    item.input.document_id = Some(document_id.to_string());
+    item.input.anchor = Default::default();
+    for radio in &mut item.input.radios {
+        let (_, spot) = members
+            .iter()
+            .find(|(t, _)| t.input.value.is_some() && t.input.value == radio.value)
+            .ok_or_else(|| ApiError::internal("html source", &"a radio without its spot"))?;
+        radio.page_number = Some(spot.page.to_string());
+        radio.x_position = Some(spot.x.to_string());
+        radio.y_position = Some(spot.y.to_string());
+        radio.anchor = Default::default();
+    }
+    Ok(item)
 }
 
 /// The input of a placed tab: its own fields, the document, and the place
@@ -340,7 +430,8 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
 /// A size the tab names gives way to the layout's (D-0246), so the tab sits
 /// exactly on its spot: `width` and `height` become the spot's, and
 /// `scaleValue` goes, since the spot was laid out unscaled. A tab that names
-/// no size keeps the defaults, which are the spot's.
+/// no size keeps the defaults, which are the spot's, except a width the
+/// layout narrowed to fit (a table's cell, #116).
 fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> TabInput {
     input.document_id = Some(document_id.to_string());
     input.page_number = Some(spot.page.to_string());
@@ -348,7 +439,9 @@ fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> Tab
     input.y_position = Some(spot.y.to_string());
     input.anchor = Default::default();
     let named = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if named(&input.width) {
+    let usual = signxline_core::tabs::default_size(tab_type(spot.kind), None, None, (None, None))
+        .map(|(w, _)| w);
+    if named(&input.width) || usual.is_some_and(|w| spot.width < w) {
         input.width = Some(spot.width.to_string());
     }
     if named(&input.height) || named(&input.font_size) {
@@ -364,6 +457,34 @@ fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> Tab
         input.scale_value = None;
     }
     input
+}
+
+/// The `radioGroupTabs` item of a source's radio group: each radio at its
+/// spot, with the value, `checked` (`selected`), `readonly` (`locked`) and
+/// `required` its tag gave, for the tab rules to judge as a JSON group's.
+/// A radio's size is a radio's (D-0003), which its spot already has.
+fn radio_group(document_id: u32, members: &[(&HtmlTab, &PlacedSpot)]) -> TabItem {
+    let first = &members[0].0.input;
+    let input = TabInput {
+        group_name: first.group_name.clone(),
+        recipient_id: first.recipient_id.clone(),
+        document_id: Some(document_id.to_string()),
+        radios: members
+            .iter()
+            .map(|(t, s)| RadioInput {
+                page_number: Some(s.page.to_string()),
+                x_position: Some(s.x.to_string()),
+                y_position: Some(s.y.to_string()),
+                value: t.input.value.clone(),
+                selected: t.input.selected.clone(),
+                locked: t.input.locked.clone(),
+                required: t.input.required.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    TabItem::one(TabType::RadioGroup, input)
 }
 
 /// The recipients a source's tags may name: each recipient's ID, role and
@@ -530,6 +651,29 @@ pub fn place_source(
         .map(|s| (s.id.as_str(), s))
         .collect();
     let mut stored = Vec::with_capacity(laid.document.tabs.len());
+    // The radios of a source's group become one `radioGroupTabs` item
+    // (#116, spec §5.2), planned where its first radio stands.
+    let mut groups: BTreeMap<(&str, &str), Vec<(&HtmlTab, &PlacedSpot)>> = BTreeMap::new();
+    // The radios of a request's group, by its marker tab: planned as that
+    // item where its first radio stands.
+    let mut marked: BTreeMap<usize, Vec<(&HtmlTab, &PlacedSpot)>> = BTreeMap::new();
+    for tab in &laid.document.tabs {
+        if tab.kind == SpotKind::Radio {
+            let spot = by_id
+                .get(tab.spot.as_str())
+                .ok_or_else(|| ApiError::internal("html source", &"a tab without its spot"))?;
+            match tab.marker {
+                Some(n) => marked.entry(n).or_default().push((tab, spot)),
+                None => {
+                    let group = tab.input.group_name.as_deref().unwrap_or_default();
+                    groups
+                        .entry((tab.recipient_id.as_str(), group))
+                        .or_default()
+                        .push((tab, spot));
+                }
+            }
+        }
+    }
     for tab in &laid.document.tabs {
         let spot = by_id
             .get(tab.spot.as_str())
@@ -538,21 +682,48 @@ pub fn place_source(
             .recipient_id
             .parse()
             .map_err(|_| ApiError::internal("html source", &"a tab of no recipient"))?;
-        let item = match tab.marker {
-            Some(n) => {
+        let mut radios = None;
+        if tab.kind == SpotKind::Radio {
+            let members = match tab.marker {
+                Some(n) => marked.remove(&n),
+                None => {
+                    let group = tab.input.group_name.as_deref().unwrap_or_default();
+                    groups.remove(&(tab.recipient_id.as_str(), group))
+                }
+            };
+            match members {
+                Some(members) => radios = Some(members),
+                // Planned with its first radio.
+                None => continue,
+            }
+        }
+        let item = match (tab.marker, &radios) {
+            (None, Some(members)) => radio_group(document_id, members),
+            (Some(n), Some(members)) => {
                 let m = items
                     .get(n)
                     .ok_or_else(|| ApiError::internal("html source", &"an unknown marker"))?;
-                let mut item = m.item.clone();
-                item.input = placed_input(item.input, document_id, spot);
-                item
+                placed_radio_group(m.item.clone(), document_id, members)?
             }
-            None => TabItem::one(
-                tab_type(tab.kind),
-                placed_input(tab.input.clone(), document_id, spot),
-            ),
+            _ => match tab.marker {
+                Some(n) => {
+                    let m = items
+                        .get(n)
+                        .ok_or_else(|| ApiError::internal("html source", &"an unknown marker"))?;
+                    let mut item = m.item.clone();
+                    item.input = placed_input(item.input, document_id, spot);
+                    item
+                }
+                None => TabItem::one(
+                    tab_type(tab.kind),
+                    placed_input(tab.input.clone(), document_id, spot),
+                ),
+            },
         };
-        let label = item.input.tab_label.clone().unwrap_or_default();
+        let label = match &radios {
+            Some(_) => item.input.group_name.clone().unwrap_or_default(),
+            None => item.input.tab_label.clone().unwrap_or_default(),
+        };
         let parsed = ParsedTabs {
             items: vec![item],
             tooltip: false,
@@ -565,10 +736,17 @@ pub fn place_source(
         })?;
         all.extend(writes.clone());
         added.extend(writes);
-        stored.push((spot, label, tab.recipient_id.clone()));
+        match radios {
+            Some(members) => stored.extend(
+                members
+                    .iter()
+                    .map(|(t, s)| (*s, label.clone(), t.recipient_id.clone())),
+            ),
+            None => stored.push((spot, label, tab.recipient_id.clone())),
+        }
     }
     let document = StoredDocument {
-        version: REFLOW_VERSION,
+        version: stored_version(&laid.document.filled),
         filled: &laid.document.filled,
         spots: stored
             .iter()
@@ -720,5 +898,64 @@ fn tag_error(index: usize, spot: &str, e: ApiError) -> ApiError {
             path: Some(at(&path)),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(source: &str) -> signxline_templates::Filled {
+        let settings = signxline_templates::HtmlSettings {
+            title: "Doc".into(),
+            language: "en".into(),
+            page: html_page(),
+            remove_empty_tags: Vec::new(),
+        };
+        let signer = signxline_templates::HtmlRecipient {
+            id: "1".into(),
+            role_name: None,
+            signer: true,
+            names: None,
+            roles: None,
+        };
+        signxline_templates::read_html(source, &settings, &[signer], &[])
+            .unwrap()
+            .filled
+    }
+
+    #[test]
+    fn merged_cells_are_stored_as_version_two() {
+        let plain = read("<table><tr><td>a</td><td>b</td></tr></table>");
+        let merged =
+            read("<table><tr><td>a</td><td>b</td></tr><tr><td colspan=\"2\">c</td></tr></table>");
+        assert_eq!((stored_version(&plain), stored_version(&merged)), (1, 2));
+        let list =
+            read("<p><select data-ds-type=\"list\"><option value=\"a\">A</option></select></p>");
+        assert_eq!(stored_version(&list), 2);
+        let note = read("<p><span data-ds-type=\"note\">Hi</span></p>");
+        assert_eq!(stored_version(&note), 2);
+        let radio = read(
+            "<p><input type=\"radio\" data-ds-type=\"radioGroup\" name=\"g\" value=\"a\"></p>",
+        );
+        assert_eq!(stored_version(&radio), 2);
+        let picture = read(
+            "<p><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\"></p>",
+        );
+        assert_eq!(stored_version(&picture), 2);
+        for (version, filled, ok) in [
+            (1, &plain, true),
+            (2, &merged, true),
+            (3, &plain, false),
+            (0, &plain, false),
+        ] {
+            let bytes = serde_json::to_vec(&StoredDocument {
+                version,
+                filled,
+                spots: Vec::new(),
+            })
+            .unwrap();
+            assert_eq!(stored_reflow(&bytes).is_ok(), ok, "{version}");
+        }
     }
 }

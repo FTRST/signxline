@@ -8,7 +8,7 @@ use krilla::{
     Document, SerializeSettings,
     color::rgb,
     configure::{Archival, ConfigurationBuilder},
-    geom::{PathBuilder, Point, Rect},
+    geom::{PathBuilder, Point, Rect, Size, Transform},
     metadata::{DateTime, Metadata},
     page::PageSettings,
     paint::Fill,
@@ -157,7 +157,12 @@ impl Writer<'_> {
             spot.width as f32,
             spot.height as f32,
         );
-        if spot.kind != SpotKind::Checkbox {
+        // A checkbox and a radio are their box, and a note is read-only: none
+        // is a line to write on.
+        if !matches!(
+            spot.kind,
+            SpotKind::Checkbox | SpotKind::Note | SpotKind::Radio
+        ) {
             rule(s, x, y + h + 1.75, w, 0.5)?
         }
         if draft {
@@ -267,12 +272,16 @@ fn write(
             let y = place.y;
             if let (Some(&x), Some(&end)) = (band.borders.first(), band.borders.last()) {
                 if band.top {
-                    rule(&mut s, x, y, end - x, 0.5)?
+                    for (from, to) in pieces(x, end, &band.top_gaps) {
+                        rule(&mut s, from, y, to - from, 0.5)?
+                    }
                 }
                 if band.bottom {
-                    rule(&mut s, x, y + band.height - 0.5, end - x, 0.5)?
+                    for (from, to) in pieces(x, end, &band.bottom_gaps) {
+                        rule(&mut s, from, y + band.height - 0.5, to - from, 0.5)?
+                    }
                 }
-                if !band.runs.is_empty() {
+                if band.cells || !band.runs.is_empty() {
                     // Also beside the space between two paragraphs of a cell.
                     let above = if band.top { 0. } else { place.gap };
                     for &edge in &band.borders {
@@ -283,6 +292,24 @@ fn write(
             }
             let base = place.baseline;
             for r in &band.runs {
+                if let Some(picture) = r.line.picture {
+                    let image = layout.pictures.get(picture.index).ok_or(Invalid)?.clone();
+                    let top = base - r.line.baseline;
+                    if place.repeat || picture.decorative {
+                        artifact(&mut s, ArtifactType::Layout)
+                    } else {
+                        layout.nodes[r.tag]
+                            .group
+                            .push(s.start_tagged(ContentTag::Other))
+                    }
+                    s.push_transform(&Transform::from_translate(r.x, top));
+                    s.draw_image(
+                        image,
+                        Size::from_wh(picture.width, r.line.height).ok_or(Invalid)?,
+                    );
+                    s.pop();
+                    s.end_tagged();
+                }
                 for p in &r.line.pieces {
                     let x = r.x + p.x;
                     if let Some(a) = &p.spot {
@@ -334,4 +361,35 @@ fn write(
         pages,
         spots: writer.spots,
     })
+}
+
+/// The parts of a rule from `x` to `end` outside the gaps, which are sorted
+/// and don't overlap.
+fn pieces(x: f32, end: f32, gaps: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out = vec![];
+    let mut from = x;
+    for &(start, stop) in gaps {
+        if start > from {
+            out.push((from, start))
+        }
+        from = from.max(stop)
+    }
+    if end > from {
+        out.push((from, end))
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_rule_is_drawn_around_its_gaps() {
+        assert_eq!(super::pieces(0., 10., &[]), vec![(0., 10.)]);
+        assert_eq!(super::pieces(0., 10., &[(0., 4.)]), vec![(4., 10.)]);
+        assert_eq!(
+            super::pieces(0., 10., &[(2., 4.), (6., 10.)]),
+            vec![(0., 2.), (4., 6.)]
+        );
+        assert!(super::pieces(0., 10., &[(0., 10.)]).is_empty());
+    }
 }

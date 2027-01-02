@@ -90,6 +90,9 @@ anyhow = "1"
 rustix = { version = "1.1", features = ["process", "thread"] }
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 png = "0.18"
+# Pictures in HTML sources (signxline-templates): decoded with limits and written
+# again before they are kept. The decoders are the ones krilla already uses.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
 # PDF engine (signxline-pdf). hayro reads, lopdf writes, and krilla draws values. png
 # reads the images among them, and quick-xml the metadata.

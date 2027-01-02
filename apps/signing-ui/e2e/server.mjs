@@ -240,6 +240,7 @@ email:
           }
         },
         status: async () => (await call("GET", path)).status,
+        formData: async () => (await call("GET", path + "/form_data")).formData,
         addFirst: () => call("POST", path + "/recipients", { signers: [{
           recipientId: "2", routingOrder: "1", name: "Earlier Signer", email: id + "2@example.test",
         }] }),

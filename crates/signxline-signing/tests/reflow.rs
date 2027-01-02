@@ -11,6 +11,9 @@ on_both_databases! {
     a_left_out_role_shows_as_text,
     composite_signers_see_their_own_fields,
     sized_fields_keep_their_tree,
+    notes_show_to_their_own_signer,
+    radios_are_one_field_of_their_group,
+    pictures_are_fetched_by_their_number,
 }
 
 use axum::http::{Method, StatusCode};
@@ -527,4 +530,278 @@ async fn sized_fields_keep_their_tree() {
     let mut fields = Vec::new();
     nodes(&got.body["reflow"]["blocks"], "field", &mut fields);
     assert_eq!(fields.len(), 6, "{}", got.body);
+}
+
+/// A note of an HTML source (#116): a read-only field of its own signer,
+/// whose text is its value; another signer's note says only what it is.
+async fn notes_show_to_their_own_signer() {
+    let s = signing().await;
+    let source = "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p>Terms: <span data-ds-type=\"note\" name=\"terms\" data-ds-recipient-id=\"1\">Pay in\n 30 days</span></p>\
+<p>Also: {{\"tabLabel\": \"also\"}}</p>\
+<p>Theirs: <span data-ds-type=\"note\" name=\"theirs\" data-ds-recipient-id=\"2\">Secret</span></p>\
+<p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>";
+    let mut one = signer(1, 1);
+    one["tabs"] = json!({
+        "noteTabs": [{"documentId": "1", "tabLabel": "also", "value": "Sent as JSON"}],
+    });
+    let id = draft_with(
+        &s,
+        json!({
+            "documents": [{"documentId": "1", "name": "Terms",
+                "htmlDefinition": {"source": source}}],
+            "recipients": {"signers": [one, signer(2, 2)]},
+        }),
+    )
+    .await;
+    let tabs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/recipients/1/tabs"),
+            &json!({}),
+        )
+        .await;
+    let notes: Vec<(&str, &str)> = tabs["noteTabs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tabs}"))
+        .iter()
+        .map(|t| {
+            (
+                t["tabLabel"].as_str().unwrap(),
+                t["value"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        [("terms", "Pay in 30 days"), ("also", "Sent as JSON")],
+        "{tabs}"
+    );
+    send(&s, id).await;
+    let b = fields_step(&s).await;
+    let content = call(&s, &b, "/content").await;
+    let own = content.body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["places"][0]["document"] == 1)
+        .count();
+    assert_eq!(own, 3, "{}", content.body);
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let blocks = &got.body["reflow"]["blocks"];
+    let mut fields = Vec::new();
+    nodes(blocks, "field", &mut fields);
+    assert_eq!(fields.len(), 3, "{}", got.body);
+    let mut others = Vec::new();
+    nodes(blocks, "other", &mut others);
+    assert_eq!(
+        others,
+        vec![&json!({"other": "note"}), &json!({"other": "sign"})],
+        "{}",
+        got.body
+    );
+    // The other signer's note text is nowhere in the signer's tree.
+    assert!(!got.body.to_string().contains("Secret"), "{}", got.body);
+}
+
+/// Radios of an HTML source (#116): the radios of one name are one
+/// `radioGroupTabs` item; in the signer's tree each radio is its group's
+/// field with the radio as the option, and another signer's radios say only
+/// what they are.
+async fn radios_are_one_field_of_their_group() {
+    let s = signing().await;
+    let radio = |group: &str, value: &str, holder: u32, more: &str| {
+        format!(
+            "<input type=\"radio\" data-ds-type=\"radioGroup\" name=\"{group}\" value=\"{value}\" data-ds-recipient-id=\"{holder}\" {more}>"
+        )
+    };
+    let source = format!(
+        "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p>{} by card</p><p>{} by bank</p>\
+<p>{} {}</p>\
+<p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>",
+        radio("pay", "Card", 1, "checked"),
+        radio("pay", "Bank", 1, ""),
+        radio("vote", "Yes", 2, ""),
+        radio("vote", "No", 2, ""),
+    );
+    let id = draft_with(
+        &s,
+        json!({
+            "documents": [{"documentId": "1", "name": "Terms",
+                "htmlDefinition": {"source": source}}],
+        }),
+    )
+    .await;
+    let tabs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/recipients/1/tabs"),
+            &json!({}),
+        )
+        .await;
+    let groups = tabs["radioGroupTabs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tabs}"));
+    assert_eq!(groups.len(), 1, "{tabs}");
+    assert_eq!(groups[0]["groupName"], "pay", "{tabs}");
+    let radios: Vec<(&str, &str, &str)> = groups[0]["radios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["value"].as_str().unwrap(),
+                r["selected"].as_str().unwrap(),
+                r["yPosition"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        radios.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
+        [("Card", "true"), ("Bank", "false")],
+        "{tabs}"
+    );
+    // Each radio stands in its own line.
+    assert_ne!(radios[0].2, radios[1].2, "{tabs}");
+    send(&s, id).await;
+    let b = fields_step(&s).await;
+    let content = call(&s, &b, "/content").await;
+    let group = content.body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "radioGroup")
+        .unwrap_or_else(|| panic!("{}", content.body))
+        .clone();
+    let options: Vec<Value> = group["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["option"].clone())
+        .collect();
+    assert_eq!(options.len(), 2, "{}", content.body);
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let blocks = &got.body["reflow"]["blocks"];
+    let mut fields = Vec::new();
+    nodes(blocks, "field", &mut fields);
+    let radios: Vec<&Value> = fields
+        .iter()
+        .filter(|f| f["field"] == group["id"])
+        .copied()
+        .collect();
+    assert_eq!(
+        radios
+            .iter()
+            .map(|f| f["option"].clone())
+            .collect::<Vec<_>>(),
+        options,
+        "{}",
+        got.body
+    );
+    let mut others = Vec::new();
+    nodes(blocks, "other", &mut others);
+    assert_eq!(
+        others,
+        vec![
+            &json!({"other": "radio"}),
+            &json!({"other": "radio"}),
+            &json!({"other": "sign"})
+        ],
+        "{}",
+        got.body
+    );
+}
+
+/// A `data:` URL of a `w` × `h` PNG.
+fn png_url(w: u32, h: u32) -> String {
+    let mut out = Vec::new();
+    let mut e = png::Encoder::new(&mut out, w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    let mut w8 = e.write_header().unwrap();
+    w8.write_image_data(&vec![7; (w * h * 3) as usize]).unwrap();
+    w8.finish().unwrap();
+    format!("data:image/png;base64,{}", STANDARD.encode(out))
+}
+
+/// GET `path` of the session, answered as bytes.
+async fn raw(s: &Signing, b: &Browser, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = axum::http::Request::builder()
+        .uri(format!("/signing/api/sessions/{}{path}", b.id))
+        .header(axum::http::header::USER_AGENT, "Test browser")
+        .header(axum::http::header::HOST, common::HOST)
+        .header(axum::http::header::COOKIE, &b.cookie)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let got = s.request_raw(req).await;
+    let (status, headers) = (got.status(), got.headers().clone());
+    let bytes = axum::body::to_bytes(got.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+/// Pictures of an HTML source (#116, spec §3.3): the tree numbers them, and
+/// the signing app fetches each by its number, as the bytes the worker wrote
+/// again with a fixed content type, with the same access as the tree.
+async fn pictures_are_fetched_by_their_number() {
+    let s = signing().await;
+    let source = format!(
+        "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p><img src=\"{}\" alt=\"Logo\"></p><ul><li><img src=\"{}\" width=\"6\"></li></ul>\
+<p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>",
+        png_url(3, 2),
+        png_url(5, 4)
+    );
+    let id = draft_with(
+        &s,
+        json!({"documents": [{"documentId": "1", "name": "Terms",
+            "htmlDefinition": {"source": source}}]}),
+    )
+    .await;
+    send(&s, id).await;
+    let token = s.invitation().await;
+    let early = s.enter("link", &token).await;
+    let before = call(&s, &early, "/documents/1/reflow/images/0").await;
+    assert_eq!(before.error(), "wrong_step", "{before:?}");
+    let b = fields_step_at(&s, &token).await;
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let mut images = Vec::new();
+    nodes(&got.body["reflow"]["blocks"], "ref", &mut images);
+    assert_eq!(
+        images,
+        vec![
+            &json!({"type": "image", "ref": 0, "width": 3, "height": 2, "alt": "Logo"}),
+            &json!({"type": "image", "ref": 1, "width": 6, "height": 5, "alt": ""}),
+        ],
+        "{}",
+        got.body
+    );
+    // The tree holds no picture bytes: they come from the route.
+    assert!(!got.body.to_string().contains("base64"), "{}", got.body);
+    for (n, width) in [(0, 3), (1, 5)] {
+        let (status, headers, bytes) =
+            raw(&s, &b, &format!("/documents/1/reflow/images/{n}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/png");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["content-disposition"], "inline");
+        assert_eq!(headers["cache-control"], "private, no-store");
+        let info = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(info.info().width, width);
+    }
+    for path in [
+        "/documents/1/reflow/images/2",
+        "/documents/2/reflow/images/0",
+        "/documents/9/reflow/images/0",
+    ] {
+        let (status, _, _) = raw(&s, &b, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 }

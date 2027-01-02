@@ -205,6 +205,38 @@ pub enum Block<I = Inline> {
     },
     PageBreak,
     HorizontalRule,
+    /// The resolved document only: a picture of an HTML source (#116).
+    Image {
+        attrs: Figure,
+    },
+}
+
+/// A picture of an HTML source, as the render worker wrote it again
+/// (#116, spec §3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Figure {
+    pub format: crate::PictureFormat,
+    /// The bytes the worker wrote, in base64.
+    pub data: String,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    /// The size asked for, in points; the layout makes it smaller to fit its
+    /// column and one page.
+    pub width: u32,
+    pub height: u32,
+    /// `None` for a picture that only decorates.
+    pub alt: Option<String>,
+}
+
+impl Figure {
+    /// The bytes the worker wrote; `None` when `data` isn't base64.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.data)
+            .ok()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -236,10 +268,50 @@ pub struct Ordered {
     pub style: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cell {
-    pub colwidth: Option<[u32; 1]>,
+    /// One width for each column the cell spans.
+    pub colwidth: Option<Vec<u32>>,
+    /// How many columns the cell spans. Left out when it is one, so a
+    /// document without merged cells is written as before.
+    #[serde(
+        default = "one",
+        skip_serializing_if = "is_one",
+        deserialize_with = "one_if_null"
+    )]
+    pub colspan: u16,
+    /// How many rows the cell spans, counting its own. Left out when it
+    /// is one, like `colspan`.
+    #[serde(
+        default = "one",
+        skip_serializing_if = "is_one",
+        deserialize_with = "one_if_null"
+    )]
+    pub rowspan: u16,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Cell {
+            colwidth: None,
+            colspan: 1,
+            rowspan: 1,
+        }
+    }
+}
+
+fn one() -> u16 {
+    1
+}
+
+fn is_one(n: &u16) -> bool {
+    *n == 1
+}
+
+/// The template format allows `null` for a span of one.
+fn one_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    Ok(Option::<u16>::deserialize(d)?.unwrap_or(1))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,6 +372,13 @@ pub enum SpotKind {
     /// The resolved document only: a native template has no number spot.
     Number,
     Checkbox,
+    /// The resolved document only: a drop-down of an HTML source (#116).
+    List,
+    /// The resolved document only: a read-only note of an HTML source (#116).
+    Note,
+    /// The resolved document only: one radio of a radio group of an HTML
+    /// source (#116); the group is the tab.
+    Radio,
 }
 
 pub type Marks = Vec<Mark>;

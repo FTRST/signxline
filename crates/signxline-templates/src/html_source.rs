@@ -11,7 +11,7 @@ use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, QualName, ns, parse_document};
 use serde::{Deserialize, Serialize};
-use signxline_core::tabs::TabInput;
+use signxline_core::tabs::{ListItemInput, TabInput};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,6 +107,13 @@ pub struct MarkerTab {
     pub label: Option<String>,
     pub required: Option<bool>,
     pub width: Option<u16>,
+    /// A `radioGroupTabs` item (kind `radio`, #116): its group's name and
+    /// its radios' values, each placed by a `{{"groupName": …, "value": …}}`
+    /// marker. Its `tab_label` is empty and no `tabLabel` marker names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
 }
 
 /// One tab of the document, at the spot whose ID is `spot`. It crosses
@@ -155,6 +162,21 @@ struct TabWire {
     locked: Option<String>,
     max_length: Option<String>,
     input_recipient_id: Option<String>,
+    /// A list field's options (#116).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    list_items: Vec<ItemWire>,
+    /// A radio's group (#116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_name: Option<String>,
+}
+
+/// An item of a list field on the wire.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemWire {
+    text: Option<String>,
+    value: Option<String>,
+    selected: Option<String>,
 }
 
 impl From<HtmlTab> for TabWire {
@@ -174,6 +196,16 @@ impl From<HtmlTab> for TabWire {
             locked: input.locked,
             max_length: input.max_length,
             input_recipient_id: input.recipient_id,
+            group_name: input.group_name,
+            list_items: input
+                .list_items
+                .into_iter()
+                .map(|i| ItemWire {
+                    text: i.text,
+                    value: i.value,
+                    selected: i.selected,
+                })
+                .collect(),
         }
     }
 }
@@ -195,6 +227,16 @@ impl From<TabWire> for HtmlTab {
                 locked: w.locked,
                 max_length: w.max_length,
                 recipient_id: w.input_recipient_id,
+                group_name: w.group_name,
+                list_items: w
+                    .list_items
+                    .into_iter()
+                    .map(|i| ListItemInput {
+                        text: i.text,
+                        value: i.value,
+                        selected: i.selected,
+                    })
+                    .collect(),
                 ..Default::default()
             },
         }
@@ -418,6 +460,8 @@ enum Class {
     Cell(bool),
     Caption,
     Rule,
+    /// `img`: a picture of its own, between blocks (#116).
+    Picture,
     Break,
     Mark(Mark),
     /// Inline text kept, without a mark.
@@ -471,7 +515,8 @@ fn class(tag: &str) -> Class {
         _ if FORM_TAGS.contains(&tag) => {
             Refused("is a form control: give it a data-ds-type to make it a field")
         }
-        "img" | "map" | "area" | "picture" => Refused("is an image, and images aren't kept"),
+        "img" => Picture,
+        "map" | "area" | "picture" => Refused("isn't kept: use <img> with a data: URL"),
         "ruby" | "rp" | "rt" | "menuitem" => Refused("isn't kept"),
         "script" => Refused("is a script"),
         _ => Refused("isn't among the tags an HTML source can use"),
@@ -569,7 +614,7 @@ fn logged(name: &str, list: &[&str], other: &str) -> String {
     if list.contains(&name) { name } else { other }.to_owned()
 }
 
-const KINDS: [SpotKind; 10] = [
+const KINDS: [SpotKind; 12] = [
     SpotKind::Sign,
     SpotKind::Initial,
     SpotKind::Date,
@@ -580,6 +625,8 @@ const KINDS: [SpotKind; 10] = [
     SpotKind::Text,
     SpotKind::Number,
     SpotKind::Checkbox,
+    SpotKind::List,
+    SpotKind::Note,
 ];
 
 /// Attributes that change what a field's tab does, refused as JSON tabs
@@ -606,6 +653,11 @@ const SPOT_ATTRS: [&str; 11] = [
     "readonly",
     "maxlength",
 ];
+
+/// The options of a list field, and the characters of each one's text and
+/// value: our choice, as `listItems` has no documented limit (#116).
+const MAX_LIST_ITEMS: usize = 100;
+const MAX_LIST_TEXT: usize = 100;
 
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
@@ -649,6 +701,16 @@ fn parse(source: &str) -> Result<Vec<Node>, Problems> {
         return Err(problems);
     }
     Ok(nodes)
+}
+
+/// A cell's span: a whole number of 1 to 12 columns, in digits only.
+fn span(value: &str) -> Option<u16> {
+    let v = value.trim_matches(is_space);
+    if v.is_empty() || v.len() > 2 || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u16 = v.parse().ok()?;
+    (1..=MAX_COLUMNS as u16).contains(&n).then_some(n)
 }
 
 fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
@@ -949,6 +1011,88 @@ impl Place {
     }
 }
 
+/// Style properties that would size an `<img>` another way than its
+/// attributes: refused on it, since dropping them would change the picture.
+const IMAGE_SIZING: &[&str] = &[
+    "width",
+    "height",
+    "max-width",
+    "max-height",
+    "min-width",
+    "min-height",
+    "inline-size",
+    "block-size",
+    "max-inline-size",
+    "max-block-size",
+    "min-inline-size",
+    "min-block-size",
+    "aspect-ratio",
+    "object-fit",
+    "object-position",
+    "transform",
+    "scale",
+    "zoom",
+    "clip-path",
+    "clip",
+];
+
+/// CSS functions that show a picture (spec §3.4). In an inline style they
+/// are refused by name: dropping them would hide a picture the sender meant
+/// to show, and only `<img>` is read.
+const PICTURE_FUNCTIONS: &[&str] = &[
+    "url",
+    "src",
+    "image",
+    "image-set",
+    "-webkit-image-set",
+    "cross-fade",
+    "-webkit-cross-fade",
+    "element",
+    "-moz-element",
+];
+
+/// The first function of a lower-cased declaration value that shows a
+/// picture, outside quoted text.
+fn picture_function(value: &str) -> Option<&'static str> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut quote = None;
+    let mut name = String::new();
+    // After `#` or `@` a name is a hash or an at-keyword, not a function.
+    let mut hash = false;
+    for &c in &chars {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                name.clear();
+                hash = false
+            }
+            '(' => {
+                if let Some(f) = PICTURE_FUNCTIONS.iter().find(|f| **f == name && !hash) {
+                    return Some(f);
+                }
+                name.clear();
+                hash = false
+            }
+            '#' | '@' => {
+                name.clear();
+                hash = true
+            }
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() => name.push(c),
+            _ => {
+                name.clear();
+                hash = false
+            }
+        }
+    }
+    None
+}
+
 const CSS_WIDE: &[&str] = &["inherit", "initial", "unset", "revert", "revert-layer"];
 
 const FONT_SIZE_WORDS: &[&str] = &[
@@ -1101,7 +1245,7 @@ fn counted(body: &[FilledBlock]) -> (usize, usize) {
                 | TableHeader { content, .. }
                 | TableCell { content, .. }
                 | KeepTogether { content } => stack.push(content),
-                PageBreak | HorizontalRule => (),
+                PageBreak | HorizontalRule | Image { .. } => (),
             }
         }
     }
@@ -1126,10 +1270,28 @@ struct Reader<'a> {
     taken: BTreeSet<String>,
     /// The request tabs placed by a marker.
     placed: BTreeSet<usize>,
+    /// The radios of request groups placed by a marker: the group's tab
+    /// and the radio's value (#116).
+    placed_radios: BTreeSet<(usize, String)>,
     roles: Vec<Role>,
     generated: BTreeMap<&'static str, usize>,
+    /// Each radio group so far: its recipient, values, and whether one of
+    /// its radios is checked (#116).
+    groups: BTreeMap<String, RadioGroup>,
     spots: usize,
+    /// The pictures so far, the bytes they take decoded and the bytes kept
+    /// of them (#116).
+    pictures: usize,
+    decoded: u64,
+    kept: usize,
     budget: Rc<Budget>,
+}
+
+/// What the reader knows of a radio group of the source.
+struct RadioGroup {
+    role: String,
+    values: BTreeSet<String>,
+    checked: bool,
 }
 
 /// Read an HTML source into the resolved document and its tabs. Every
@@ -1191,9 +1353,14 @@ fn read(
         labels,
         taken: BTreeSet::new(),
         placed: BTreeSet::new(),
+        placed_radios: BTreeSet::new(),
         roles: Vec::new(),
         generated: BTreeMap::new(),
+        groups: BTreeMap::new(),
         spots: 0,
+        pictures: 0,
+        decoded: 0,
+        kept: 0,
         budget: budget.clone(),
     };
     let language = r.language();
@@ -1269,7 +1436,12 @@ impl Reader<'_> {
             if self.budget.over() {
                 return;
             }
-            if !rest[start + 2..].trim_start().starts_with("\"tabLabel\"") {
+            let head = rest[start + 2..].trim_start();
+            // A marker's JSON starts with one of its keys, in any order.
+            if !["\"tabLabel\"", "\"groupName\"", "\"value\""]
+                .iter()
+                .any(|k| head.starts_with(k))
+            {
                 flow.text(&rest[..start + 2], marks, place.pre);
                 rest = &rest[start + 2..];
                 continue;
@@ -1284,20 +1456,29 @@ impl Reader<'_> {
             };
             let json = &rest[start + 1..start + end + 1];
             rest = &rest[start + end + 2..];
-            let label = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(json)
-                .ok()
+            let map = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(json).ok();
+            let text = |m: &BTreeMap<String, serde_json::Value>, k: &str| {
+                m.get(k).and_then(|v| v.as_str()).map(str::to_owned)
+            };
+            let label = map
+                .as_ref()
                 .filter(|m| m.len() == 1)
-                .and_then(|m| {
-                    m.get("tabLabel")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                });
-            match label {
-                Some(label) => self.marker(&label, path, flow, place),
-                None => self.problems.add(
+                .and_then(|m| text(m, "tabLabel"));
+            let radio = map
+                .as_ref()
+                .filter(|m| m.len() == 2)
+                .and_then(|m| Some((text(m, "groupName")?, text(m, "value")?)));
+            match (label, radio) {
+                (Some(label), _) => self.marker(&label, path, flow, place),
+                (None, Some((group, value))) => {
+                    self.radio_marker(&group, &value, path, flow, place)
+                }
+                (None, None) => self.problems.add(
                     path,
                     Code::Invalid,
-                    &format!("The marker {{{json}}} must be {{{{\"tabLabel\": \"…\"}}}}."),
+                    &format!(
+                        "The marker {{{json}}} must be {{{{\"tabLabel\": \"…\"}}}} or {{{{\"groupName\": \"…\", \"value\": \"…\"}}}}."
+                    ),
                 ),
             }
         }
@@ -1312,8 +1493,9 @@ impl Reader<'_> {
                 "A marker's tabLabel is at most 64 bytes in UTF-8.",
             );
         }
+        // A radio group has no tabLabel: its radios have markers of their own.
         let found: Vec<_> = (0..self.tabs.len())
-            .filter(|i| self.tabs[*i].tab_label == label)
+            .filter(|i| self.tabs[*i].kind != SpotKind::Radio && self.tabs[*i].tab_label == label)
             .collect();
         let index = match found[..] {
             [i] => i,
@@ -1359,6 +1541,84 @@ impl Reader<'_> {
             label: tab.label.clone(),
             required: tab.required,
             width: tab.width,
+        };
+        self.place_spot(spot, path, flow, place);
+    }
+
+    /// A `{{"groupName": "G", "value": "V"}}` marker: the radio `V` of the
+    /// request's `radioGroupTabs` item `G` (#116, spec §5.2). Each radio is
+    /// a spot of its own with a generated ID, as a radio tag's.
+    fn radio_marker(
+        &mut self,
+        group: &str,
+        value: &str,
+        path: &str,
+        flow: &mut Flow,
+        place: Place,
+    ) {
+        let found: Vec<_> = (0..self.tabs.len())
+            .filter(|i| {
+                self.tabs[*i].kind == SpotKind::Radio
+                    && self.tabs[*i].group_name.as_deref() == Some(group)
+            })
+            .collect();
+        let index = match found[..] {
+            [i] => i,
+            [] => {
+                return self.problems.add(
+                    path,
+                    Code::Reference,
+                    &format!("No radio group of this document has the groupName {group:?}."),
+                );
+            }
+            _ => {
+                return self.problems.add(
+                    path,
+                    Code::Duplicate,
+                    &format!(
+                        "Several radio groups have the groupName {group:?}: a marker names one."
+                    ),
+                );
+            }
+        };
+        if !self.tabs[index].values.iter().any(|v| v == value) {
+            return self.problems.add(
+                path,
+                Code::Reference,
+                &format!("The radio group {group:?} has no radio with the value {value:?}."),
+            );
+        }
+        if !self.placed_radios.insert((index, value.to_owned())) {
+            return self.problems.add(
+                path,
+                Code::Duplicate,
+                &format!("The radio {value:?} of the group {group:?} has more than one marker."),
+            );
+        }
+        self.placed.insert(index);
+        let tab = &self.tabs[index];
+        let Some(role) = self.recipient_by_id(&tab.recipient_id, path, true) else {
+            return;
+        };
+        let id = self.generated_label(SpotKind::Radio);
+        self.out_tabs.push(HtmlTab {
+            spot: id.clone(),
+            kind: SpotKind::Radio,
+            recipient_id: tab.recipient_id.clone(),
+            marker: Some(index),
+            input: TabInput {
+                group_name: Some(group.to_owned()),
+                value: Some(value.to_owned()),
+                ..Default::default()
+            },
+        });
+        let spot = Spot {
+            id,
+            role,
+            kind: SpotKind::Radio,
+            label: Some(group.to_owned()),
+            required: None,
+            width: None,
         };
         self.place_spot(spot, path, flow, place);
     }
@@ -1478,6 +1738,13 @@ impl Reader<'_> {
                 .problems
                 .add(path, Code::Invalid, &format!("<{tag}> {why}."));
         }
+        if spot && tag == "img" {
+            return self.problems.add(
+                path,
+                Code::Invalid,
+                "A field can't be on <img>: put it on a <span> in the text.",
+            );
+        }
         if spot && matches!(class(&tag), Class::Ignored | Class::Empty) {
             // Such a tag is passed over, and a field on it would be lost.
             return self.problems.add(
@@ -1487,7 +1754,15 @@ impl Reader<'_> {
             );
         }
         if spot {
-            self.spot(&tag, &attrs, path, flow, place);
+            self.spot(node, &tag, &attrs, path, flow, place);
+            // A list's options are read as its items, never as text.
+            if tag == "select" && attr(&attrs, "data-ds-type") == Some("list") {
+                return;
+            }
+            // A note's text is its value, never read as text.
+            if attr(&attrs, "data-ds-type") == Some("note") {
+                return;
+            }
             // `<ds-signature/>` isn't self-closing in HTML: what follows it
             // became its child. It stays after the field, as written.
             return self.children(node, path, flow, marks, place);
@@ -1510,6 +1785,7 @@ impl Reader<'_> {
                 self.children(node, path, flow, &inner, place)
             }
             Break => flow.hard_break(),
+            Picture => self.picture(&attrs, path, flow, place),
             Paragraph => {
                 let place = Place {
                     pre: place.pre || tag == "pre",
@@ -1603,7 +1879,10 @@ impl Reader<'_> {
             match &self.nodes[c].data {
                 Data::Text(t) if !t.trim_matches(is_space).is_empty() => return true,
                 Data::Element { name, attrs } => {
-                    if &*name.local == "ds-signature" || attr(attrs, "data-ds-type").is_some() {
+                    if &*name.local == "ds-signature"
+                        || &*name.local == "img"
+                        || attr(attrs, "data-ds-type").is_some()
+                    {
                         return true;
                     }
                     stack.extend(&self.nodes[c].children)
@@ -1630,15 +1909,25 @@ impl Reader<'_> {
                     );
                     ok = false
                 }
-                "colspan" | "rowspan" if value.trim() != "1" => {
+                "colspan" if span(value).is_none() => {
                     self.problems.add(
                         path,
                         Code::Invalid,
-                        &format!("{name} other than 1 isn't kept: a merged cell would vanish."),
+                        "colspan must be a whole number from 1 to 12.",
+                    );
+                    ok = false
+                }
+                "rowspan" if span(value).is_none() => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        "rowspan must be a whole number from 1 to 12.",
                     );
                     ok = false
                 }
                 "colspan" | "rowspan" => (),
+                // Read by `picture`.
+                "src" | "alt" | "width" | "height" if tag == "img" => (),
                 "start" | "type" | "reversed" if tag == "ol" => (),
                 "value" | "type" if tag == "li" => {
                     self.problems.add(
@@ -1668,6 +1957,7 @@ impl Reader<'_> {
                     ok = false
                 }
                 _ if spot && SPOT_ATTRS.contains(&name) => (),
+                "type" if spot && tag == "input" => (),
                 _ if name.starts_with("data-") => {
                     self.ignored.insert("data-*".into());
                 }
@@ -1721,6 +2011,17 @@ impl Reader<'_> {
                 "vertical-align" => matches!(value, "sub" | "super"),
                 _ => false,
             };
+            if let Some(function) = picture_function(value) {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "The style {prop} shows a picture with {function}(…), which isn't read: use <img> with a data: URL."
+                    ),
+                );
+                ok = false;
+                continue;
+            }
             if strikes {
                 self.problems.add(
                     path,
@@ -1786,6 +2087,145 @@ impl Reader<'_> {
         ok
     }
 
+    /// An `<img>`: decoded and written again by [`picture::read_data_url`],
+    /// then a block of its own where it stands (spec §3).
+    fn picture(&mut self, attrs: &[Attribute], path: &str, flow: &mut Flow, place: Place) {
+        use crate::picture::{self, PictureProblem};
+        if place.heading {
+            return self
+                .problems
+                .add(path, Code::Invalid, "<img> can't be inside a heading.");
+        }
+        if self.pictures >= picture::MAX_PICTURES {
+            return self
+                .problems
+                .add(path, Code::Limit, "The source has more than 100 images.");
+        }
+        self.pictures += 1;
+        let mut ok = true;
+        let mut size = |name: &str| match attr(attrs, name) {
+            None => None,
+            Some(v) => match v.parse::<u32>() {
+                Ok(n) if (1..=10_000).contains(&n) && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(n)
+                }
+                _ => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "The attribute {name} of <img> must be a whole number of pixels from 1 to 10000."
+                        ),
+                    );
+                    ok = false;
+                    None
+                }
+            },
+        };
+        let (width, height) = (size("width"), size("height"));
+        let alt = attr(attrs, "alt")
+            .map(|a| a.trim_matches(is_space))
+            .filter(|a| !a.is_empty());
+        if alt.is_some_and(|a| a.chars().count() > 200 || !crate::parse::safe(a, false)) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "The attribute alt of <img> must be at most 200 characters, without control or direction characters.",
+            );
+            ok = false
+        }
+        if let Some(style) = attr(attrs, "style") {
+            for d in declarations(style).unwrap_or_default() {
+                let prop = d
+                    .split_once(':')
+                    .map_or("", |(p, _)| p)
+                    .trim()
+                    .to_ascii_lowercase();
+                if IMAGE_SIZING.contains(&prop.as_str()) {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "The style {prop} of <img> isn't read: size it with its width and height attributes."
+                        ),
+                    );
+                    ok = false
+                }
+            }
+        }
+        let Some(src) = attr(attrs, "src") else {
+            return self.problems.add(
+                path,
+                Code::Invalid,
+                "<img> needs a src: a data: URL of a PNG, JPEG or GIF image.",
+            );
+        };
+        if !ok {
+            return;
+        }
+        let room = picture::MAX_DECODED - self.decoded;
+        let p = match picture::read_data_url(src, room) {
+            Ok(p) => p,
+            Err(e) => {
+                let (code, why) = match e {
+                    PictureProblem::NotData => (
+                        Code::Invalid,
+                        "The src of <img> must be a data: URL of a PNG, JPEG or GIF image in base64.",
+                    ),
+                    PictureProblem::NotBase64 => {
+                        (Code::Invalid, "The data: URL of <img> isn't valid base64.")
+                    }
+                    PictureProblem::TooLarge => (
+                        Code::Limit,
+                        "The image is larger than 4096 pixels a side or 16 million pixels, or the source's images take more than 64 MiB once decoded.",
+                    ),
+                    PictureProblem::Unreadable => (
+                        Code::Invalid,
+                        "The image can't be read as the format its data: URL names.",
+                    ),
+                };
+                return self.problems.add(path, code, why);
+            }
+        };
+        self.decoded += p.decoded();
+        self.kept += p.bytes.len();
+        if self.kept > picture::MAX_KEPT {
+            return self.problems.add(
+                path,
+                Code::Limit,
+                "The source's images take more than 8 MiB once written again.",
+            );
+        }
+        let ratio = |n: u32, from: u32, to: u32| {
+            ((u64::from(n) * u64::from(to) + u64::from(from) / 2) / u64::from(from)).max(1)
+        };
+        let (w, h) = match (width, height) {
+            (Some(w), Some(h)) => (u64::from(w), u64::from(h)),
+            (Some(w), None) => (u64::from(w), ratio(w, p.width, p.height)),
+            (None, Some(h)) => (ratio(h, p.height, p.width), u64::from(h)),
+            (None, None) => (u64::from(p.width), u64::from(p.height)),
+        };
+        // A size kept from the ratio can pass 10000: both shrink together.
+        let over = w.max(h);
+        let (w, h) = if over > 10_000 {
+            ((w * 10_000 / over).max(1), (h * 10_000 / over).max(1))
+        } else {
+            (w, h)
+        };
+        flow.flush();
+        flow.blocks.push(Block::Image {
+            attrs: crate::Figure {
+                format: p.format,
+                data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &p.bytes),
+                pixel_width: p.width,
+                pixel_height: p.height,
+                width: w as u32,
+                height: h as u32,
+                alt: alt.map(str::to_owned),
+            },
+        });
+    }
+
     fn generated_label(&mut self, kind: SpotKind) -> String {
         loop {
             let n = self.generated.entry(kind.name()).or_default();
@@ -1800,6 +2240,20 @@ impl Reader<'_> {
     /// Request tabs that no marker placed.
     fn unplaced(&mut self) {
         for (i, t) in self.tabs.iter().enumerate() {
+            if let (SpotKind::Radio, Some(group)) = (t.kind, &t.group_name) {
+                for v in &t.values {
+                    if !self.placed_radios.contains(&(i, v.clone())) {
+                        self.problems.add(
+                            &format!("tabs/{i}"),
+                            Code::Missing,
+                            &format!(
+                                "The radio {v:?} of the group {group:?} needs a {{{{\"groupName\": {group:?}, \"value\": {v:?}}}}} marker in the source."
+                            ),
+                        )
+                    }
+                }
+                continue;
+            }
             if self.placed.contains(&i) {
                 continue;
             }
@@ -1910,9 +2364,19 @@ impl Reader<'_> {
         }
     }
 
-    fn spot(&mut self, tag: &str, attrs: &[Attribute], path: &str, flow: &mut Flow, place: Place) {
+    #[allow(clippy::too_many_arguments)]
+    fn spot(
+        &mut self,
+        node: usize,
+        tag: &str,
+        attrs: &[Attribute],
+        path: &str,
+        flow: &mut Flow,
+        place: Place,
+    ) {
         let kind = match (tag, attr(attrs, "data-ds-type")) {
             ("ds-signature", None | Some("sign")) => SpotKind::Sign,
+            (_, Some("radioGroup")) if tag != "ds-signature" => SpotKind::Radio,
             (_, Some(k)) if tag != "ds-signature" => match KINDS.iter().find(|x| x.name() == k) {
                 Some(k) => *k,
                 None => {
@@ -1933,6 +2397,27 @@ impl Reader<'_> {
         };
         let role = self.spot_recipient(attrs, path);
         let mut ok = role.is_some();
+        let mut list_items = Vec::new();
+        if kind == SpotKind::List {
+            match self.list_items(node, tag, attrs, path) {
+                Some(items) => list_items = items,
+                None => ok = false,
+            }
+        }
+        let mut note = None;
+        if kind == SpotKind::Note {
+            match self.note_text(node, attrs, path) {
+                Some(text) => note = Some(text),
+                None => ok = false,
+            }
+        }
+        let mut radio = None;
+        if kind == SpotKind::Radio {
+            match self.radio(tag, attrs, path) {
+                Some(value) => radio = Some(value),
+                None => ok = false,
+            }
+        }
         let name = attr(attrs, "name");
         let title = attr(attrs, "title");
         if name.is_some_and(|n| !(1..=60).contains(&n.chars().count()) || n.len() > MAX_SPOT_ID) {
@@ -1968,7 +2453,7 @@ impl Reader<'_> {
         let width = match attr(attrs, "width").map(|w| w.trim().parse::<u16>()) {
             None => None,
             // A signature and a checkbox have a size of their own.
-            Some(_) if matches!(kind, SpotKind::Sign | SpotKind::Checkbox) => {
+            Some(_) if matches!(kind, SpotKind::Sign | SpotKind::Checkbox | SpotKind::Radio) => {
                 self.problems.add(
                     path,
                     Code::Invalid,
@@ -1991,23 +2476,35 @@ impl Reader<'_> {
         let (Some(role), true) = (role, ok) else {
             return;
         };
+        if let (Some(value), Some(group)) = (&radio, name)
+            && !self.radio_in_group(group, value, &role, attrs, path)
+        {
+            return;
+        }
+        // A radio's name is its group's: each radio is a spot of its own.
         let label = match name {
-            Some(n) => n.to_owned(),
-            None => self.generated_label(kind),
+            Some(n) if kind != SpotKind::Radio => n.to_owned(),
+            _ => self.generated_label(kind),
         };
         let flag = |a: &str| attr(attrs, a).map(|_| "true".to_owned());
         let input = TabInput {
-            tab_label: Some(label.clone()),
+            tab_label: (kind != SpotKind::Radio).then(|| label.clone()),
+            group_name: (kind == SpotKind::Radio).then(|| name.unwrap_or_default().to_owned()),
             tooltip: title.map(str::to_owned),
             // The tab says what the spot means: required unless it is a
             // checkbox, as in the template format (spec §4).
-            required: Some(required.unwrap_or(kind != SpotKind::Checkbox).to_string()),
+            // A note is read-only: it has no `required` (spec §5.3).
+            required: (kind != SpotKind::Note)
+                .then(|| required.unwrap_or(kind != SpotKind::Checkbox).to_string()),
             width: width.map(|w| w.to_string()),
-            value: attr(attrs, "value").map(str::to_owned),
+            value: note
+                .or(radio)
+                .or_else(|| attr(attrs, "value").map(str::to_owned)),
             selected: flag("checked"),
             locked: flag("readonly"),
             max_length: attr(attrs, "maxlength").map(str::to_owned),
             recipient_id: Some(role.clone()),
+            list_items,
             ..Default::default()
         };
         self.out_tabs.push(HtmlTab {
@@ -2026,6 +2523,308 @@ impl Reader<'_> {
             width,
         };
         self.place_spot(spot, path, flow, place)
+    }
+
+    /// The value of a radio (#116, spec §5.2): an `<input type="radio">`
+    /// with a `name`, its group, and a `value` of 1 to 100 characters that
+    /// can be shown as the choice's name. `maxlength` means nothing for a
+    /// radio and is refused by name. `None` when a problem was added.
+    fn radio(&mut self, tag: &str, attrs: &[Attribute], path: &str) -> Option<String> {
+        let mut ok = true;
+        let is_radio = attr(attrs, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
+        if tag != "input" || !is_radio {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A radioGroup field is an <input type=\"radio\">.",
+            );
+            ok = false;
+        }
+        if attr(attrs, "name").is_none() {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A radio needs a name: the radios of one name are one group.",
+            );
+            ok = false;
+        }
+        if attr(attrs, "maxlength").is_some() {
+            self.problems
+                .add(path, Code::Invalid, "maxlength isn't taken by a radio.");
+            ok = false;
+        }
+        let value = attr(attrs, "value").unwrap_or_default();
+        if value.trim_matches(is_space).is_empty()
+            || value.chars().count() > MAX_LIST_TEXT
+            || !spot_label_ok(value)
+        {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A radio's value must be 1 to 100 characters, without control or direction characters.",
+            );
+            ok = false;
+        }
+        ok.then(|| value.to_owned())
+    }
+
+    /// Adds a radio to its group: every radio of a group is for one
+    /// recipient, has a value of its own, and at most one is `checked`.
+    /// `false` when a problem was added.
+    fn radio_in_group(
+        &mut self,
+        group: &str,
+        value: &str,
+        role: &str,
+        attrs: &[Attribute],
+        path: &str,
+    ) -> bool {
+        let checked = attr(attrs, "checked").is_some();
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.kind == SpotKind::Radio && t.group_name.as_deref() == Some(group))
+        {
+            self.problems.add(
+                path,
+                Code::Duplicate,
+                &format!(
+                    "The request has a radio group {group:?}: radio tags name a group of their own."
+                ),
+            );
+            return false;
+        }
+        let known = self
+            .groups
+            .entry(group.to_owned())
+            .or_insert_with(|| RadioGroup {
+                role: role.to_owned(),
+                values: BTreeSet::new(),
+                checked: false,
+            });
+        let problem = if known.role != role {
+            Some(format!(
+                "The radios of the group {group:?} are for different recipients: a group is one recipient's."
+            ))
+        } else if !known.values.insert(value.to_owned()) {
+            Some(format!(
+                "Two radios of the group {group:?} have the value {value:?}."
+            ))
+        } else if checked && known.checked {
+            Some(format!(
+                "More than one radio of the group {group:?} is checked."
+            ))
+        } else {
+            known.checked |= checked;
+            None
+        };
+        match problem {
+            Some(text) => {
+                self.problems.add(path, Code::Invalid, &text);
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// The text of a `note` field: its `value`, or the text written inside
+    /// it with its spaces collapsed as a browser shows it, not both (#116,
+    /// spec §5.3). `required`, `readonly`, `maxlength` and `checked` mean
+    /// nothing for a note and are refused by name. `None` when a problem was
+    /// added.
+    fn note_text(&mut self, node: usize, attrs: &[Attribute], path: &str) -> Option<String> {
+        let mut ok = true;
+        for a in ["required", "readonly", "maxlength", "checked"] {
+            if attr(attrs, a).is_some() {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!("{a} isn't taken by a note field: a note is read-only."),
+                );
+                ok = false;
+            }
+        }
+        let mut inside = String::new();
+        for c in &self.nodes[node].children {
+            match &self.nodes[*c].data {
+                Data::Text(t) => inside.push_str(t),
+                Data::Element { .. } => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        "A note field holds only text, not other elements.",
+                    );
+                    ok = false;
+                }
+                Data::Document | Data::Other => (),
+            }
+        }
+        let inside = inside
+            .split(is_space)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = match (attr(attrs, "value"), inside.is_empty()) {
+            (Some(_), false) => {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    "Give a note field's text as value or inside it, not both.",
+                );
+                return None;
+            }
+            (Some(v), true) => v.to_owned(),
+            (None, _) => inside,
+        };
+        if text.trim_matches(is_space).is_empty() {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A note field needs its text: give value or write it inside.",
+            );
+            ok = false;
+        }
+        ok.then_some(text)
+    }
+
+    /// The items of a `list` field: the `<option>` children of its
+    /// `<select>` (#116, spec §5.1). `None` when a problem was added.
+    fn list_items(
+        &mut self,
+        node: usize,
+        tag: &str,
+        attrs: &[Attribute],
+        path: &str,
+    ) -> Option<Vec<ListItemInput>> {
+        if tag != "select" {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A list field is a <select> with <option> children.",
+            );
+            return None;
+        }
+        let mut ok = true;
+        for a in ["value", "checked", "maxlength"] {
+            if attr(attrs, a).is_some() {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!("{a} isn't taken by a list field: mark the chosen <option> selected."),
+                );
+                ok = false;
+            }
+        }
+        let mut items = Vec::new();
+        let mut n = 0;
+        for c in self.nodes[node].children.clone() {
+            match &self.nodes[c].data {
+                Data::Text(t) if t.trim_matches(is_space).is_empty() => (),
+                Data::Text(_) => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        "A list field holds only <option> elements, not text.",
+                    );
+                    ok = false;
+                }
+                Data::Element { name, attrs } if &*name.local == "option" => {
+                    n += 1;
+                    let p = element(path, "option", n);
+                    let attrs = attrs.clone();
+                    match self.list_item(c, &attrs, &p) {
+                        Some(item) => items.push(item),
+                        None => ok = false,
+                    }
+                }
+                Data::Element { name, .. } => {
+                    let why = if &*name.local == "optgroup" {
+                        "<optgroup> isn't read in a list field: put its options in the <select>."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "A list field holds only <option> elements: <{}> isn't one.",
+                            name.local
+                        )
+                    };
+                    self.problems.add(path, Code::Invalid, &why);
+                    ok = false;
+                }
+                Data::Document | Data::Other => (),
+            }
+        }
+        if !(1..=MAX_LIST_ITEMS).contains(&n) {
+            self.problems.add(
+                path,
+                Code::Limit,
+                &format!("A list field has 1 to {MAX_LIST_ITEMS} options."),
+            );
+            ok = false;
+        }
+        if items.iter().filter(|i| i.selected.is_some()).count() > 1 {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "At most one option of a list field can be selected.",
+            );
+            ok = false;
+        }
+        ok.then_some(items)
+    }
+
+    /// One `<option>` of a list: its text and `value`, each 1 to 100
+    /// characters, and whether it is `selected`.
+    fn list_item(&mut self, node: usize, attrs: &[Attribute], path: &str) -> Option<ListItemInput> {
+        let mut ok = true;
+        for a in attrs {
+            if !matches!(&*a.name.local, "value" | "selected") {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "An <option> of a list field takes only value and selected: {} isn't read.",
+                        a.name.local
+                    ),
+                );
+                ok = false;
+            }
+        }
+        let mut text = String::new();
+        for c in &self.nodes[node].children {
+            match &self.nodes[*c].data {
+                Data::Text(t) => text.push_str(t),
+                _ => ok = false,
+            }
+        }
+        let text = text
+            .split(is_space)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fits =
+            |s: &str| !s.is_empty() && s.chars().count() <= MAX_LIST_TEXT && spot_label_ok(s);
+        if !fits(&text) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                &format!("An <option>'s text must be 1 to {MAX_LIST_TEXT} characters, without control or direction characters."),
+            );
+            ok = false;
+        }
+        let value = attr(attrs, "value");
+        if !value.is_some_and(fits) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                &format!("An <option> needs a value of 1 to {MAX_LIST_TEXT} characters, without control or direction characters."),
+            );
+            ok = false;
+        }
+        ok.then(|| ListItemInput {
+            text: Some(text),
+            value: value.map(str::to_owned),
+            selected: attr(attrs, "selected").map(|_| "true".to_owned()),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2307,37 +3106,149 @@ impl Reader<'_> {
                 let mut cell = Flow::new(&self.budget, false);
                 self.children(c, &cp, &mut cell, marks, inner);
                 let content = non_empty(cell.finish());
-                let attrs = Default::default();
+                let spans = |name| match &self.nodes[c].data {
+                    Data::Element { attrs, .. } => attr(attrs, name).and_then(span),
+                    _ => None,
+                };
+                let attrs = crate::model::Cell {
+                    colspan: spans("colspan").unwrap_or(1),
+                    rowspan: spans("rowspan").unwrap_or(1),
+                    ..Default::default()
+                };
                 out.push(if th {
                     Block::TableHeader { attrs, content }
                 } else {
                     Block::TableCell { attrs, content }
                 });
             }
-            if !out.is_empty() {
-                built.push(out)
-            }
+            built.push((out, p))
         }
-        // Short rows get empty cells, as a browser leaves the space blank.
-        let width = built.iter().map(Vec::len).max().unwrap_or(0);
+        // A row without cells is left out, unless a cell spanning rows is in
+        // the table: a browser counts such a row, and the spans need it.
+        if !built.iter().flat_map(|(r, _)| r).any(|c| spans(c).1 > 1) {
+            built.retain(|(r, _)| !r.is_empty());
+        }
+        let Some(short) = self.grid(&built) else {
+            return;
+        };
+        let width = short.iter().map(|&(w, _)| w).max().unwrap_or(0);
         if width > MAX_COLUMNS {
             return self
                 .problems
                 .add(path, Code::Limit, "A table can have at most 12 columns.");
         }
+        // Short rows get empty cells at their end, as a browser leaves the
+        // space blank.
         let rows: Vec<_> = built
             .into_iter()
-            .map(|mut content| {
-                content.resize_with(width, || Block::TableCell {
+            .zip(short)
+            .map(|((mut content, _), (_, blank))| {
+                content.extend((0..blank).map(|_| Block::TableCell {
                     attrs: Default::default(),
                     content: non_empty(Vec::new()),
-                });
+                }));
                 Block::TableRow { content }
             })
             .collect();
         if !rows.is_empty() {
             flow.blocks.push(Block::Table { content: rows })
         }
+    }
+}
+
+/// How many columns and rows a cell spans.
+fn spans(cell: &FilledBlock) -> (usize, usize) {
+    match cell {
+        Block::TableCell { attrs, .. } | Block::TableHeader { attrs, .. } => {
+            (usize::from(attrs.colspan), usize::from(attrs.rowspan))
+        }
+        _ => (1, 1),
+    }
+}
+
+impl Reader<'_> {
+    /// Place the cells of a table's rows on its grid, as a browser places
+    /// them: each cell in the first column that no cell from a row above
+    /// covers. For each row, the columns it reaches and how many empty cells
+    /// its end needs to reach the widest row. A cell that overlaps another,
+    /// a span below the last row, or an empty column before one a cell from
+    /// above covers is refused, naming the row (#116, D-0241).
+    fn grid(&mut self, rows: &[(Vec<FilledBlock>, String)]) -> Option<Vec<(usize, usize)>> {
+        // For each column, how many rows below the current one a cell covers.
+        let mut down: Vec<usize> = Vec::new();
+        let mut taken: Vec<Vec<bool>> = Vec::with_capacity(rows.len());
+        let mut ok = true;
+        for (i, (cells, path)) in rows.iter().enumerate() {
+            let mut used: Vec<bool> = down.iter().map(|&d| d > 0).collect();
+            let mut col = 0;
+            for cell in cells {
+                while used.get(col).copied().unwrap_or(false) {
+                    col += 1;
+                }
+                let (across, below) = spans(cell);
+                if (col..col + across).any(|k| used.get(k).copied().unwrap_or(false)) {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "Row {} of the table has a cell that overlaps one coming down \
+                             from a row above.",
+                            i + 1
+                        ),
+                    );
+                    ok = false;
+                }
+                if i + below > rows.len() {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "Row {} of the table has a rowspan that reaches below the \
+                             table's last row.",
+                            i + 1
+                        ),
+                    );
+                    ok = false;
+                }
+                if used.len() < col + across {
+                    used.resize(col + across, false);
+                    down.resize(col + across, 0);
+                }
+                for k in col..col + across {
+                    used[k] = true;
+                    // Set below, after this row's count goes down.
+                    down[k] = down[k].max(below);
+                }
+                col += across;
+            }
+            for d in &mut down {
+                *d = d.saturating_sub(1);
+            }
+            taken.push(used);
+        }
+        if !ok {
+            return None;
+        }
+        let width = taken.iter().map(Vec::len).max().unwrap_or(0);
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, (used, (_, path))) in taken.iter().zip(rows).enumerate() {
+            let end = used.iter().rposition(|&u| u).map_or(0, |k| k + 1);
+            if let Some(k) = used[..end].iter().position(|&u| !u) {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "Row {} of the table leaves column {} empty before a cell coming \
+                         down from a row above.",
+                        i + 1,
+                        k + 1
+                    ),
+                );
+                ok = false;
+            }
+            out.push((used.len(), width - end));
+        }
+        ok.then_some(out)
     }
 }
 
@@ -2398,6 +3309,8 @@ mod tests {
             label: None,
             required: None,
             width: None,
+            group_name: None,
+            values: Vec::new(),
         };
         let signer = HtmlRecipient {
             id: "1".into(),

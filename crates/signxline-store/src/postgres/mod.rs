@@ -252,6 +252,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_access_at",
         sql: include_str!("../../migrations/postgres/0039_console_access_at.sql"),
     },
+    Migration {
+        version: 40,
+        name: "reflow_v2",
+        sql: include_str!("../../migrations/postgres/0040_reflow_v2.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never

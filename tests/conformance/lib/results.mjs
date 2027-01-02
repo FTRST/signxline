@@ -87,7 +87,7 @@ export function notOffered(entries) {
 }
 
 export const NOT_OFFERED = notOffered(LANGUAGES.map(lang => [`33, ${lang}`, {
-  field: "formulaTabs", reason: "The server refuses formulaTabs. The form also needs merged cells.",
+  field: "formulaTabs", reason: "The server refuses formulaTabs.",
 }]));
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));

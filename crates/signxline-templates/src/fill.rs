@@ -23,6 +23,118 @@ pub struct Filled {
     pub body: Vec<FilledBlock>,
 }
 
+impl Filled {
+    /// Whether a spot has a kind servers older than #116 don't know.
+    pub fn has_new_field_kinds(&self) -> bool {
+        let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
+        while let Some(blocks) = stack.pop() {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    Heading { content, .. } | Paragraph { content, .. } => {
+                        if content.iter().any(|i| {
+                            matches!(i, FilledInline::Spot { attrs } if matches!(attrs.kind, SpotKind::List | SpotKind::Note | SpotKind::Radio))
+                        }) {
+                            return true;
+                        }
+                    }
+                    TableHeader { content, .. }
+                    | TableCell { content, .. }
+                    | BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => stack.push(content),
+                    PageBreak | HorizontalRule | Image { .. } => (),
+                }
+            }
+        }
+        false
+    }
+
+    /// The document's pictures in the order they are written, the order
+    /// `reflow_tree` numbers them in (`ref`): the signing app fetches
+    /// picture `n` of the reflowed view as `pictures()[n]`.
+    pub fn pictures(&self) -> Vec<&Figure> {
+        fn walk<'a>(blocks: &'a [FilledBlock], out: &mut Vec<&'a Figure>) {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    Image { attrs } => out.push(attrs),
+                    TableHeader { content, .. }
+                    | TableCell { content, .. }
+                    | BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => walk(content, out),
+                    Heading { .. } | Paragraph { .. } | PageBreak | HorizontalRule => (),
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&self.body, &mut out);
+        out
+    }
+
+    /// Whether the document has a picture. Servers older than #116 can't
+    /// read such a document.
+    pub fn has_pictures(&self) -> bool {
+        let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
+        while let Some(blocks) = stack.pop() {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    Image { .. } => return true,
+                    TableHeader { content, .. }
+                    | TableCell { content, .. }
+                    | BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => stack.push(content),
+                    Heading { .. } | Paragraph { .. } | PageBreak | HorizontalRule => (),
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a cell spans more than one column or row. Servers older than merged
+    /// cells can't lay such a document out (#116).
+    pub fn has_merged_cells(&self) -> bool {
+        let mut stack: Vec<&[FilledBlock]> = vec![&self.body];
+        while let Some(blocks) = stack.pop() {
+            for b in blocks {
+                use Block::*;
+                match b {
+                    TableHeader { attrs, content } | TableCell { attrs, content } => {
+                        if attrs.colspan != 1 || attrs.rowspan != 1 {
+                            return true;
+                        }
+                        stack.push(content)
+                    }
+                    BulletList { content }
+                    | OrderedList { content, .. }
+                    | ListItem { content }
+                    | Table { content }
+                    | TableRow { content }
+                    | KeepTogether { content } => stack.push(content),
+                    Heading { .. }
+                    | Paragraph { .. }
+                    | PageBreak
+                    | HorizontalRule
+                    | Image { .. } => (),
+                }
+            }
+        }
+        false
+    }
+}
+
 fn version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     match u8::deserialize(d)? {
         1 => Ok(1),
@@ -130,7 +242,7 @@ fn charge(body: &[Block], values: &Values, used: &mut Budget, path: &str) -> Res
             | KeepTogether { content } => {
                 charge(content, values, used, &format!("{path}/content/{i}"))?
             }
-            PageBreak | HorizontalRule => (),
+            PageBreak | HorizontalRule | Image { .. } => (),
         }
     }
     Ok(())
@@ -208,6 +320,9 @@ fn blocks(src: &[Block], values: &Values) -> Vec<FilledBlock> {
             },
             PageBreak => PageBreak,
             HorizontalRule => HorizontalRule,
+            Image { attrs } => Image {
+                attrs: attrs.clone(),
+            },
         })
         .collect()
 }

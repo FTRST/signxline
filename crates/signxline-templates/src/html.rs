@@ -22,6 +22,9 @@ impl SpotKind {
             Self::Text => "text",
             Self::Number => "number",
             Self::Checkbox => "checkbox",
+            Self::List => "list",
+            Self::Note => "note",
+            Self::Radio => "radio",
         }
     }
 }
@@ -183,8 +186,27 @@ fn html_blocks(out: &mut String, f: &Filled, blocks: &[FilledBlock]) -> Result<(
             ListItem { content } => ("li", content),
             Table { content } => ("table", content),
             TableRow { content } => ("tr", content),
-            TableHeader { content, .. } => ("th", content),
-            TableCell { content, .. } => ("td", content),
+            TableHeader { content, attrs } | TableCell { content, attrs } => {
+                let tag = if matches!(b, TableHeader { .. }) {
+                    "th"
+                } else {
+                    "td"
+                };
+                if attrs.colspan != 1 || attrs.rowspan != 1 {
+                    let _ = write!(out, "<{tag}");
+                    if attrs.colspan != 1 {
+                        let _ = write!(out, " colspan=\"{}\"", attrs.colspan);
+                    }
+                    if attrs.rowspan != 1 {
+                        let _ = write!(out, " rowspan=\"{}\"", attrs.rowspan);
+                    }
+                    let _ = write!(out, ">");
+                    html_blocks(out, f, content)?;
+                    let _ = write!(out, "</{tag}>");
+                    continue;
+                }
+                (tag, content)
+            }
             KeepTogether { content } => {
                 html_blocks(out, f, content)?;
                 continue;
@@ -192,6 +214,24 @@ fn html_blocks(out: &mut String, f: &Filled, blocks: &[FilledBlock]) -> Result<(
             PageBreak => continue,
             HorizontalRule => {
                 out.push_str("<hr>");
+                continue;
+            }
+            Image { attrs } => {
+                out.push_str("<img alt=\"");
+                if let Some(alt) = &attrs.alt {
+                    escape(out, alt);
+                }
+                let _ = write!(
+                    out,
+                    "\" width=\"{}\" height=\"{}\" src=\"data:{};base64,",
+                    attrs.width,
+                    attrs.height,
+                    attrs.format.content_type()
+                );
+                // Base64 is letters, digits, `+`, `/` and `=`; escaped all
+                // the same, since the stored document is read back.
+                escape(out, &attrs.data);
+                out.push_str("\">");
                 continue;
             }
         };
@@ -249,13 +289,18 @@ fn html_inlines(out: &mut String, f: &Filled, inlines: &[FilledInline]) {
 /// (`{"field": <ID>}` for one of the signer's fields). `None` when `field`
 /// gives no node for a spot or the document is malformed: the caller then
 /// shows the document's pages.
+///
+/// A picture is `{"type": "image", "ref": <n>, ...}`: `n` counts the
+/// pictures of the document from 0 in the order they are written, the number
+/// the signing app fetches it by.
 pub fn reflow_tree(filled: &Filled, field: impl Fn(&Spot) -> Option<Value>) -> Option<Value> {
-    tree_blocks(&filled.body, &field).map(Value::Array)
+    tree_blocks(&filled.body, &field, &mut 0).map(Value::Array)
 }
 
 fn tree_blocks(
     blocks: &[FilledBlock],
     field: &impl Fn(&Spot) -> Option<Value>,
+    pictures: &mut usize,
 ) -> Option<Vec<Value>> {
     use Block::*;
     let mut out = vec![];
@@ -291,19 +336,39 @@ fn tree_blocks(
             ListItem { content } => ("listItem", Some(content)),
             Table { content } => ("table", Some(content)),
             TableRow { content } => ("tableRow", Some(content)),
-            TableHeader { content, .. } => ("tableHeader", Some(content)),
-            TableCell { content, .. } => ("tableCell", Some(content)),
+            TableHeader { content, attrs } | TableCell { content, attrs } => {
+                if attrs.colspan != 1 {
+                    node.insert("colspan".into(), attrs.colspan.into());
+                }
+                if attrs.rowspan != 1 {
+                    node.insert("rowspan".into(), attrs.rowspan.into());
+                }
+                let kind = if matches!(b, TableHeader { .. }) {
+                    "tableHeader"
+                } else {
+                    "tableCell"
+                };
+                (kind, Some(content))
+            }
             KeepTogether { content } => {
-                out.extend(tree_blocks(content, field)?);
+                out.extend(tree_blocks(content, field, pictures)?);
                 continue;
             }
             PageBreak => continue,
             HorizontalRule => ("horizontalRule", None),
+            Image { attrs } => {
+                node.insert("ref".into(), (*pictures).into());
+                *pictures += 1;
+                node.insert("width".into(), attrs.width.into());
+                node.insert("height".into(), attrs.height.into());
+                node.insert("alt".into(), attrs.alt.clone().unwrap_or_default().into());
+                ("image", None)
+            }
         };
         if let Some(children) = children {
             node.insert(
                 "content".into(),
-                Value::Array(tree_blocks(children, field)?),
+                Value::Array(tree_blocks(children, field, pictures)?),
             );
         }
         node.insert("type".into(), kind.into());

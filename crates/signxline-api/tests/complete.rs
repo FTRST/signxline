@@ -58,6 +58,7 @@ on_both_databases! {
     last_signature_queues_completion,
     last_certified_delivery_queues_completion,
     html_values_land_on_their_spots,
+    html_choices_land_on_their_spots,
 }
 
 type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -1416,4 +1417,112 @@ async fn html_values_land_on_their_spots() {
             .collect();
         assert_eq!(inside, value, "{label} at {spot}");
     }
+}
+
+/// #116 (spec §8): a drop-down and a radio group of an HTML source end in
+/// the finished PDF like those placed on pages: the chosen item's text
+/// inside the list's spot, and the dot only in the chosen radio. The
+/// reflowed view and the pages send the same field and option (the signing
+/// crate's `reflow::radios_are_one_field_of_their_group`), so the values
+/// here stand for either.
+async fn html_choices_land_on_their_spots() {
+    let e = Arc::new(env_pdf().await);
+    let token = e.token_a(&e.sender_a).await;
+    let radio = |value: &str, more: &str| {
+        format!(
+            "<p><input type=\"radio\" data-ds-type=\"radioGroup\" name=\"pay\" \
+             value=\"{value}\" {more}> by {value}</p>"
+        )
+    };
+    let source = format!(
+        "<h1>Order</h1><p>Colour: <select data-ds-type=\"list\" name=\"colour\">\
+         <option value=\"r\">Red</option><option value=\"g\" selected>Green</option>\
+         </select></p>{}{}",
+        radio("Card", ""),
+        radio("Bank", "checked"),
+    );
+    let definition = json!({"status":"sent","emailSubject":"Order","documents":[{
+        "documentId":"1","name":"Order","htmlDefinition":{"source":source}}],
+        "recipients":{"signers":[person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let stored = tx
+        .document_reflow(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap()
+        .expect("the resolved document");
+    tx.rollback().await.unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored.document).unwrap();
+    let c = Case {
+        e: e.clone(),
+        id,
+        w: Arc::new(Worker::default()),
+        keys: Arc::new(Keys::new(
+            e.store.clone(),
+            e.ring.clone(),
+            e.clock.clone(),
+            None,
+            None,
+        )),
+        fonts: Fonts::load(None).unwrap(),
+    };
+    c.finish().await;
+    c.run().await.unwrap();
+    c.done().await;
+    let file = c
+        .files()
+        .await
+        .into_iter()
+        .find(|f| f.kind != SealedKind::Certificate)
+        .unwrap();
+    let done = Document::open(c.bytes(&file).await).unwrap();
+    let pages = done.text().unwrap();
+    let spots = stored["spots"].as_array().unwrap();
+    assert_eq!(spots.len(), 3, "{stored}");
+    let n = |spot: &serde_json::Value, k: &str| spot[k].as_f64().unwrap();
+    let list = spots.iter().find(|s| s["tabLabel"] == "colour").unwrap();
+    let (x, y, w, h) = (
+        n(list, "x"),
+        n(list, "y"),
+        n(list, "width"),
+        n(list, "height"),
+    );
+    let inside: String = pages[list["page"].as_u64().unwrap() as usize - 1]
+        .glyphs
+        .iter()
+        .filter(|g| {
+            let b = &g.bounds;
+            b.x >= x - 1.0
+                && b.x + b.width <= x + w + 1.0
+                && b.y >= y - 1.0
+                && b.y + b.height <= y + h + 1.0
+        })
+        .map(|g| g.text.as_str())
+        .collect();
+    assert_eq!(inside, "Green", "{list}");
+    // The radios in the order of the source: Card, then Bank. The middle of
+    // each is dark only where the dot is drawn.
+    let radios: Vec<&serde_json::Value> = spots.iter().filter(|s| s["tabLabel"] == "pay").collect();
+    assert_eq!(radios.len(), 2, "{stored}");
+    const SCALE: f64 = 4.0;
+    let dark: Vec<bool> = radios
+        .iter()
+        .map(|r| {
+            let page = r["page"].as_u64().unwrap() as u32;
+            let image = done
+                .render(page, signxline_pdf::RenderSize::Scale(SCALE))
+                .unwrap();
+            let px = ((n(r, "x") + n(r, "width") / 2.0) * SCALE) as usize;
+            let py = ((n(r, "y") + n(r, "height") / 2.0) * SCALE) as usize;
+            let at = (py * image.width as usize + px) * 4;
+            image.rgba[at] < 128
+        })
+        .collect();
+    assert_eq!(dark, [false, true], "{stored}");
 }

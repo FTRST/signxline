@@ -6,7 +6,7 @@ import { t, type Key } from "../strings.ts";
 
 const WITH_INLINES = new Set(["heading", "paragraph"]);
 /** What may stand in the document, in a list item and in a cell. */
-const FLOW = ["heading", "paragraph", "bulletList", "orderedList", "table", "horizontalRule"];
+const FLOW = ["heading", "paragraph", "bulletList", "orderedList", "table", "horizontalRule", "image"];
 const WITH_BLOCKS: Record<string, string[]> = {
   bulletList: ["listItem"],
   orderedList: ["listItem"],
@@ -38,8 +38,21 @@ function inline(node: unknown, fields: Set<string>): boolean {
   }
   if (node.break === true) return true;
   // A field the page doesn't carry couldn't take a value.
-  if (typeof node.field === "string") return fields.has(node.field);
+  if (typeof node.field === "string") {
+    return fields.has(node.field) && (node.option === undefined || typeof node.option === "string");
+  }
   return typeof node.other === "string";
+}
+
+const size = (n: unknown) => Number.isInteger(n) && (n as number) >= 1 && (n as number) <= 10000;
+
+/** A picture: its number, a size the server could have written, and its text. */
+function picture(node: Record<string, unknown>): boolean {
+  return node.content === undefined && node.align === undefined &&
+    Number.isInteger(node.ref) && (node.ref as number) >= 0 &&
+    size(node.width) && size(node.height) &&
+    // Characters, as the server counts them: an emoji is one.
+    typeof node.alt === "string" && [...node.alt].length <= 200;
 }
 
 function block(node: unknown, fields: Set<string>, allowed: string[]): boolean {
@@ -48,8 +61,14 @@ function block(node: unknown, fields: Set<string>, allowed: string[]): boolean {
   if (!allowed.includes(type)) return false;
   if (node.align !== undefined && !ALIGN.has(node.align as string)) return false;
   if (type === "horizontalRule") return content === undefined;
+  if (type === "image") return picture(node);
   if (!Array.isArray(content)) return false;
   if (type === "heading" && ![1, 2, 3].includes(node.level as number)) return false;
+  for (const span of [node.colspan, node.rowspan]) {
+    if (span === undefined) continue;
+    const cell = type === "tableCell" || type === "tableHeader";
+    if (!cell || !Number.isInteger(span) || (span as number) < 2 || (span as number) > 12) return false;
+  }
   if (type === "orderedList") {
     if (node.start !== undefined && !Number.isInteger(node.start)) return false;
     if (node.style !== undefined && !STYLES.has(node.style as string)) return false;
@@ -77,6 +96,9 @@ const KINDS: Record<string, Key> = {
   text: "field.text",
   number: "field.number",
   checkbox: "field.checkbox",
+  list: "field.list",
+  note: "field.note",
+  radio: "field.radioGroup",
 };
 
 /** What a field of another signer is called. */
