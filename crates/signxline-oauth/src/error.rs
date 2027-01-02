@@ -17,6 +17,9 @@ pub enum OAuthError {
     InvalidGrant,
     UnauthorizedClient,
     UnsupportedGrantType,
+    /// A revocation of a token of a type this server can't revoke, an
+    /// access token (RFC 7009 §2.2.1, D-0461).
+    UnsupportedTokenType,
     InvalidScope,
     /// The user's consent for the integration key does not cover what the
     /// grant needs (spec §7.2, D-0008): `400 consent_required`.
@@ -46,6 +49,7 @@ impl OAuthError {
             OAuthError::InvalidGrant => "invalid_grant",
             OAuthError::UnauthorizedClient => "unauthorized_client",
             OAuthError::UnsupportedGrantType => "unsupported_grant_type",
+            OAuthError::UnsupportedTokenType => "unsupported_token_type",
             OAuthError::InvalidScope => "invalid_scope",
             OAuthError::ConsentRequired => "consent_required",
             OAuthError::TooManyRequests(_) => "temporarily_unavailable",
@@ -66,6 +70,9 @@ impl OAuthError {
                 "The client is not authorized to use this grant type."
             }
             OAuthError::UnsupportedGrantType => "The grant type is not supported.",
+            OAuthError::UnsupportedTokenType => {
+                "Only refresh tokens can be revoked; access tokens end when they expire."
+            }
             OAuthError::InvalidScope => "The requested scope is invalid or not allowed.",
             OAuthError::ConsentRequired => {
                 "The user has not consented to the scopes this grant needs."

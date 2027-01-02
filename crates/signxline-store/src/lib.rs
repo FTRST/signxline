@@ -81,7 +81,7 @@ pub use migrate::{Migration, SchemaState, migration_checksum};
 pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, User, UserStatus};
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
-    RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
+    RefreshFamily, RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
 };
 pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub use signing::{
@@ -655,6 +655,13 @@ pub trait Tx:
         family: Uuid,
         now: OffsetDateTime,
     ) -> Result<u64, StoreError>;
+    /// The family and integration key of the token with this hash, whether
+    /// it is live, used, revoked or expired. `None` if there is none.
+    /// Changes nothing.
+    async fn refresh_token_family(
+        &mut self,
+        token_hash: [u8; 32],
+    ) -> Result<Option<RefreshFamily>, StoreError>;
 
     // -------------------------------------------------------- login sessions
 

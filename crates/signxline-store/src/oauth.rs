@@ -214,6 +214,15 @@ pub enum CodeUse {
     Unknown,
 }
 
+/// Whose a refresh token is: its family and the integration key it was
+/// issued to. Read by the revocation address (RFC 7009), which must check
+/// the key before it revokes the family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshFamily {
+    pub family_id: Uuid,
+    pub integration_key_id: IntegrationKeyId,
+}
+
 /// What using a refresh token found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefreshUse {

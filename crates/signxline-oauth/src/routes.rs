@@ -25,13 +25,14 @@ use crate::{
     userinfo,
 };
 
-/// The OAuth addresses: `/oauth/token`, `/oauth/auth`, `/oauth/login`,
+/// The OAuth addresses: `/oauth/token`, `/oauth/revoke`, `/oauth/auth`, `/oauth/login`,
 /// `/oauth/login/totp`, `/oauth/consent`, the login pages' stylesheet
 /// `/oauth/assets/pages.css`, `/oauth/userinfo`, `/logout` and
 /// `/oauth/logout`.
-pub const PATHS: [&str; 10] = [
+pub const PATHS: [&str; 11] = [
     "/oauth/activate",
     "/oauth/token",
+    "/oauth/revoke",
     "/oauth/auth",
     "/oauth/login",
     "/oauth/login/totp",
@@ -89,6 +90,8 @@ fn inner(state: Arc<OAuthState>) -> Router {
             get(crate::activate::start).post(crate::activate::submit),
         )
         .route("/oauth/token", post(token))
+        // Token revocation (RFC 7009, D-0461).
+        .route("/oauth/revoke", post(revoke))
         // The authorization request, the password and TOTP steps and
         // consent (spec §7.3).
         .route("/oauth/auth", get(authorize::authorize))
@@ -153,6 +156,25 @@ async fn token(
         // client_credentials, password and every other value (D-0121).
         _ => Err(OAuthError::UnsupportedGrantType),
     }
+}
+
+/// `POST /oauth/revoke` (RFC 7009; the crate's `revoke`). The body must
+/// be `application/x-www-form-urlencoded`. The client address's limit of the
+/// token address comes first, in the same bucket: revoking is one more way
+/// to present a client's credentials.
+async fn revoke(
+    State(state): State<Arc<OAuthState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Result<Response, OAuthError> {
+    let (ip, per_minute) = (peer_key(peer), state.limits.token_per_minute);
+    state
+        .limiter
+        .check(Kind::TokenIp, &ip, per_minute, state.clock.now())?;
+    let headers = request.headers().clone();
+    let form: Result<Form<Vec<(String, String)>>, _> = Form::from_request(request, &()).await;
+    let Form(params) = form.map_err(|_| OAuthError::InvalidRequest)?;
+    crate::revoke::revoke(&state, &headers, &params).await
 }
 
 /// The value of an optional parameter: `None` when it is not sent or sent

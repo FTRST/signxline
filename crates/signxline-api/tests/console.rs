@@ -225,7 +225,7 @@ async fn counts(e: &common::Env) -> (i64, i64, i64) {
 }
 
 async fn access_counts(e: &common::Env) -> (i64, i64, i64) {
-    query_counts(e,"SELECT (SELECT count(*) FROM console_access WHERE outcome='denied' AND kind='logout' AND actor_user_id IS NOT NULL AND account_id IS NOT NULL),
+    query_counts(e,"SELECT (SELECT count(*) FROM console_access WHERE outcome='denied' AND kind='logout' AND actor_id IS NOT NULL AND account_id IS NOT NULL),
     (SELECT count(*) FROM console_access WHERE outcome='success' AND kind='logout'),
     (SELECT count(*) FROM console_access WHERE request_id IS NOT NULL)").await
 }
