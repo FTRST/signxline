@@ -2,9 +2,14 @@
 
 Follow-up to Plan 3.6, §11 ([design](2026-12-30-signxline-plan-3.6-hosted-operations-design.md), §3).
 
-Status: draft of 2027-01-01, on main fc34cb3b. The choices below are the builder's; the maintainer
-hasn't seen them. The claim on #151 is unconfirmed. "For the maintainer first" at the end lists
-what to look at first.
+Status: agreed, 2027-01-02, on main 4e7477c2. The maintainer answered the four questions of the
+first draft and added four points on 2027-01-02 08:15 UTC; "The maintainer's answers" at the end
+records them, and each is written into the section it changes. The claim on #151 is still
+claim-requested (no `claimed` label yet). The provider guides read for this draft, on 2027-01-02:
+the hCaptcha developer guide (docs.hcaptcha.com, "Content-Security-Policy Settings"),
+Cloudflare's Turnstile "Content Security Policy" reference
+(developers.cloudflare.com/turnstile/reference/content-security-policy/) and Google's reCAPTCHA
+FAQ (developers.google.com/recaptcha/docs/faq, the CSP question).
 
 ## Purpose
 
@@ -43,7 +48,7 @@ with `success` and, for all three, `hostname`. Seven values in the configuration
 **B. A check of our own (proof of work).** The server hands out a puzzle that the browser solves
 with WebCrypto, with no other site involved and nothing to see or hear. It loads nothing from
 others even when on, and no screen reader problem exists. But it only costs a bot some CPU seconds,
-and a phone more than a server. Not built; question 2.
+and a phone more than a server. Not built (maintainer, 2027-01-02: proof of work costs people with old phones more than a bot).
 
 **C. A plug-in interface in Rust (a trait with an implementation per provider).** More code for the
 same result as A, and a provider name in the code. Not chosen.
@@ -60,7 +65,11 @@ signup:
     field: h-captcha-response                        # form field the widget fills
     verify_url: https://api.hcaptcha.com/siteverify
     secret_file: /run/secrets/captcha                # or `secret:`; exactly one
-    sources: [https://hcaptcha.com, https://*.hcaptcha.com]   # added to the page's policy
+    policy:                                          # added to the email form's policy only
+      script: [https://hcaptcha.com, https://*.hcaptcha.com]
+      frame: [https://hcaptcha.com, https://*.hcaptcha.com]
+      style: [https://hcaptcha.com, https://*.hcaptcha.com]
+      connect: [https://hcaptcha.com, https://*.hcaptcha.com]
     send_client_address: false                       # `remoteip`; default false
     timeout_secs: 5                                  # 1 to 30
 ```
@@ -73,12 +82,31 @@ signup:
 - `site_key`, `widget_class` and `field` empty or with characters other than ASCII letters, digits,
   `-` and `_` (they go into HTML and a form name);
 - both or neither of `secret` and `secret_file`, an unreadable file, an empty secret;
-- a source that is not `https://host` or `https://*.host` (no paths, no `'unsafe-…'` words, no
-  `*` alone), more than 10 sources.
+- a source that is not `https://host`, `https://*.host` or `https://host/path/` (a path must end
+  in `/`, as reCAPTCHA's guide writes its sources), any keyword (`'unsafe-inline'`,
+  `'unsafe-eval'`, `'strict-dynamic'`, `*` alone, `data:`), more than 10 sources in a directive.
 
 `docs/hosting.md` shows the values for hCaptcha, Turnstile and reCAPTCHA v2 as examples, taken
 from their public guides, and says that picking a provider with an accessible mode is the
 operator's task.
+
+### What each provider's guide asks of the policy
+
+Each directive gets only what the provider's own guide names (maintainer, 2027-01-02):
+
+| Provider | `script-src` | `frame-src` | `style-src` | `connect-src` |
+|---|---|---|---|---|
+| hCaptcha | `https://hcaptcha.com https://*.hcaptcha.com` | the same | the same | the same |
+| Turnstile | `https://challenges.cloudflare.com` | the same | – | – |
+| reCAPTCHA v2 | `https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/` | `https://www.google.com/recaptcha/ https://recaptcha.google.com/recaptcha/` | – | `https://www.google.com/recaptcha/` |
+
+All three accept their sources as hosts (reCAPTCHA with paths), so the configuration needs no
+keyword. Turnstile and reCAPTCHA recommend a nonce on `api.js` as the first choice; a nonce alone
+would need `'strict-dynamic'`, which the configuration refuses, so we use the listed sources. None
+of the three guides asks for `'unsafe-inline'` in `style-src`. hCaptcha asks not to pin its asset
+subdomains, hence the wildcard. Turnstile's pre-clearance mode needs `'self'` in `connect-src`,
+which the form's policy already has. If an operator's provider needs a keyword the configuration
+refuses, `docs/hosting.md` says so: such a provider can't be used.
 
 ## The page
 
@@ -93,10 +121,25 @@ Only `GET /oauth/signup` (the email form) changes, and only with `captcha`:
 <script src="https://js.hcaptcha.com/1/api.js" async></script>
 ```
 
-The policy of that response adds the script's origin and `sources` to `script-src`, `frame-src`,
-`connect-src` and `style-src`, beside `'self'`. Nothing else in the policy changes: `form-action
+The policy of that response adds each `policy` list to its directive, beside `'self'`, and the
+origin of `script` to `script-src`. Nothing else in the policy changes: `form-action
 'self'`, `frame-ancestors 'none'`, `base-uri 'none'`. Every other page keeps `CSP_SELF`. The
 comment at the top of `pages.rs` ("no third-party asset") gets the one exception.
+
+### Referrer
+
+Our pages send `Referrer-Policy: no-referrer`. None of the three guides names a referrer
+requirement for the widget: hCaptcha's and reCAPTCHA's guides don't mention one, and Turnstile's
+CSP page names `Referer-Policy` only for Cloudflare's own challenge pages, not for the widget. The
+widgets are scripts in our page and learn the page's host from it, not from a `Referer` header.
+So the email form keeps `no-referrer`.
+
+This is the point the public guides settle least. Before the pull request, each provider is
+tried by hand with its public test keys (the PR names which ones); if a widget then fails to
+load or to pass with `no-referrer`, the email form's response alone gets
+`Referrer-Policy: strict-origin`, as the maintainer allowed. A limit of the test: the public test
+keys skip the provider's hostname check, so a key bound to a host would be the stronger test, and
+the PR says whether one was used.
 
 ## The request
 
@@ -104,21 +147,30 @@ comment at the top of `pages.rs` ("no third-party asset") gets the one exception
 
 1. The CSRF check, as today.
 2. The answer: the form field named `field`, 1 to 2048 bytes (Turnstile's documented maximum).
-   Missing or too long: the page "The security check did not pass. Try again." with a link back
-   to the form, status 400, and nothing else happens.
-3. The limit of five requests at once from a client address (`SignupIp`), as today, so that a
-   flood of wrong answers doesn't reach the provider either. Over it: the usual "Check your email"
-   page, as today.
+   Missing or too long: the form again, as after a failed check (below), status 400, and no call
+   to the provider.
+3. **The limit on checks** (maintainer, 2027-01-02): a new limit of its own, `SignupCheckIp`,
+   counts calls to the provider for each client address, 20 an hour (ours), refilled like
+   `SignupIp`. Over it: status 429 with `Retry-After` and the page "Too many security checks from
+   your network. Try again later." It doesn't say "Check your email", because no mail is coming.
+   It comes before the call, so a flood of wrong answers doesn't reach the provider.
 4. The siteverify call: `secret`, `response`, and `remoteip` only with `send_client_address`. A
    client that ignores proxy variables and follows no redirects (`oidc::client::direct`), the
    configured time limit, an answer of at most 16 KiB. Passed when the status is 200, the JSON
    has `success: true`, and `hostname`, if present, is the host of `oauth_url`.
-   - Not passed: the 400 page of step 2.
+   - Not passed: **the form again, with the email address filled in** (maintainer, 2027-01-02),
+     status 400, a new CSRF value and a fresh widget, and above the form the message "The
+     security check did not pass. Try again." in an element with `role="alert"`, so that a
+     screen reader announces it; focus stays in the page's order, the address is escaped as in
+     every other page. No page with a link back.
    - No answer in time, another status, not JSON: the page "The security check can't be done
      right now. Try again in a few minutes.", status 503 with `Retry-After: 60`, and a warning in
-     the log without the answer or the secret. We fail closed: question 1.
-5. Only then the job is queued, as today. The page is the same "Check your email" for every
-   address, so a passed check tells nothing about who has a user.
+     the log without the answer or the secret. We fail closed (agreed, 2027-01-02).
+5. Only after a passed check, the limit of five from a client address (`SignupIp`) takes one
+   try, and the rest is as today (maintainer, 2027-01-02): a wrong answer or an outage no longer
+   uses up one of the five, so after a short outage a person who tries again gets a mail.
+6. Then the job is queued, as today. The page is the same "Check your email" for every address,
+   so a passed check tells nothing about who has a user.
 
 The link form (`/oauth/signup/finish`) gets no CAPTCHA: the link already proves the address.
 
@@ -135,16 +187,23 @@ operator wants rather than a server without its CAPTCHA.
 - The answer from the browser is a string of at most 2048 bytes, sent form-encoded, never logged.
 - `verify_url` and `script` are the operator's, not the user's: no check for private addresses
   beyond `https`.
-- A slow provider costs one request at most `timeout_secs`, after the per-address limit.
+- A slow provider costs one request at most `timeout_secs`, after the limit on checks.
 - Replays are the provider's to refuse (all three say their tokens are single use).
 
 ## Tests
 
 - `signxline` config tests: each refusal above by field name; a full example loads.
 - `signxline-oauth`: with a local fake siteverify server (a `TcpListener`, as in `oidc/testing.rs`):
-  passes → one job queued; `success: false` → 400, no job; wrong `hostname` → 400; missing or
-  2049-byte field → 400 and no call to the fake; fake too slow → 503 with `Retry-After`, no job;
-  fake answers 500 or HTML → 503; `remoteip` sent only when asked; secret absent from page and log.
+  passes → one job queued; `success: false` → 400, the form with the address filled in and the
+  `role="alert"` message, no job; wrong `hostname` → 400; missing or 2049-byte field → 400 and no
+  call to the fake; fake too slow → 503 with `Retry-After`, no job; fake answers 500 or HTML →
+  503; `remoteip` sent only when asked; secret absent from page and log.
+- Limits: the 21st check in an hour from one address → 429 with `Retry-After`, the fake not
+  called; five failed checks and then a passed one still queue a mail (`SignupIp` untouched by
+  failures and outages); five passed checks, then the sixth gets today's "Check your email"
+  without a job.
+- Policy: each directive gets only its own list; a path source without a final `/` and a keyword
+  are refused by field name.
 - Off: the form page and its policy equal today's, and no request reaches the fake.
 - On: the form's policy has the sources in the four directives and nothing else changed; the link
   form and the sign-in page keep `CSP_SELF`.
@@ -155,15 +214,25 @@ operator wants rather than a server without its CAPTCHA.
 
 ## Decisions
 
-D-0360 (Plan 3.6, Sign-up) gets a paragraph: an optional CAPTCHA of the siteverify shape on the
-email form, failing closed, with nothing loaded while it is off. No new ID is taken: question 3.
+D-0360 (Plan 3.6, Sign-up) gets a paragraph (maintainer, 2027-01-02: amending it is fine): an
+optional CAPTCHA of the siteverify shape on the email form only, failing closed, with nothing
+loaded while it is off; provider calls counted under a limit of their own, and a try of
+`SignupIp` taken only after a passed check; the form shown again with the address after a failed
+check.
 
-## For the maintainer first
+## The maintainer's answers (2027-01-02 08:15 UTC)
 
-1. When the provider can't be reached, should the request be refused (our choice: 503 and "try
-   again", since an outage would otherwise switch the CAPTCHA off) or let through on the other
-   limits?
-2. Is the siteverify shape enough (hCaptcha, Turnstile, reCAPTCHA v2), or do you also want a check
-   of our own that loads nothing from others (proof of work, Approaches B)?
-3. Amend D-0360 rather than take new IDs: fine? Plan 3.6's block ends at D-0369.
-4. Only the email form (our choice), or the link form as well?
+1. **Provider can't be reached: refuse**, as proposed. An operator who turns this on wants it to
+   hold.
+2. **The siteverify shape is enough.** No check of our own for now: proof of work costs people
+   with old phones more than it costs a bot.
+3. **Amending D-0360 is fine.**
+4. **Only the email form.** The link already proves the address.
+
+And four points, each now in its section: a limit of its own for provider calls, with
+`SignupIp` taken only after a passed check (The request, 3 and 5); the form again with the
+address and an announced message (The request, 4); the referrer checked against the guides
+(Referrer); the policy taken from each provider's guide, and `docs/hosting.md` to say what the
+configuration refuses (What each provider's guide asks of the policy). CI can't reach a real
+provider, so the pull request says which providers were tried by hand with their public test
+keys.
