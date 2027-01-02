@@ -81,7 +81,8 @@ Parallel documents and the early release of uploads are on `main` already
 The trial keeps the deadline that conversion and preparation used
 (`new.deadline` / `change.deadline`: `api.send_budget_secs` plus the
 conversion allowance, at most 120 s). `trial_time`, the 50 ms per page and
-per possible conditional signer, is no longer added for a send.
+per possible conditional signer, is no longer added (see §3.4: only sends
+ever had it).
 
 When the deadline passes while the trial waits for room in `TRIALS`, for a
 render slot, or while it runs, the trial ends with a new internal outcome
@@ -120,10 +121,17 @@ whole workflow takes the send back (D-0254), which ends the wait too.
 
 Adding tabs to an envelope that is already out runs a trial too
 (`TrialMode::Required` on a sent envelope). People may have acted then, so
-there is no hold to fall back to: such an edit keeps its `503`, and it keeps
-the 50 ms per page that it has today (maintainer, 2027-01-02: dropping it
-would only refuse edits that work today). So `trial_time` stays, and only
-the send's two call sites stop adding it.
+there is no hold to fall back to.
+
+Settled in the code (Task 3): such an edit has no deadline at all. Only the
+two send paths set one (`envelopes.rs` create, `send_once`); every other
+write leaves `Change::deadline` at `None`, and `complete::trial` runs
+without a timeout then. So the 50 ms per page was only ever added to sends,
+and no edit after dispatch could answer `503` for the trial's time. The
+maintainer's condition (2027-01-02: don't refuse edits that work today)
+holds without keeping `trial_time`, which is removed. Test:
+`prepare_completion::a_trial_out_of_time` adds tabs for a later signer
+while every trial's deadline has passed, and the edit is stored.
 
 ## 4. The hold
 

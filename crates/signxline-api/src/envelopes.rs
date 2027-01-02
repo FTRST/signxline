@@ -976,7 +976,11 @@ async fn commit_new(
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     if trying {
         for run in 1..=crate::write::ATTEMPTS {
-            let prep = crate::complete::trial(tx, &target, new.deadline).await?;
+            let prep = match crate::complete::trial(tx, &target, new.deadline).await? {
+                crate::complete::TrialEnd::Done(prep) => prep,
+                // The fallback to a job comes with its handler (#83, Task 3).
+                crate::complete::TrialEnd::Out => return Err(ApiError::Busy.into()),
+            };
             // The rows are written again with the trial's budget, so that the
             // preparation state is written once (spec §4 of #73).
             let budget = prep.row().completion_budget;

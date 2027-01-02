@@ -2815,7 +2815,11 @@ where
             if let Some(row) = &untried {
                 crate::complete::save_budget(&mut *tx, target, row).await?;
             }
-            let prep = crate::complete::trial(tx, target, change.deadline).await?;
+            let prep = match crate::complete::trial(tx, target, change.deadline).await? {
+                crate::complete::TrialEnd::Done(prep) => prep,
+                // The fallback to a job comes with its handler (#83, Task 3).
+                crate::complete::TrialEnd::Out => return Err(ApiError::Busy.into()),
+            };
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
     }

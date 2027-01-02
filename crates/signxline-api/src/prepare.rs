@@ -363,6 +363,11 @@ pub trait Preparer: Send + Sync {
     fn trial(&self) -> bool {
         false
     }
+    /// When the completion trial of a call whose time ends at `deadline`
+    /// must be over. Tests make a trial run out of time with it (#83).
+    fn trial_deadline(&self, deadline: tokio::time::Instant) -> tokio::time::Instant {
+        deadline
+    }
     async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)>;
 }
 

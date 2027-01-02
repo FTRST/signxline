@@ -1672,11 +1672,22 @@ pub(crate) async fn accept_trial(
     Ok(key == budget.key)
 }
 
+/// How a trial ended.
+pub(crate) enum TrialEnd {
+    /// It ran, and this is its budget.
+    Done(Box<TrialBudget>),
+    /// The deadline passed while it waited for room or ran (#83). Only a
+    /// send has a deadline (`send_once`, the create), and it gets no more
+    /// time than its conversion and preparation had: the send can wait for
+    /// its trial in a job instead. An edit after dispatch has no deadline.
+    Out,
+}
+
 pub(crate) async fn trial(
     mut tx: Box<dyn Tx + '_>,
     t: &Target<'_>,
     deadline: Option<tokio::time::Instant>,
-) -> Result<Box<TrialBudget>, ApiError> {
+) -> Result<TrialEnd, ApiError> {
     let (input, key) = trial_input(&mut *tx, t).await?;
     let dates = key.dates.clone();
     tx.rollback().await.map_err(store_error)?;
@@ -1713,13 +1724,13 @@ pub(crate) async fn trial(
             .await
     };
     let mut prep = if let Some(end) = deadline {
-        let end = end + trial_time(pages) * outcomes.len() as u32;
-        let result = tokio::time::timeout_at(end, work).await.map_err(|_| {
-            tracing::warn!(pages, "no time left to try the completion of an envelope");
-            ApiError::Busy
-        })?;
+        let end = t.state.preparer.trial_deadline(end);
+        let Ok(result) = tokio::time::timeout_at(end, work).await else {
+            tracing::info!(pages, "no time left to try the completion of a send");
+            return Ok(TrialEnd::Out);
+        };
         if tokio::time::Instant::now() >= end {
-            return Err(ApiError::Busy);
+            return Ok(TrialEnd::Out);
         }
         result
     } else {
@@ -1731,7 +1742,7 @@ pub(crate) async fn trial(
     {
         prep.completion_budget = Some(old.min(new));
     }
-    Ok(Box::new(TrialBudget { key, prep }))
+    Ok(TrialEnd::Done(Box::new(TrialBudget { key, prep })))
 }
 
 /// Who signs in the end, as far as the answers can change it.
@@ -1793,12 +1804,6 @@ impl Outcome {
 /// themselves and the documents, so that [`trial_time`] holds.
 fn trial_workers(send_workers: usize, documents: usize) -> usize {
     send_workers.div_ceil(2).min(send_workers).min(documents)
-}
-
-/// What the trial adds to the time of a send. Every page is drawn several
-/// times, including in the combined file even when documents run together.
-fn trial_time(pages: usize) -> std::time::Duration {
-    std::time::Duration::from_millis(50 * pages.min(2000) as u64)
 }
 
 /// A trial keeps its files in memory from one worker to the next, so all the

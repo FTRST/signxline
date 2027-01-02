@@ -95,8 +95,8 @@ Interfaces — Produces: `enum TrialEnd { Passed(..), Out }` (name settled in co
 job kind `completion_trial`, payload `{account, envelope, generation, batch?}`,
 dedupe `trial:<envelope>:<generation>`.
 
-- [ ] Sends stop adding `trial_time`; post-dispatch tab edits keep it (§3.4).
-- [ ] Deadline passing while waiting for `TRIALS`, a slot, or running → `TrialOut`, not `ApiError::Busy`.
+- [x] Sends stop adding `trial_time`. Edits after dispatch never had a deadline, so `trial_time` is removed (spec §3.4 updated).
+- [x] Deadline passing while waiting for `TRIALS`, a slot, or running → `TrialEnd::Out`, not `ApiError::Busy` (both callers still answer `503` on `Out` until the fallback below); seam `Preparer::trial_deadline`; test `prepare_completion::a_trial_out_of_time`.
 - [ ] Create and draft send: on `TrialOut` write the send held (`trial_since = now`), audit `completion_trial_deferred`, enqueue the job, commit; answer `201`/`200` as today. Replays (`ATTEMPTS`) unchanged.
 - [ ] A bulk copy's send does not call `finish_copy` on fallback; payload carries the batch.
 - [ ] Tests (test preparer with a passed deadline): create and PUT both answer `sent`, recipients `created`, no mail queued, one job queued; post-dispatch tab edit still `503` on a passed deadline.

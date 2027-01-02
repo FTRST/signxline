@@ -4,7 +4,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together, replay_writes_preparation_state_once, a_send_is_replayed_on_the_present_settings, a_field_becomes_required_during_the_trial,}
+on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together, replay_writes_preparation_state_once, a_send_is_replayed_on_the_present_settings, a_field_becomes_required_during_the_trial, a_trial_out_of_time,}
 
 /// The send of a draft that also changes its `envelopeIdStamping` is
 /// replayed after its completion trial: the transaction that commits writes
@@ -452,4 +452,89 @@ async fn draft_race() {
     assert_eq!(row.email_subject, "\u{10ffff}");
     assert_eq!(row.status.as_str(), "created");
     assert_eq!(e.blob_count(), 1);
+}
+
+/// The preparer of the test environment, whose completion trial runs out of
+/// time at once while `out` is set (#83).
+struct OutOfTime {
+    inner: std::sync::Arc<dyn signxline_api::Preparer>,
+    out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl signxline_api::Preparer for OutOfTime {
+    fn trial(&self) -> bool {
+        self.inner.trial()
+    }
+    fn trial_deadline(&self, deadline: tokio::time::Instant) -> tokio::time::Instant {
+        if self.out.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::Instant::now()
+        } else {
+            deadline
+        }
+    }
+    async fn prepare(
+        &self,
+        work: &signxline_api::prepare::PrepareWork,
+    ) -> Result<signxline_api::prepare::Preparation, (signxline_api::ApiError, u32)> {
+        self.inner.prepare(work).await
+    }
+}
+
+/// A completion trial whose deadline has passed (#83). An edit of an
+/// envelope that is already out has no deadline, so its trial still runs and
+/// the edit is stored. A send answers `503` and stores nothing, until it
+/// falls back to a job.
+async fn a_trial_out_of_time() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let out = std::sync::Arc::new(AtomicBool::new(false));
+    let switch = out.clone();
+    let e = env_pdf_with(move |state| {
+        state.preparer = std::sync::Arc::new(OutOfTime {
+            inner: state.preparer.clone(),
+            out: switch,
+        });
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let doc = inline_doc(1, &pdf::letter_hello());
+    let tab = json!({"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"});
+    let mut signer = person(1, 1);
+    signer["tabs"] = json!({"signHereTabs":[tab]});
+    // The second signer's turn comes later, so tabs can still be added for them.
+    let later = person(2, 2);
+    let sent = json!({"status":"sent","documents":[doc],"recipients":{"signers":[signer, later]}});
+    let id = e.create_envelope(&token, &sent).await;
+    assert_eq!(e.read_envelope(id).await.status.as_str(), "sent");
+    let mut draft = sent.clone();
+    draft["status"] = json!("created");
+    let waiting = e.create_envelope(&token, &draft).await;
+    let count = e.envelope_count().await;
+
+    out.store(true, SeqCst);
+    let version = e.read_envelope(id).await.version;
+    let post = ("Recipients_PostRecipientTabs", Method::POST);
+    let more = json!({"signHereTabs":[tab]});
+    let got = e
+        .on_envelope(post, id, "/recipients/2/tabs", &token, Some(&more))
+        .await;
+    assert_eq!(got.0.as_u16(), 201, "{got:?}");
+    assert!(e.read_envelope(id).await.version > version);
+
+    let path = account_path(e.a.id, "/envelopes");
+    let create = e.call(
+        "Envelopes_PostEnvelopes",
+        Method::POST,
+        &path,
+        Some(&token),
+        Some(&sent),
+    );
+    let (status, _, body) = create.await;
+    assert_eq!(status.as_u16(), 503, "{body}");
+    assert_eq!(e.envelope_count().await, count);
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let send = json!({"status":"sent"});
+    let got = e.on_envelope(op, waiting, "", &token, Some(&send)).await;
+    assert_eq!(got.0.as_u16(), 503, "{got:?}");
+    assert_eq!(e.read_envelope(waiting).await.status.as_str(), "created");
 }
