@@ -26,6 +26,10 @@ pub(crate) const MAX_FORMS: u64 = if cfg!(fuzzing) { 5000 } else { 250_000 };
 const MAX_PAGE: u64 = MAX_FORMS * START;
 /// How many forms and clips each page adds to what the text of a document may take.
 const PER_PAGE: u64 = 2000;
+/// How deep glyphs of Type 3 fonts may be drawn inside each other. hayro limits how deep
+/// forms nest, but not glyphs: a glyph that shows itself is drawn until the stack runs
+/// out, and costs too little each time for the count to end it first.
+const MAX_DEPTH: u32 = 16;
 /// The content of a page adds one more for this many bytes. hayro doesn't tell a clip from
 /// a form, and a spreadsheet clips every cell. Each of those takes more bytes than this.
 const BYTES_PER_CLIP: u64 = 8;
@@ -92,6 +96,7 @@ fn check_page_with<'a>(page: &'a Page<'a>, settings: &InterpreterSettings, draws
     );
     let mut counter = Counter {
         draws,
+        depth: 0,
         masks: HashSet::new(),
         in_tile: false,
         can_have_patterns: page.resources().patterns.keys().next().is_some(),
@@ -102,6 +107,8 @@ fn check_page_with<'a>(page: &'a Page<'a>, settings: &InterpreterSettings, draws
 
 struct Counter {
     draws: Draws,
+    /// How many glyphs are being drawn inside each other.
+    depth: u32,
     /// The masks that the image has already. A tile has its own.
     masks: HashSet<u128>,
     in_tile: bool,
@@ -111,6 +118,16 @@ struct Counter {
 }
 
 impl Counter {
+    /// Draws the content of a glyph. Deeper than `MAX_DEPTH` is `TooComplex`.
+    fn inside(&mut self, draw: impl FnOnce(&mut Self)) {
+        if self.depth == MAX_DEPTH {
+            resume_unwind(Box::new(PdfError::TooComplex));
+        }
+        self.depth += 1;
+        draw(self);
+        self.depth -= 1;
+    }
+
     /// Counts what is drawn into an image of its own, `times` times. A mask and a tile begin
     /// with a clip, which costs `START`.
     fn draw_apart(&mut self, times: u64, draw: impl FnOnce(&mut Self)) {
@@ -208,7 +225,9 @@ impl<'a> Device<'a> for Counter {
                 // It is drawn right here, with the paint of the text.
                 font::Glyph::Type3(inner) => {
                     self.draws.start();
-                    inner.interpret(self, props.transform, glyph.transform(), &props.paint);
+                    self.inside(|own| {
+                        inner.interpret(own, props.transform, glyph.transform(), &props.paint);
+                    });
                 }
             }
         }
@@ -412,6 +431,79 @@ mod tests {
             cost(doc).expect("a cost")
         };
         assert_eq!(of(11), of(1) + 10);
+    }
+
+    /// A glyph that shows itself is drawn again and again, and each time adds little to
+    /// the cost: it must end on how deep it goes, before the stack runs out. hayro itself
+    /// stops a tile that paints with itself.
+    #[test]
+    fn content_that_draws_itself_is_too_complex() {
+        let glyph = {
+            let mut doc = one_page("BT /T3 9 Tf (a) Tj ET");
+            let mut font = common::type3_font(&mut doc);
+            // The glyph takes the resources of the page, which have the font.
+            font.remove(b"Resources");
+            let content = Stream::new(
+                Dictionary::new(),
+                b"500 0 d0 BT /T3 9 Tf (a) Tj ET".to_vec(),
+            );
+            let glyph = doc.add_object(content);
+            font.set("CharProcs", dictionary! { "a" => glyph });
+            let font = doc.add_object(font);
+            common::add_resource(&mut doc, 1, "Font", "T3", font);
+            doc
+        };
+        let tile = {
+            let mut doc = one_page("/Pattern cs /N scn 0 0 9 9 re f");
+            let dict = dictionary! {
+                "PatternType" => 1, "PaintType" => 1, "TilingType" => 1,
+                "BBox" => vec![Object::from(0), 0.into(), 600.into(), 600.into()],
+                "XStep" => 600, "YStep" => 600,
+            };
+            let id = doc.new_object_id();
+            let mut dict = dict;
+            dict.set(
+                "Resources",
+                dictionary! { "Pattern" => dictionary! { "N" => id } },
+            );
+            let content = b"/Pattern cs /N scn 0 0 9 9 re f".to_vec();
+            doc.objects
+                .insert(id, Object::Stream(Stream::new(dict, content)));
+            common::add_resource(&mut doc, 1, "Pattern", "N", id);
+            doc
+        };
+        let left = |doc: Document| {
+            let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+            let settings = InterpreterSettings::default();
+            // The whole limit of a page: the depth must end it, not the cost.
+            guarded(|| {
+                let draws = Draws::of_page();
+                Ok(check_page_with(&pdf.pages()[0], &settings, draws))
+            })
+        };
+        assert_eq!(left(glyph), Err(PdfError::TooComplex));
+        let tile = left(tile).expect("a cost");
+        assert!(MAX_PAGE - tile < 10 * START, "{}", MAX_PAGE - tile);
+    }
+
+    /// Glyphs inside glyphs are drawn up to `MAX_DEPTH`, and render on the small stack of
+    /// a test.
+    #[test]
+    fn glyphs_nest_to_the_depth_limit() {
+        let depth = usize::try_from(MAX_DEPTH).expect("small");
+        let deep = |levels| {
+            let pdf = Pdf::new(common::save_classic(chain("glyph", levels))).expect("a file");
+            let settings = InterpreterSettings::default();
+            // Without a limit on the cost, only the depth can end it.
+            let draws = Draws { left: u64::MAX };
+            guarded(|| Ok(check_page_with(&pdf.pages()[0], &settings, draws))).map(|_| ())
+        };
+        assert_eq!(deep(depth), Ok(()));
+        assert_eq!(deep(depth + 1), Err(PdfError::TooComplex));
+        let file = common::save_classic(chain("glyph", depth));
+        let doc = crate::Document::open(file).expect("the file must open");
+        let image = doc.render(1, crate::RenderSize::Width(10));
+        assert!(image.is_ok(), "{image:?}");
     }
 
     /// Tiles that overlap are drawn again and again.
