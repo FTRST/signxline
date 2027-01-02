@@ -1,10 +1,11 @@
 # Issue #113: sharing single envelopes, and the Sign permission
 
-Draft of 2027-01-01. The choices marked "ours" are the builder's. The maintainer hasn't seen
-them, and the claim on #113 is unconfirmed. §10 lists what the maintainer should look at
-first.
+Agreed, 2027-01-02. The maintainer confirmed the claim on #113 and answered the four
+questions of the first draft on 2027-01-02 08:15 UTC; §10 records his answers, and each is
+written into the section it changes. The choices still marked "ours" are the builder's and
+the decisions below record them.
 
-Sources: signxline main at `fc34cb3b`; the pinned MIT file `esignature.rest.swagger-v2.1.json`
+Sources: signxline main at `4e7477c2`; the pinned MIT file `esignature.rest.swagger-v2.1.json`
 (`api/.cache/`); read on 2027-01-01 under `https://developers.docusign.com/docs/esign-rest-api/`:
 `esign101/concepts/envelopes/share-access-to-mailbox-or-envelopes` ("the sharing page"),
 `reference/envelopes/envelopeshares` and its method pages. None of the pinned
@@ -76,6 +77,12 @@ own Send right for `edit` and `manage`.
 
 **Limits** (sharing page): 100 entries a request, 100 members an envelope. A POST for a member
 who already has a share updates its level and message (ours), so a retried POST is harmless.
+
+**Mail** (maintainer, 2027-01-02): the member gets a mail only when a share is created, or when
+its level goes up (`view` < `edit` < `manage`). A repeated POST or a PUT that keeps or lowers
+the level, or only changes the message, sends none. Otherwise a client that retries, or a
+member with the right to send, could fill somebody's mailbox. The mail is queued in the
+transaction that writes the share, so a rolled-back request sends nothing.
 Each entry succeeds or fails alone, like D-0326's batches, and the answer lists the entries in
 request order. POST answers `201` (method page), the rest `200`.
 
@@ -105,6 +112,12 @@ The member adds `use_sharing=true` to each request (sharing page). The rest is o
 - The share and the member's membership are read with the rights and checked again under the
   lock before a commit, like grants (D-0326). Removing a share, closing the membership or
   deleting the envelope ends access from the next request on.
+- **The sender leaves** (maintainer, 2027-01-02): shares are treated as D-0326 treats a grant
+  whose principal is closed. Closing the membership of an envelope's sender deletes every
+  share of that sender's envelopes, in the same transaction as the grants, and the members
+  lose access from the next request on. Reopening the membership doesn't bring them back. The
+  membership of the admin who created a share doesn't matter: a share belongs to the envelope,
+  so closing that admin leaves it.
 - History, certificate and Connect name the member as the actor: "*member* (shared by
   *sender*)". Mails to recipients still come from the sender, as for agents.
 - Signing, sender and correct views stay out for shares, as they do for agents (D-0326).
@@ -192,36 +205,46 @@ check can be signed for at all.
 ## 9. Tests
 
 - Store, both databases: put, change, delete and list shares; one per member; cascade on
-  envelope delete; closing the membership deletes; `shared_with` filters and paging.
+  envelope delete; closing the member's membership deletes their shares; closing the sender's
+  membership deletes the shares of the sender's envelopes and leaves other senders' shares;
+  closing the admin who created a share leaves it; `shared_with` filters and paging.
 - API: each operation's happy path and each refusal of §3; each level against the actions of
   §3 (view can't void, edit can't send a draft, manage can't delete); no `use_sharing`
   answers 404; a handler that loads another envelope gets 404; act-on-behalf with
-  `use_sharing` refused; removal between two requests; closing the member; list filters.
+  `use_sharing` refused; removal between two requests; closing the member; closing the sender
+  (the member's next request answers 404); list filters.
+- Mail: one mail on create; none for a repeated POST with the same level, for a lower level
+  or for a new message only; one when the level goes up; none when the request fails.
 - PostgreSQL concurrency: a share removed while the member's void waits on the lock, and the
   void then fails with `404`.
 - Breaks to replay: drop the bound-envelope check, the level check, the re-check under the
   lock, the membership check.
 
-## 10. Decisions and questions
+## 10. Decisions and the maintainer's answers
 
-#113 isn't a path item, and Plan 3.2's block (D-0320 to D-0329) is used up. The entries below
-are placeholders S1 to S6 until the maintainer names a block. D-0327 is amended.
+#113 uses the block D-0370 to D-0379, which no plan owns (maintainer, 2027-01-02). The pull
+request adds a line about it under "Decision IDs" in `docs/paths/README.md`. D-0327 is
+amended.
 
 | ID | Decision |
 |---|---|
-| S1 | Share levels map onto D-0326's permissions; delete and folder moves stay with the sender |
-| S2 | `use_sharing` binds the request to one envelope; without it shares give nothing |
-| S3 | Users only: the contract's share has `agentUser` and no group, though the issue says "member or group" |
-| S4 | A repeated POST updates the share instead of failing |
-| S5 | The shared list's filters and limits as in §5 |
-| S6 | `Sign` stays refused (§8); D-0327 amended with the reasons |
+| D-0370 | Share levels map onto D-0326's permissions (`view` Manage, `edit` Edit, `manage` Send); deleting a draft and moving it between folders stay with the sender |
+| D-0371 | `use_sharing` binds the request to one envelope; without it shares give nothing |
+| D-0372 | Users only: the contract's share has `agentUser` and no group, though the issue says "member or group"; an addition of our own would be something no client knows about |
+| D-0373 | A repeated POST updates the share instead of failing; a mail goes out only when a share is created or its level goes up |
+| D-0374 | The shared list's filters and limits as in §5 |
+| D-0375 | Closing the sender's membership deletes the shares of the sender's envelopes, as for a grant whose principal is closed (D-0326) |
+| D-0327 (amended) | `Sign` stays refused, with the reasons of §8 |
 
-### For the maintainer first
+### The maintainer's answers (2027-01-02 08:15 UTC)
 
-1. **Sign:** record it as not built (recommended, §8)? Or should #113 design it, and then what
-   must the page and the certificate say?
-2. **Groups:** the published share takes one user (`agentUser`), not a group, though the issue
-   says "member or group". Users only (recommended), or groups too as our own addition?
-3. **Levels:** `manage` includes changing and sending a draft, but not deleting it or moving it
-   between folders (ours, §3). Agreed?
-4. **Decision IDs:** which block should #113 use?
+1. **Sign:** record it as not built. Keep the refusal and add the reasons to D-0327. Who signed,
+   and with what authority, needs a legal answer first, and the certificate's wording is still
+   under review (#84). It can get a ticket of its own if somebody needs it.
+2. **Users only.** The published request has `agentUser` and no group. Record it, since the
+   issue asked for groups (D-0372).
+3. **Levels: agreed.** Deleting a draft and moving it between folders stay with the sender.
+4. **Decision IDs:** D-0370 to D-0379, with a line in `docs/paths/README.md`.
+5. **Mail:** only when a share is created or its level goes up (§3).
+6. **The sender leaves:** as D-0326 treats a grant whose principal is closed, with a test (§4,
+   §9).
