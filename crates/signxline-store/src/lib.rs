@@ -512,6 +512,9 @@ pub trait Tx:
         expires: OffsetDateTime,
     ) -> Result<(), StoreError>;
     async fn append_console_access(&mut self, event: &ConsoleAccess) -> Result<(), StoreError>;
+    /// Deletes the console's access rows recorded before `before`, denied
+    /// requests included. Returns how many it deleted.
+    async fn delete_console_access(&mut self, before: OffsetDateTime) -> Result<u64, StoreError>;
     async fn insert_console_ticket(
         &mut self,
         hash: [u8; 32],

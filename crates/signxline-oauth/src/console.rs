@@ -9,13 +9,14 @@ use crate::{
 };
 use axum::{
     Router,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, header},
     response::{AppendHeaders, IntoResponse, Redirect, Response},
     routing::get,
 };
 use signxline_core::Secret;
 use signxline_store::{ConsoleGrant, LoginSession, StoreError, Tx, UserStatus};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -35,10 +36,12 @@ pub fn login_router(state: Arc<OAuthState>) -> Router {
 
 async fn login(
     State(state): State<Arc<OAuthState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Result<Response, PageError> {
     let now = state.clock.now();
+    crate::limits::check_login_page(&state, peer, now)?;
     // An invitation may belong to someone else. Keep the old session
     // until a successful sign-in replaces it.
     let switch = state.oidc.is_some() && uri.query() == Some("switch=1");

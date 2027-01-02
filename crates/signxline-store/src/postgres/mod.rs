@@ -247,6 +247,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "operator",
         sql: include_str!("../../migrations/postgres/0038_operator.sql"),
     },
+    Migration {
+        version: 39,
+        name: "console_access_at",
+        sql: include_str!("../../migrations/postgres/0039_console_access_at.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -2972,6 +2977,11 @@ impl Tx for PgTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    async fn delete_console_access(&mut self, before: OffsetDateTime) -> Result<u64, StoreError> {
+        let q = sqlx::query("DELETE FROM console_access WHERE at < $1").bind(before);
+        Ok(q.execute(&mut *self.tx).await?.rows_affected())
     }
 
     async fn console_grant(

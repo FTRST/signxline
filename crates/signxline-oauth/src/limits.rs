@@ -48,6 +48,10 @@ pub enum Kind {
     LoginDevice,
     /// Sign-in attempts from one client address.
     LoginIp,
+    /// Sign-in pages opened from one client address (`GET /oauth/auth` and
+    /// `GET /console/login`, in one bucket): each stores a pending request
+    /// before anyone has signed in.
+    LoginPageIp,
     OidcStart,
     OidcCallback,
     /// TOTP codes posted for one user.
@@ -267,6 +271,22 @@ pub(crate) fn device_bucket(device_id: &[u8; 16], email: &str) -> String {
         URL_SAFE_NO_PAD.encode(device_id),
         email_bucket(email)
     )
+}
+
+/// Takes one request from the bucket of the client address `peer` for the
+/// sign-in pages that store a pending request (`GET /oauth/auth` and
+/// `GET /console/login`), at `login_page_per_minute`. Over the limit is the
+/// "try again later" page, before anything is read or stored.
+pub(crate) fn check_login_page(
+    state: &OAuthState,
+    peer: SocketAddr,
+    now: OffsetDateTime,
+) -> Result<(), crate::pages::PageError> {
+    let per_minute = state.limits.login_page_per_minute;
+    state
+        .limiter
+        .check(Kind::LoginPageIp, &peer_key(peer), per_minute, now)
+        .map_err(crate::pages::PageError::TooManyAttempts)
 }
 
 /// Takes one request from the bucket of the integration key `key`, then

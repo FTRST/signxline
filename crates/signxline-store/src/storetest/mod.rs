@@ -118,6 +118,7 @@ const CASES: &[(&str, Case)] = cases![
     delete_membership_removes_one,
     times_compare_across_fractions,
     auth_request_bound_to_session,
+    console_access_is_deleted_by_age,
     auth_code_used_once,
     auth_code_used_once_concurrently,
     expired_auth_code_unknown,
@@ -9792,5 +9793,41 @@ pub async fn brand_scope(store: Arc<dyn Store>) {
     tx.delete_brand(&lock, brand.id).await.unwrap();
     assert!(tx.brand_defaults(a.id).await.unwrap().signing.is_none());
     assert!(tx.group_brands(a.id).await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+}
+
+/// The console's access rows go once they are older than the retention
+/// (#107): a row recorded exactly at `before` stays.
+async fn console_access_is_deleted_by_age(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let row = |at: OffsetDateTime, outcome: &'static str| crate::ConsoleAccess {
+        owner: None,
+        client: None,
+        visit_kind: None,
+        envelope: None,
+        affected_ids: Vec::new(),
+        version: None,
+        request_id: None,
+        at,
+        kind: "login",
+        outcome,
+        actor: None,
+        account: None,
+    };
+    let mut tx = store.begin().await.unwrap();
+    for (days, outcome) in [(10, "denied"), (5, "success"), (0, "denied")] {
+        let at = t - time::Duration::days(days);
+        tx.append_console_access(&row(at, outcome)).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let before = t - time::Duration::days(5);
+    assert_eq!(tx.delete_console_access(before).await.unwrap(), 1);
+    assert_eq!(tx.delete_console_access(before).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let before = t + time::Duration::milliseconds(1);
+    assert_eq!(tx.delete_console_access(before).await.unwrap(), 2);
     tx.commit().await.unwrap();
 }

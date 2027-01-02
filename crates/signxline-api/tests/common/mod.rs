@@ -2115,6 +2115,7 @@ fault_tx! {
     console_receipt(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<Option<signxline_store::ConsoleReceipt>,StoreError>;
     save_receipt(key:&signxline_store::ReceiptKey,row:&signxline_store::ConsoleReceipt,expires:OffsetDateTime)->Result<(),StoreError>;
     append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
+    delete_console_access(before:OffsetDateTime)->Result<u64,StoreError>;
     delete_console_grant(secret:[u8;32])->Result<bool,StoreError>;
     insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
     console_grant(secret:[u8;32], now:OffsetDateTime,lock:bool)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
