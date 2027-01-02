@@ -23,6 +23,7 @@ pub(super) struct FileKey {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
     allow_sms_delivery: bool,
+    allow_whatsapp_delivery: bool,
     allow_phone_authentication: bool,
     #[serde(serialize_with = "serialize_version")]
     pub(super) version: u64,
@@ -260,8 +261,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         rights.push("discard")
     }
     rights.retain(|r| ctx.entry.allows(r) && permissions::offered(ctx.rights, r));
-    let (allow_sms_delivery, allow_phone_authentication) =
-        crate::account_settings::phones(ctx.tx, ctx.state, row.account_id).await?;
+    let phones = crate::account_settings::phones(ctx.tx, ctx.state, row.account_id).await?;
     let mut brands = Vec::new();
     let mut brand = None;
     if rights.contains(&"messages") {
@@ -280,8 +280,9 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         brand_lock: brand.is_some() && row.brand_locked,
         brand,
         brands,
-        allow_sms_delivery,
-        allow_phone_authentication,
+        allow_sms_delivery: phones.sms,
+        allow_whatsapp_delivery: phones.whatsapp,
+        allow_phone_authentication: phones.check,
         version: row.version,
         revision,
         locks,

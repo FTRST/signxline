@@ -340,6 +340,9 @@ pub struct NoticeStamp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailRow {
     pub channel: crate::Channel,
+    /// Whether it goes by WhatsApp and not as a text. The store sets it from
+    /// the recipient's address; what a caller gives is ignored.
+    pub whatsapp: bool,
     pub id: Uuid,
     pub to: MailTarget,
     pub notice: Option<NoticeStamp>,
@@ -970,6 +973,7 @@ pub(crate) fn mail_from_db(
     };
     Ok(MailRow {
         channel: crate::Channel::Email,
+        whatsapp: false,
         id: crate::time_text::id(id)?,
         to,
         notice: None,

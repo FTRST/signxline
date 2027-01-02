@@ -70,8 +70,15 @@ pub(crate) fn phone_event(
     action: &str,
     details: &BTreeMap<String, String>,
 ) -> Option<&'static str> {
-    let text = details.get("channel").is_some_and(|c| c == "sms");
+    let channel = details.get("channel").map(String::as_str);
+    let text = channel == Some("sms");
+    let whatsapp = channel == Some("whatsapp");
     Some(match action {
+        "mail_sent" if whatsapp => "WhatsApp message sent",
+        "mail_failed" if whatsapp => "WhatsApp delivery failed",
+        "mail_unconfirmed" if whatsapp => "WhatsApp delivery uncertain",
+        "mail_dropped" if whatsapp => "WhatsApp message cancelled",
+        "text_undelivered" if whatsapp => "WhatsApp message not delivered",
         "mail_sent" if text => "Text sent",
         "mail_failed" if text => "Text delivery failed",
         "mail_unconfirmed" if text => "Text delivery uncertain",

@@ -2092,11 +2092,16 @@ async fn send_refusal(
     rows: &[RecipientRow],
 ) -> Result<Option<&'static str>, ApiError> {
     if rows.iter().any(RecipientRow::has_phone) {
-        let (delivery, check) = crate::account_settings::phones(tx, state, lock.account()).await?;
-        if !delivery && rows.iter().any(|r| r.phone.is_some() || r.also.is_some()) {
-            return Ok(Some("SMS delivery is unavailable."));
+        let phones = crate::account_settings::phones(tx, state, lock.account()).await?;
+        let mut numbers = rows.iter().filter_map(RecipientRow::messaged);
+        if let Some(phone) = numbers.find(|p| !phones.allows(p)) {
+            return Ok(Some(if phone.whatsapp() {
+                "WhatsApp delivery is unavailable."
+            } else {
+                "SMS delivery is unavailable."
+            }));
         }
-        if !check && rows.iter().any(|r| r.check.is_some()) {
+        if !phones.check && rows.iter().any(|r| r.check.is_some()) {
             return Ok(Some("Phone authentication is unavailable."));
         }
     }
@@ -3303,6 +3308,7 @@ pub(crate) async fn tell_sender(
     kind: mail::MailKind,
 ) -> Result<(), ApiError> {
     let row = MailRow {
+        whatsapp: false,
         channel: mail::Channel::Email,
         notice: None,
         carries_warning: false,
@@ -3732,6 +3738,7 @@ pub(crate) async fn queue_mails(
             warned.push(id);
         }
         let row = MailRow {
+            whatsapp: false,
             channel: mail.to.channel(),
             notice: None,
             carries_warning: late && mail.kind == mail::MailKind::Invitation,

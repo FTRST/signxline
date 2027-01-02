@@ -86,7 +86,7 @@ export function message(key: string, locale: string, count?: number): string {
   return pattern.replace("{count}", numbers.format(count));
 }
 
-export const invitations = { email: "Email", text: "Text", both: "Email and text" };
+export const invitations = { email: "Email", text: "Text", both: "Email and text", whatsapp: "WhatsApp", bothWhatsapp: "Email and WhatsApp" };
 export const checks = { none: "No phone check", text: "Code by text", call: "Code by call or text" };
 export function details(p: import("./api").Person) {
   return [invitations[p.delivery ?? "email"], p.number, p.check ?? checks.none].filter(Boolean).join(" · ");

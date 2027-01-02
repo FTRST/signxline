@@ -587,6 +587,7 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
             tx.mark_text_link(&random::hash(&token), true).await?;
         }
         tx.insert_mail(&MailRow {
+            whatsapp: false,
             channel,
             notice: None,
             carries_warning: false,
@@ -678,8 +679,9 @@ async fn prepare(
                     .cloned()
                     .unwrap_or_default(),
             )
-        } else if r.phone.is_some() || r.also.is_some() {
+        } else if let Some(phone) = r.messaged() {
             cert::Identification::TextLink {
+                whatsapp: phone.whatsapp(),
                 email: r.also.is_some(),
             }
         } else {

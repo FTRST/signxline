@@ -832,7 +832,7 @@ async fn submit(
         let phones = crate::account_settings::phones(&mut *tx, state, owner.account).await?;
         let checks = |copy: &ListCopy| {
             for person in &copy.recipients {
-                if person.check.read()?.is_some() && !phones.1 {
+                if person.check.read()?.is_some() && !phones.check {
                     return Err(ApiError::BulkSendInvalidIdCheck);
                 }
             }

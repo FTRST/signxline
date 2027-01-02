@@ -6,7 +6,7 @@ on_both_databases! {
     name_change, primary_change, additional_change, additional_removed, check_change, format_change,
     disabled, absent, restored, forms, planned, limit, refusals, two_writers, roles, other_kinds,
     provider_returns, embedded, phone_gate, draft_loses_provider, workflow_filter, older_refusals,
-    bulk_checks, bulk_refusals,
+    bulk_checks, bulk_refusals, whatsapp, whatsapp_absent, whatsapp_off, way_change,
 }
 
 async fn enabled() -> Env {
@@ -599,4 +599,104 @@ async fn bulk_refusals() {
     provider(&mut e, None);
     let v = use_list(&e, &checked, &source, true).await;
     assert_eq!(v["errorCode"], wrong, "{v}");
+}
+
+fn by_whatsapp() -> Value {
+    json!({"recipientId":"1","name":"Jo","deliveryMethod":"WhatsApp","phoneNumber":number()})
+}
+fn beside_whatsapp() -> Value {
+    let mut r = email();
+    r["additionalNotifications"] =
+        json!([{"secondaryDeliveryMethod":"WhatsApp","phoneNumber":number()}]);
+    r
+}
+async fn with_whatsapp() -> Env {
+    env_built(Default::default(), |s| {
+        s.sms = Some(true);
+        s.whatsapp = true;
+    })
+    .await
+}
+/// Both forms are kept as asked for, and count with texts.
+async fn whatsapp() {
+    let e = with_whatsapp().await;
+    let t = e.token_a(&e.sender_a).await;
+    for (r, mails) in [(by_whatsapp(), 1), (beside_whatsapp(), 2)] {
+        let before = e.faults.mails().len();
+        let id = e.create_envelope(&t, &definition(r.clone())).await;
+        assert_eq!(e.faults.mails().len(), before + mails);
+        let recipients = ("Recipients_GetRecipients", Method::GET);
+        let (_, v) = e.on_envelope(recipients, id, "/recipients", &t, None).await;
+        let got = &v["signers"][0];
+        for field in ["deliveryMethod", "phoneNumber", "additionalNotifications"] {
+            if let Some(want) = r.get(field) {
+                assert_eq!(&got[field], want, "{field}");
+            }
+        }
+        let row = &e.read_recipients(id).await[0];
+        let phone = row.messaged().unwrap();
+        assert!(phone.whatsapp());
+        assert_eq!(phone.number(), "+14155550100");
+    }
+    let mut d = definition(sms());
+    d["recipients"]["signers"] = (1..=11)
+        .map(|i| {
+            let mut r = if i % 2 == 0 { sms() } else { by_whatsapp() };
+            r["recipientId"] = json!(i.to_string());
+            r
+        })
+        .collect();
+    assert_eq!(create(&e, d).await.0, 400);
+    for (method, field) in [("fax", "deliveryMethod"), ("WhatsApp2", "deliveryMethod")] {
+        let mut r = by_whatsapp();
+        r["deliveryMethod"] = json!(method);
+        let (s, v) = create(&e, definition(r)).await;
+        assert_eq!(s, 400);
+        assert!(v["message"].as_str().unwrap().contains(field), "{v}");
+    }
+}
+async fn only_texts(e: &Env) {
+    assert_eq!(e.settings().await["allowWhatsAppDelivery"], "false");
+    assert_eq!(create(e, definition(by_whatsapp())).await.0, 400);
+    assert_eq!(create(e, definition(beside_whatsapp())).await.0, 400);
+    assert_eq!(create(e, definition(sms())).await.0, 201);
+}
+/// The provider has no templates.
+async fn whatsapp_absent() {
+    only_texts(&enabled().await).await;
+}
+/// An admin switched one of the two off.
+async fn whatsapp_off() {
+    let e = with_whatsapp().await;
+    assert_eq!(e.settings().await["allowWhatsAppDelivery"], "true");
+    e.set_settings(&json!({"allowWhatsAppDelivery":"false"}))
+        .await;
+    only_texts(&e).await;
+    e.set_settings(&json!({"allowWhatsAppDelivery":"true","allowSMSDelivery":"false"}))
+        .await;
+    assert_eq!(create(&e, definition(by_whatsapp())).await.0, 201);
+    assert_eq!(create(&e, definition(sms())).await.0, 400);
+}
+/// The same number by the other way is another contact.
+async fn way_change() {
+    let e = with_whatsapp().await;
+    let t = e.token_a(&e.sender_a).await;
+    for (from, to) in [(sms(), by_whatsapp()), (by_whatsapp(), sms())] {
+        let id = e.create_envelope(&t, &definition(from)).await;
+        let before = e.faults.mails().len();
+        let recipients = ("Recipients_PutRecipients", Method::PUT);
+        let (s, v) = e
+            .on_envelope(
+                recipients,
+                id,
+                "/recipients",
+                &t,
+                Some(&json!({"signers":[to]})),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(e.faults.mails().len(), before + 1);
+        let r = &e.read_recipients(id).await[0];
+        assert_eq!((r.auth_version, r.link_version), (2, 2));
+    }
 }

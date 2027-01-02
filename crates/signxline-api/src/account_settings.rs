@@ -205,6 +205,7 @@ enum Origin {
 /// What values come from, besides constants.
 struct Facts {
     has_provider: bool,
+    has_whatsapp: bool,
     account_name: String,
     dates: DateSettings,
     /// `api.default_expiry_days`.
@@ -256,6 +257,7 @@ const fn days(path: &'static str) -> Property {
 const ROWS: &[Property] = &[
     switch("allowSMSDelivery", "true"),
     switch("allowPhoneAuthentication", "true"),
+    switch("allowWhatsAppDelivery", "true"),
     switch("allowSigningGroups", "true"),
     fixed("maximumSigningGroups", Kind::Number(50), Origin::Is("50")),
     fixed(
@@ -482,6 +484,7 @@ struct Change {
 /// The settings of an account, as one transaction sees them.
 struct Current<'r> {
     has_provider: bool,
+    has_whatsapp: bool,
     /// [`ROWS`], except in tests.
     rows: &'r [Property],
     /// The value of each row, in their order.
@@ -500,6 +503,7 @@ impl Current<'static> {
     fn of(setup: AccountSetup, state: &ApiState, account: AccountId) -> Result<Self, ApiError> {
         let facts = Facts {
             has_provider: state.sms.is_some(),
+            has_whatsapp: state.whatsapp,
             account_name: setup.name,
             dates: setup.dates,
             expiry_days: state.config.default_expiry_days,
@@ -530,6 +534,7 @@ impl<'r> Current<'r> {
             rows,
             values,
             has_provider: facts.has_provider,
+            has_whatsapp: facts.has_whatsapp,
             dates: facts.dates,
             stored,
         };
@@ -725,7 +730,11 @@ impl<'r> Current<'r> {
     }
 
     fn unavailable(&self, row: &Property) -> bool {
-        !self.has_provider && PHONE_SETTINGS.contains(&row.path)
+        match row.path {
+            "allowSMSDelivery" | "allowPhoneAuthentication" => !self.has_provider,
+            "allowWhatsAppDelivery" => !self.has_whatsapp,
+            _ => false,
+        }
     }
 
     // Compare a request with what the admin sees, even during a provider outage.
@@ -967,20 +976,39 @@ pub async fn set_dates(
     Ok(true)
 }
 
-const PHONE_SETTINGS: [&str; 2] = ["allowSMSDelivery", "allowPhoneAuthentication"];
+/// What an account may use of the configured provider.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Phones {
+    pub sms: bool,
+    pub whatsapp: bool,
+    pub check: bool,
+}
+
+impl Phones {
+    /// Whether messages may go to this number in its way.
+    pub fn allows(self, phone: &signxline_store::Phone) -> bool {
+        if phone.whatsapp() {
+            self.whatsapp
+        } else {
+            self.sms
+        }
+    }
+}
+
 pub(crate) async fn phones(
     tx: &mut dyn Tx,
     state: &ApiState,
     account: AccountId,
-) -> Result<(bool, bool), ApiError> {
+) -> Result<Phones, ApiError> {
     if state.sms.is_none() {
-        return Ok((false, false));
+        return Ok(Phones::default());
     }
     let c = Current::read(tx, state, account).await?;
-    Ok((
-        c.flag("allowSMSDelivery"),
-        c.flag("allowPhoneAuthentication"),
-    ))
+    Ok(Phones {
+        sms: c.flag("allowSMSDelivery"),
+        whatsapp: state.whatsapp && c.flag("allowWhatsAppDelivery"),
+        check: c.flag("allowPhoneAuthentication"),
+    })
 }
 pub(crate) async fn allow_signing_groups(
     tx: &mut dyn Tx,
@@ -1015,6 +1043,7 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             has_provider: true,
+            has_whatsapp: true,
             account_name: "Account".to_owned(),
             dates: DateSettings {
                 date_format: "MM/dd/yyyy".to_owned(),

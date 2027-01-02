@@ -198,6 +198,31 @@ it("sends a text without email and points to the refused check number", async ()
     check: { method: "call", numbers: ["+14155550101"] } });
 });
 
+it("offers WhatsApp only where it is set up, and keeps it otherwise", async () => {
+  const ways = () => [...root.querySelectorAll<HTMLOptionElement>("[name=delivery] option")].map(o => o.value);
+  track(snap("2", { allowSmsDelivery: true }));
+  await nextTick();
+  await click("Add a person");
+  expect(ways()).toEqual(["email", "text", "both"]);
+  await click("Cancel");
+  track(snap("3", { allowWhatsappDelivery: true }));
+  await nextTick();
+  await click("Add a person");
+  expect(ways()).toEqual(["email", "text", "both", "whatsapp", "bothWhatsapp"]);
+  await type("name", "Lee");
+  await type("delivery", "whatsapp");
+  await type("country", "1");
+  await type("number", "4155550100");
+  await click("Apply");
+  await saved(1);
+  expect(sent()[0][0]).toMatchObject({ email: "", delivery: { method: "whatsapp", address: { countryCode: "1", number: "4155550100" } } });
+  track(snap("9", { people: [person("1", "Mina", 1, { delivery: "bothWhatsapp", address: { countryCode: "1", number: "4155550100" } })] }));
+  await nextTick();
+  await click("Change Mina");
+  expect(root.querySelector<HTMLSelectElement>("[name=delivery]")!.value).toBe("bothWhatsapp");
+  expect(root.querySelector("[name=number]")!.closest("fieldset")!.disabled).toBe(true);
+});
+
 it("offers only removal when both settings are off", async () => {
   await click("Add a person");
   expect(root.querySelector("[name=delivery], [name=check]")).toBeNull();

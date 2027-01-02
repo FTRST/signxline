@@ -54,6 +54,8 @@ pub struct ApiState {
     pub mail: bool,
     /// Whether the configured text provider can also call.
     pub sms: Option<bool>,
+    /// Whether it can also send by WhatsApp.
+    pub whatsapp: bool,
     pub texter: Option<Arc<dyn signxline_sms::Texter>>,
     pub oauth: Arc<OAuthState>,
     pub store: Arc<dyn Store>,
@@ -104,6 +106,7 @@ impl ApiState {
             calls: Default::default(),
             mail: false,
             sms: None,
+            whatsapp: false,
             texter: None,
             oauth,
             store,

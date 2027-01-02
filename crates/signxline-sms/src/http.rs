@@ -29,12 +29,16 @@ pub(crate) struct Http {
     pub url: Url,
     pub auth: HeaderValue,
     pub calls: bool,
+    pub whatsapp: bool,
 }
 
 #[async_trait::async_trait]
 impl Provider for Http {
     fn supports_calls(&self) -> bool {
         self.calls
+    }
+    fn supports_whatsapp(&self) -> bool {
+        self.whatsapp
     }
     async fn send(&self, message: Message<'_>) -> Outcome {
         let request = self.request(&message);
@@ -219,6 +223,7 @@ mod tests {
             url: "https://example.org".parse().unwrap(),
             auth: HeaderValue::from_static("Bearer private"),
             calls: true,
+            whatsapp: false,
             client: client().unwrap(),
         };
         let id = Uuid::new_v4();
@@ -245,6 +250,7 @@ mod tests {
             url: "https://example.org".parse().unwrap(),
             auth: HeaderValue::from_static("Bearer private"),
             calls: false,
+            whatsapp: false,
             client: client().unwrap(),
         };
         let url = "https://sign.example.org/signing/texts/1";

@@ -88,10 +88,16 @@ pub fn content<'a>(a: &'a Facts, fonts: &Fonts) -> Vec<Block<'a>> {
             v.push(Row(
                 "Identification",
                 match id {
-                    Identification::TextLink { email } => {
+                    Identification::TextLink { email, whatsapp } => {
                         v.push(Row(
                             "Invitation",
-                            if *email { "Email and text" } else { "Text" }.into(),
+                            match (email, whatsapp) {
+                                (true, true) => "Email and WhatsApp",
+                                (true, false) => "Email and text",
+                                (false, true) => "WhatsApp",
+                                (false, false) => "Text",
+                            }
+                            .into(),
                         ));
                         continue;
                     }

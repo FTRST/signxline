@@ -241,7 +241,22 @@ pub struct Phone {
     #[serde(skip)]
     pub status: Option<String>,
     pub given: serde_json::Value,
+    /// Where messages go: the number in its international form, for WhatsApp
+    /// after [`WHATSAPP`]. So the same number by the other way is another contact.
     pub e164: String,
+}
+
+/// Starts the address of a number that gets its messages by WhatsApp.
+pub const WHATSAPP: &str = "whatsapp:";
+
+impl Phone {
+    pub fn whatsapp(&self) -> bool {
+        self.e164.starts_with(WHATSAPP)
+    }
+    /// The number alone, in its international form.
+    pub fn number(&self) -> &str {
+        self.e164.strip_prefix(WHATSAPP).unwrap_or(&self.e164)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -358,6 +373,10 @@ impl<'a> From<&'a crate::Member> for Person<'a> {
 impl RecipientRow {
     pub fn number(&self) -> Option<&str> {
         self.phone.as_ref().map(|p| p.e164.as_str())
+    }
+    /// The number that gets messages, alone or beside email.
+    pub fn messaged(&self) -> Option<&Phone> {
+        self.phone.as_ref().or(self.also.as_ref())
     }
     pub fn has_phone(&self) -> bool {
         self.phone.is_some() || self.also.is_some() || self.check.is_some()

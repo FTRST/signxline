@@ -21,7 +21,7 @@ on_both_databases! {
     console_members, console_members_grants, console_members_race, console_members_limits, console_brands, console_brand_edit, console_group_brands, console_desktop, console_keys, console_keys_limits, console_operator,
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
-    stage_once, file_dependencies, phone_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, phone_people, whatsapp_people, phone_edits, phone_edits_without_provider, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
 group_review, text_review,
     full_slots, crowded_draft, long_lists, upload_room, one_review, abandoned_review,
     missing,
@@ -3024,6 +3024,44 @@ async fn phone_edits_with(provider: bool) {
     let last = snap().await;
     assert_eq!(last["people"][0]["delivery"], "email");
     assert!(last["people"][0]["verification"].is_null());
+}
+
+async fn whatsapp_people() {
+    let e = common::env_pdf_with(|s| {
+        s.sms = Some(true);
+        s.whatsapp = true;
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let d = json!({"status":"created","emailSubject":"Draft",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1, 1)]}});
+    let id = e.create_envelope(&token, &d).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let snap = async || console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snap().await["allowWhatsappDelivery"], true);
+    let path = format!("envelopes/{id}");
+    let address = json!({"countryCode":"+1","number":"415-555-0100"});
+    for method in ["whatsapp", "bothWhatsapp"] {
+        let edit = json!({"edits":[{"op":"person","kind":"signer","id":"1","name":"Jo",
+            "email":"jo@example.org","order":1,"delivery":{"method":method,"address":address}}]});
+        let revision = snap().await["revision"].clone();
+        let answer = write(&app, &c, &s, "PATCH", &path, revision.as_str(), &edit).await;
+        assert_eq!(answer.status(), 200);
+        let now = snap().await;
+        assert_eq!(now["people"][0]["delivery"], method);
+        assert_eq!(now["people"][0]["number"], "+14155550100");
+        let input = json!({"action":"send"});
+        let to = format!("{path}/review");
+        let answer = write(&app, &c, &s, "POST", &to, now["revision"].as_str(), &input).await;
+        let review: Value = serde_json::from_str(&body(answer).await).unwrap();
+        assert_eq!(review["delivery"][0]["method"], method, "{review}");
+        let mails = review["mail"].as_array().unwrap();
+        let by = |way: &str| mails.iter().filter(|m| m["channel"] == way).count();
+        assert!(by("whatsapp") > 0 && by("text") == 0, "{review}");
+    }
 }
 
 async fn people_rules() {

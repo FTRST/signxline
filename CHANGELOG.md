@@ -15,6 +15,7 @@ Stop **all** servers and workers before `signxline migrate`. An older one doesn'
 that a key is for an account's members only, or that a brand is for some groups only.
 An older one also can't show a signer an HTML document with pictures, merged cells,
 lists, radio groups or notes, and would answer with an error.
+An older one would send a text to a number that was given for WhatsApp.
 An older one would take passwords from people who have to use their account's login provider.
 
 ### Added
@@ -47,6 +48,8 @@ An older one would take passwords from people who have to use their account's lo
 - The console has a page for the operator of the server: all accounts with their use, limits
   and suspension. `signxline operator add` says who may open it. A change of limits is now in
   the account's audit log, also when it is made on the command line.
+- Invitations and notices can go by WhatsApp, alone or beside email, with templates that
+  the operator gets approved first ([docs/whatsapp.md](docs/whatsapp.md)).
 - An account can have its own login provider for its email domains, optionally as the only
   way in: `signxline account login-provider set`.
 

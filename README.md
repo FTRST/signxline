@@ -483,6 +483,8 @@ See [Hosting](docs/hosting.md) for sign-up, quotas and suspension, and
   own adapter gets that address as `report` with each text. It can `POST`
   `{"status": "undelivered", "reason": "no_such_number", "code": "…"}` there,
   with the same bearer token. `reason` (or `opted_out`) and `code` are optional.
+  For WhatsApp see [docs/whatsapp.md](docs/whatsapp.md).
+
   **Use `driver: log` only for tests.** It writes full messages, numbers,
   links and codes to `dir` (default `./data/sms`). Keep the directory
   private and delete the files yourself.

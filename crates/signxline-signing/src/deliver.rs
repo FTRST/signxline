@@ -35,7 +35,7 @@ use signxline_core::mail::{Channel, MailKind};
 use signxline_core::{RecipientIdGuid, UserId};
 use signxline_mail::{MailError, Mailer, Vars, render_branded};
 use signxline_oauth::random;
-use signxline_sms::{BadReport, Number, Outcome, Refusal, Report, words};
+use signxline_sms::{BadReport, Notice, Number, Outcome, Refusal, Report};
 use signxline_store::{
     Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
     SigningLinkRow, StoreError, Tx, Viewer,
@@ -349,6 +349,7 @@ impl Held {
             envelope: &self.envelope,
             notice: self.mail.notice,
             channel: self.mail.channel,
+            whatsapp: self.mail.whatsapp,
             refusal: self.refusal.as_deref(),
             kind: self.mail.kind,
             to,
@@ -456,7 +457,7 @@ async fn send(
     let phone = match held.mail.to {
         MailTarget::Recipient(guid) if text => held
             .recipient(guid)
-            .and_then(|r| r.phone.as_ref().or(r.also.as_ref())),
+            .and_then(signxline_store::RecipientRow::messaged),
         _ => None,
     };
     if text {
@@ -580,26 +581,34 @@ async fn send(
         let name = brand.as_ref().map_or(held.account.name.as_str(), |b| {
             crate::brand::company(b, &held.account.name)
         });
-        let body = match (held.mail.kind, link.as_deref()) {
+        let notice = match (held.mail.kind, link.as_deref()) {
             (MailKind::Invitation, Some(url)) if !held.mail.carries_warning => {
-                words::invitation(name, url)
+                Notice::Invitation(url)
             }
-            (MailKind::Reminder, Some(url)) => words::reminder(name, url),
-            (MailKind::Warning | MailKind::Invitation, Some(url)) => words::warning(name, url),
-            (MailKind::Completed, Some(url)) => words::completed(name, url),
-            (MailKind::Voided, _) => words::void(name),
-            (MailKind::Declined, _) => words::decline(name),
+            (MailKind::Reminder, Some(url)) => Notice::Reminder(url),
+            (MailKind::Warning | MailKind::Invitation, Some(url)) => Notice::Warning(url),
+            (MailKind::Completed, Some(url)) => Notice::Completed(url),
+            (MailKind::Voided, _) => Notice::Voided,
+            (MailKind::Declined, _) => Notice::Declined,
             _ => return Err(JobFailure::Permanent("invalid text kind".into()).into()),
         };
         check_delivery(&mut *tx, held.account.id).await?;
         tx.begin_mail(id).await.map_err(retry)?;
         tx.commit().await.map_err(retry)?;
         let report = state.config.text_report(id);
-        let outcome = provider.text(id, &address, &body, Some(&report)).await;
+        let outcome = if phone.whatsapp() {
+            provider
+                .whatsapp(id, &address, name, &notice, Some(&report))
+                .await
+        } else {
+            let body = notice.text(name);
+            provider.text(id, &address, &body, Some(&report)).await
+        };
         let busy = outcome == Outcome::Busy;
         let own = state.clone();
+        let contact = phone.e164.clone();
         record(id, async move {
-            text_result(&own, held, address, outcome).await
+            text_result(&own, held, contact, outcome).await
         })
         .await
         .map_err(Failure::NotRecorded)?;
@@ -799,7 +808,7 @@ async fn stopped(
 async fn text_result(
     state: &SigningState,
     mut held: Held,
-    address: Number,
+    contact: String,
     outcome: Outcome,
 ) -> Result<(), StoreError> {
     let mut tx = state.api.store.begin().await?;
@@ -823,14 +832,14 @@ async fn text_result(
             // A report that they opted out can come before this answer.
             let told = tx.mail_place(id).await?.is_some_and(|m| m.undelivered);
             if !told {
-                tx.report_opt_out(envelope, address.e164(), false).await?;
+                tx.report_opt_out(envelope, &contact, false).await?;
             }
             (MailStatus::Sent, MailEnd::Sent)
         }
         Outcome::InDoubt => (MailStatus::Sent, MailEnd::Unconfirmed),
         Outcome::Refused { why, code } => {
             if why == Refusal::OptedOut {
-                tx.report_opt_out(envelope, address.e164(), true).await?;
+                tx.report_opt_out(envelope, &contact, true).await?;
             }
             tx.refuse_mail(id).await?;
             held.refusal = code;
@@ -906,7 +915,7 @@ async fn undelivered(
         && let MailTarget::Recipient(guid) = held.mail.to
         && let Some(phone) = held
             .recipient(guid)
-            .and_then(|r| r.phone.as_ref().or(r.also.as_ref()))
+            .and_then(signxline_store::RecipientRow::messaged)
     {
         tx.report_opt_out(held.envelope.id, &phone.e164, true)
             .await?;

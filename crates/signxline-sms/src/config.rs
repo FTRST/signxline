@@ -19,6 +19,7 @@ pub enum SmsConfig {
         messaging_service: Option<String>,
         #[serde(default)]
         calls: bool,
+        whatsapp: Option<TwilioWhatsapp>,
     },
     Http {
         url: Secret,
@@ -27,13 +28,60 @@ pub enum SmsConfig {
         secret_file: Option<PathBuf>,
         #[serde(default)]
         calls: bool,
+        #[serde(default)]
+        whatsapp: bool,
     },
     Log {
         #[serde(default = "default_dir")]
         dir: PathBuf,
         #[serde(default)]
         calls: bool,
+        #[serde(default)]
+        whatsapp: bool,
     },
+}
+
+/// A sender for WhatsApp, with its approved templates by their content SIDs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwilioWhatsapp {
+    #[serde(default, deserialize_with = "private_text")]
+    pub(crate) from: Option<Secret>,
+    pub(crate) templates: Templates,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Templates {
+    invitation: String,
+    reminder: String,
+    warning: String,
+    completed: String,
+    voided: String,
+    declined: String,
+}
+
+impl Templates {
+    fn all(&self) -> [(&'static str, &str); 6] {
+        [
+            ("invitation", &self.invitation),
+            ("reminder", &self.reminder),
+            ("warning", &self.warning),
+            ("completed", &self.completed),
+            ("voided", &self.voided),
+            ("declined", &self.declined),
+        ]
+    }
+    /// The SID of a [`Notice::template`](crate::Notice::template).
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.all().into_iter().find(|t| t.0 == name).map(|t| t.1)
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.all().into_iter().all(|(_, sid)| {
+            sid.strip_prefix("HX")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    }
 }
 
 // A YAML number may have lost leading zeros. Don't quote it in the error.
@@ -81,12 +129,17 @@ fn credential(
 
 pub fn texter(config: &SmsConfig, dev: bool) -> Result<Arc<dyn Texter>, SmsConfigError> {
     Ok(match config {
-        SmsConfig::Log { dir, calls } => Arc::new(Log::new(dir, *calls)?),
+        SmsConfig::Log {
+            dir,
+            calls,
+            whatsapp,
+        } => Arc::new(Log::new(dir, *calls, *whatsapp)?),
         SmsConfig::Http {
             url,
             secret,
             secret_file,
             calls,
+            whatsapp,
         } => {
             let bad = SmsConfigError("url needs HTTPS except on loopback or in dev mode");
             let url = Url::parse(url.expose()).map_err(|_| SmsConfigError("url is invalid"))?;
@@ -116,6 +169,7 @@ pub fn texter(config: &SmsConfig, dev: bool) -> Result<Arc<dyn Texter>, SmsConfi
                 url,
                 auth,
                 calls: *calls,
+                whatsapp: *whatsapp,
             })
         }
         SmsConfig::Twilio {
@@ -125,6 +179,7 @@ pub fn texter(config: &SmsConfig, dev: bool) -> Result<Arc<dyn Texter>, SmsConfi
             from,
             messaging_service,
             calls,
+            whatsapp,
         } => {
             let token = credential(
                 auth_token,
@@ -137,6 +192,7 @@ pub fn texter(config: &SmsConfig, dev: bool) -> Result<Arc<dyn Texter>, SmsConfi
                 from.as_ref().map(Secret::expose),
                 messaging_service.as_deref(),
                 *calls,
+                whatsapp.as_ref(),
             )?)
         }
     })
