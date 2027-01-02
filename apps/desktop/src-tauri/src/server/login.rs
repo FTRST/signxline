@@ -28,6 +28,9 @@ pub struct Settings {
     pub request: Duration,
     pub open: Browser,
     pub now: fn() -> Instant,
+    /// Whether disconnecting asks the server to revoke the refresh token.
+    /// Off in tests whose server addresses go nowhere.
+    pub revoke: bool,
 }
 impl Settings {
     pub fn new(open: Browser) -> Self {
@@ -37,6 +40,7 @@ impl Settings {
             request: Duration::from_secs(10),
             open,
             now: Instant::now,
+            revoke: true,
         }
     }
 }
