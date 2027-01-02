@@ -3026,10 +3026,10 @@ impl Renderer for GatedFiles {
 /// the files of a trial do not reach the renderer within one poll. The gate
 /// therefore stays closed until a second file is in flight: with the trial
 /// at its share that never happens: the first file waits alone, then ends
-/// the budget, and the send answers `503` with nothing stored. A trial of
-/// two at once would bring the second file to the gate, open it, and answer
-/// `201`. Each file runs for the sender's account, without which the pool
-/// refuses it.
+/// the budget, and the send is stored held, waiting for its trial in a job
+/// (#83), with the gate still unopened. A trial of two at once would bring
+/// the second file to the gate and open it. Each file runs for the sender's
+/// account, without which the pool refuses it.
 #[tokio::test]
 async fn trial_width_is_the_share() {
     let gated = Arc::new(GatedFiles {
@@ -3060,9 +3060,10 @@ async fn trial_width_is_the_share() {
     // One file came to the gate, and no second one joined it.
     assert_eq!(gated.most.load(Ordering::SeqCst), 1, "files at once");
     assert_eq!(*gated.accounts.lock().unwrap(), vec![Some(e.a.id)]);
-    assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, Value::Null));
-    assert_eq!(e.envelope_count().await, 0);
-    assert_eq!(e.blob_count(), 0);
+    assert!(!gated.opened.load(Ordering::SeqCst), "the gate opened");
+    assert_eq!(got.0, StatusCode::CREATED, "{:?}", got.1);
+    assert_eq!(got.1["status"], "sent");
+    assert_eq!(e.envelope_count().await, 1);
 }
 
 /// Refuses a send slot as the pool does when no account is in scope

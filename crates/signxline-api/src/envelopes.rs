@@ -382,6 +382,7 @@ pub(crate) async fn create_from(
         preparation: None,
         draft,
         sent,
+        trial_hold: false,
     };
     // Converting and preparing may take long: both come before the first
     // blob is put (module documentation), within one budget.
@@ -769,6 +770,9 @@ struct NewEnvelope {
     preparation: Option<PreparationWrite>,
     draft: EnvelopeState,
     sent: Option<Transition>,
+    /// The send ran out of time for its completion trial, so it waits for
+    /// the trial in a job (#83, spec §3.1).
+    trial_hold: bool,
 }
 
 /// The rest of a create, after the blobs of the documents are put: hashing,
@@ -916,6 +920,13 @@ async fn commit_new(
 ) -> Result<EnvelopeSummary, Failure> {
     let envelope_id = new.envelope_id;
     let writer = caller.writer();
+    // What the send is written from again if its trial falls back to a job.
+    let again = new.sent.is_some().then(|| {
+        (
+            hashes.clone(),
+            new.workflow.as_ref().map(|e| e.steps.clone()),
+        )
+    });
     let mut rows = Rows::build(&writer, envelope_id, &new, received, metas, pdfs, hashes)?;
     rows.preparation = new.preparation.take().filter(|p| !p.is_empty());
     // A draft with work to prepare (spec §9.2, reading 3).
@@ -948,7 +959,7 @@ async fn commit_new(
         }
         _ => Vec::new(),
     };
-    let audit = audit_events(&target, &new, received, rows.preparation.as_ref(), route)?;
+    let mut audit = audit_events(&target, &new, received, rows.preparation.as_ref(), route)?;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut held = caller.hold(&mut *tx).await?;
@@ -961,25 +972,34 @@ async fn commit_new(
     };
     let (mut taken, _) =
         write_rows(&mut *tx, &target, &new, &mut rows, pass, &blobs, &audit).await?;
-    let events: Vec<_> = new
-        .sent
-        .iter()
-        .flat_map(|sent| &sent.effects)
-        .filter_map(|effect| match effect {
-            Effect::Connect {
-                event,
-                recipient_id,
-            } => Some((*event, *recipient_id)),
-            _ => None,
-        })
-        .collect();
-    let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     if trying {
         for run in 1..=crate::write::ATTEMPTS {
             let prep = match crate::complete::trial(tx, &target, new.deadline).await? {
                 crate::complete::TrialEnd::Done(prep) => prep,
-                // The fallback to a job comes with its handler (#83, Task 3).
-                crate::complete::TrialEnd::Out => return Err(ApiError::Busy.into()),
+                crate::complete::TrialEnd::Out => {
+                    // The send waits for its trial in a job, held like a
+                    // scheduled one (#83, spec §3.1, D-0169).
+                    let (hashes, steps) = again.clone().ok_or(ApiError::Internal)?;
+                    let route = hold_for_trial(&mut new, steps, target.now)?;
+                    let preparation = rows.preparation.take();
+                    rows = Rows::build(&writer, envelope_id, &new, received, metas, pdfs, hashes)?;
+                    rows.preparation = preparation;
+                    audit =
+                        audit_events(&target, &new, received, rows.preparation.as_ref(), route)?;
+                    tx = state.store.begin().await.map_err(store_error)?;
+                    held = caller.hold(&mut *tx).await?;
+                    (taken, _) = write_rows(
+                        &mut *tx,
+                        &target,
+                        &new,
+                        &mut rows,
+                        CreatePass::Final(None),
+                        &blobs,
+                        &audit,
+                    )
+                    .await?;
+                    break;
+                }
             };
             // The rows are written again with the trial's budget, so that the
             // preparation state is written once (spec §4 of #73).
@@ -1010,6 +1030,19 @@ async fn commit_new(
             crate::complete::save_budget(&mut *tx, &target, &written).await?;
         }
     }
+    let events: Vec<_> = new
+        .sent
+        .iter()
+        .flat_map(|sent| &sent.effects)
+        .filter_map(|effect| match effect {
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => Some((*event, *recipient_id)),
+            _ => None,
+        })
+        .collect();
+    let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     commit_route(
         &mut *tx,
         &target,
@@ -1028,6 +1061,28 @@ async fn commit_new(
         .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&state.blobs, &taken).await;
     Ok(summary)
+}
+
+/// Makes `new`'s send the held one that waits for its completion trial in a
+/// job: nobody is reached, as for a scheduled send (D-0253). `steps` are the
+/// workflow's steps before the send moved them. Gives the route's events.
+fn hold_for_trial(
+    new: &mut NewEnvelope,
+    steps: Option<Vec<signxline_store::StepRow>>,
+    now: OffsetDateTime,
+) -> Result<Vec<(Effect, EnvelopeStatus)>, ApiError> {
+    new.draft.route_plan.phase = signxline_core::workflow::RoutePhase::Held;
+    let sent = apply(&new.draft, &Action::Send, now).map_err(transition_error)?;
+    let route = match (&mut new.workflow, steps) {
+        (Some(edit), Some(steps)) => {
+            edit.steps = steps;
+            crate::write::advance_steps(&mut edit.steps, &sent.state, now)?
+        }
+        _ => Vec::new(),
+    };
+    new.sent = Some(sent);
+    new.trial_hold = true;
+    Ok(route)
 }
 
 /// The account's settings and custom fields before a create, in a transaction of
@@ -1473,6 +1528,10 @@ fn audit_events(
         );
     }
     events.extend(route);
+    if new.trial_hold {
+        let deferred = audit_effect(crate::complete::TRIAL_DEFERRED_ACTION, BTreeMap::new());
+        events.push((deferred, EnvelopeStatus::Sent));
+    }
     audit_rows(target, None, events)
 }
 
@@ -1683,7 +1742,7 @@ async fn write_rows(
     }
     let mut policy = None;
     if new.notice.is_some() || rows.envelope.sent_at.is_some() {
-        let held = new.workflow.as_ref().is_some_and(|edit| edit.held());
+        let held = new.trial_hold || new.workflow.as_ref().is_some_and(|edit| edit.held());
         let released = rows.envelope.sent_at.filter(|_| !held);
         let released = released.map(crate::write::millis);
         let defaults = &rules.notification;
@@ -1698,6 +1757,14 @@ async fn write_rows(
         {
             crate::workflow::arm(w, at)?;
         }
+    }
+    if new.trial_hold {
+        let w = policy.get_or_insert_with(|| crate::notices::new_policy(target));
+        let at = rows.envelope.sent_at.ok_or(ApiError::Internal)?;
+        if w.armed_at.is_none() {
+            crate::workflow::arm(w, at)?;
+        }
+        w.trial_since = Some(crate::write::millis(target.now));
     }
     if new.visibility.is_some() {
         policy
@@ -1732,6 +1799,11 @@ async fn write_rows(
         }
         if w.send_due.is_some() {
             crate::timers::set_dispatch(tx, &w).await?;
+        }
+        if w.trial_since.is_some() {
+            crate::complete::enqueue_trial(tx, target, w.generation, None)
+                .await
+                .map_err(store_error)?;
         }
         crate::timers::set_delay(tx, None, Some(&w), steps).await?;
         if w.expires_at.is_some() && w.phase != "sealing" {
@@ -2801,6 +2873,7 @@ pub(crate) async fn create_staged(
         preparation: None,
         draft: EnvelopeState::draft(true, vec![]),
         sent: None,
+        trial_hold: false,
         kind: signxline_store::EnvelopeKind::Envelope,
         template: None,
         used: None,

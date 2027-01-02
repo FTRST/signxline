@@ -1672,6 +1672,41 @@ pub(crate) async fn accept_trial(
     Ok(key == budget.key)
 }
 
+/// The job that runs the completion trial of a send that ran out of time
+/// (#83, spec §5.1).
+pub const TRIAL_KIND: &str = "completion_trial";
+
+/// The audit event of a send that waits for its trial in a job.
+pub(crate) const TRIAL_DEFERRED_ACTION: &str = "completion_trial_deferred";
+
+/// Enqueues the trial job of the envelope's send in `tx`, the send's
+/// transaction, so that a commit always leaves one. `batch` is the bulk batch
+/// of a copy, which the job settles (spec §6). One job per generation of the
+/// workflow.
+pub(crate) async fn enqueue_trial(
+    tx: &mut (dyn Tx + '_),
+    t: &Target<'_>,
+    generation: u64,
+    batch: Option<String>,
+) -> Result<(), signxline_store::StoreError> {
+    let account = t.account().id;
+    let envelope = t.envelope_id;
+    tx.enqueue_job(NewJob {
+        kind: TRIAL_KIND.to_owned(),
+        payload: serde_json::json!({
+            "accountId": account.to_string(),
+            "envelopeId": envelope.to_string(),
+            "generation": generation,
+            "batch": batch,
+        }),
+        dedupe_key: Some(format!("trial:{envelope}:{generation}")),
+        lane: Some(format!("trial:{account}")),
+        ..NewJob::default()
+    })
+    .await?;
+    Ok(())
+}
+
 /// How a trial ended.
 pub(crate) enum TrialEnd {
     /// It ran, and this is its budget.

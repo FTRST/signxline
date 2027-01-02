@@ -529,9 +529,57 @@ async fn a_trial_out_of_time() {
         Some(&token),
         Some(&sent),
     );
+    let mails = e.faults.mails().len();
     let (status, _, body) = create.await;
-    assert_eq!(status.as_u16(), 503, "{body}");
-    assert_eq!(e.envelope_count().await, count);
+    // The send waits for its trial in a job, held like a scheduled one.
+    assert_eq!(status.as_u16(), 201, "{body}");
+    assert_eq!(body["status"], "sent", "{body}");
+    assert_eq!(e.envelope_count().await, count + 1);
+    let held: signxline_core::EnvelopeId = body["envelopeId"].as_str().unwrap().parse().unwrap();
+    let read = e.read_envelope(held).await;
+    assert_eq!(read.status.as_str(), "sent");
+    assert!(read.sent_at.is_some());
+    let mut tx = e.store.begin().await.unwrap();
+    let policy = tx.workflow(e.a.id, held).await.unwrap().unwrap();
+    let recipients = tx
+        .recipients(
+            e.a.id,
+            &e.admin_viewer(),
+            held,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let audit = e.audit_records(held).await;
+    assert_eq!(policy.phase, "armed");
+    assert!(policy.trial_since.is_some());
+    assert!(policy.armed_at.is_some());
+    assert!(policy.released_at.is_none());
+    assert!(
+        recipients
+            .iter()
+            .all(|r| r.status == signxline_core::envelope::RecipientStatus::Created),
+        "{recipients:?}"
+    );
+    assert_eq!(e.faults.mails().len(), mails, "nobody is invited");
+    let deferred = audit
+        .iter()
+        .filter(|r| r.action == "completion_trial_deferred");
+    assert_eq!(deferred.count(), 1);
+    let jobs = e
+        .store
+        .claim_jobs(
+            "test",
+            &["completion_trial"],
+            20,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].payload["envelopeId"], held.to_string());
+    assert_eq!(jobs[0].payload["generation"], policy.generation);
     let op = ("Envelopes_PutEnvelope", Method::PUT);
     let send = json!({"status":"sent"});
     let got = e.on_envelope(op, waiting, "", &token, Some(&send)).await;
