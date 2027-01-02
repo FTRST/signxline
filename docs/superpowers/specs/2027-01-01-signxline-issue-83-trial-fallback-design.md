@@ -1,13 +1,14 @@
 # Large sends: the completion trial falls back to a job (#83)
 
-Status: draft of 2027-01-01, for review. It builds the direction the maintainer
-agreed on #83 (comment of 2027-01-01 22:23 UTC): fallback to a job, back to a
-draft on failure, the whole dispatch held in the `undispatched` state. The
-choices in §3 to §8 that the comment doesn't settle are the builder's; §12
-lists what the maintainer should look at first. The claim on #83 is confirmed
-(`claimed` label).
+Status: agreed; the memory of the job (§5.1.1) is worked out from the
+numbers of §9.2 and waits for the maintainer's look. The maintainer agreed the direction on #83 (comment of
+2027-01-01 22:23 UTC: fallback to a job, back to a draft on failure, the
+whole dispatch held in the `undispatched` state) and answered the four
+questions of the first draft on 2027-01-02 08:15 UTC; §12 records the
+answers, and each is written into the section it changes. The claim on #83
+is confirmed (`claimed` label).
 
-Sources: `main` at c269ff16; `crates/signxline-api/src/{envelopes,write,complete,timers,workflow,notices}.rs`,
+Sources: `main` at 4e7477c2; `crates/signxline-api/src/{envelopes,write,complete,timers,workflow,notices}.rs`,
 `crates/signxline-api/src/bulk/worker.rs`, `crates/signxline-core/src/workflow.rs`,
 `crates/signxline-store/src/workflow.rs`, `apps/signxline/src/server.rs`;
 decisions D-0156, D-0177, D-0250, D-0251, D-0253, D-0254, D-0258; the
@@ -37,7 +38,8 @@ Parallel documents and the early release of uploads are on `main` already
    the sender that name the document.
 3. Small envelopes behave exactly as today: their refusals still come in the
    response.
-4. The 50 ms per page that the trial adds to a send's deadline is gone.
+4. The 50 ms per page that the trial adds to a send's deadline is gone for
+   sends. Tabs added after the dispatch keep it (§3.4).
 5. The required tests of §10 pass on both databases without depending on
    speed; `make test-completion-limits` sends its envelope and it is accepted.
 
@@ -118,9 +120,10 @@ whole workflow takes the send back (D-0254), which ends the wait too.
 
 Adding tabs to an envelope that is already out runs a trial too
 (`TrialMode::Required` on a sent envelope). People may have acted then, so
-there is no hold to fall back to: such an edit keeps its `503`. Our proposal
-is to keep the 50 ms per page for these edits only, since they can't fall
-back (§12, question 2).
+there is no hold to fall back to: such an edit keeps its `503`, and it keeps
+the 50 ms per page that it has today (maintainer, 2027-01-02: dropping it
+would only refuse edits that work today). So `trial_time` stays, and only
+the send's two call sites stop adding it.
 
 ## 4. The hold
 
@@ -168,11 +171,57 @@ condition; spec §4 of #73 for how it is written).
 - It runs the same trial as a send (`complete::trial`) without the send's
   deadline, one document at a time, on the job slots in the account's
   lane, not on the send slots.
-- `TRIALS`: it takes its reservation like any trial, since the memory is
-  real; with one document at a time that is the base weight only, no frame
-  per extra document. On a process of role `all` a large job trial can still
-  make a send wait for memory; a send that waits past its budget now falls
-  back itself instead of answering `503` (§12, question 3).
+- Memory: see §5.1.1. The first draft let the job take the full `TRIALS`
+  reservation; the maintainer refused that (2027-01-02), because the
+  largest envelope reaches the cap and every other send on the process
+  would then fall back and lose its refusals in the response.
+
+#### 5.1.1 What the job keeps in memory
+
+Today's estimate, `trial_weight`, is `1 + 4 × bytes of all documents +
+fields / 8` MiB, capped at `TRIAL_MIB` (1024). For the envelope of
+`completion_at_every_limit` that is 1 + 400 + 1,250: the cap, and the
+field term alone is over it. A send's trial keeps that much because
+`Build::files` holds every document's prepared `Part` (its source and its
+drawn items) from the first file to the combined ones, and each file
+is built twice, in two workers, from a frame that copies its parts.
+
+The job keeps less:
+
+1. **One document at a time.** It reads one document's source from the
+   blob store, prepares it, builds and verifies its file, keeps only the
+   file's size and hash (as a trial does now), and drops the source, the
+   items and the file before it reads the next one. What it holds is then
+   the largest single document, not all of them.
+2. **Its reservation is what it really holds, at most half of `TRIALS`**
+   (512 MiB). It takes the reservation of the largest single stage before
+   it starts, never in instalments (the rule of `trial_reservation`), so a
+   send's trial always finds the other half.
+3. **The combined files** (`combined`, `combined_certificate`) need the
+   parts of every document in one worker frame: that is the one stage
+   where one document at a time doesn't help. §9.2 measured it: for the
+   largest envelope the server process holds about 245 MiB at that stage,
+   so it fits in half of `TRIALS` with room to spare, and no change to the
+   worker's input is needed.
+4. **The job's weight** is its own estimate, not `trial_weight`:
+   `job_weight = min(TRIAL_MIB / 2, 1 + 3 × bytes of all documents / MiB
+   + fields / 512)`, that is three copies of the documents (the parts,
+   the frame and the finished file of the combined stage) and 2 KiB per
+   field. For the largest envelope that is 1 + 300 + 19 = 320 MiB against
+   the 245 MiB measured. The job takes it once, before its first document,
+   for the whole attempt, since the combined stage comes last and needs
+   the most.
+
+`trial_weight` itself stays as it is for sends. §9.2 shows that its field
+term (1/8 MiB, 128 KiB per field) is far above what a field costs in the
+frames (about 1.6 KiB with the longest value); that is why the largest
+envelope reaches the cap. Lowering it would let more sends run side by
+side, but it is not needed for #83 and it changes how sends share memory,
+so we leave it to a ticket of its own if the maintainer wants one.
+
+Test, without depending on speed: while a job's trial is held at a test
+seam (after it has taken its reservation), a small send still gets its
+answer from its own trial, a refusal included.
 
 ### 5.2 Ends and counts
 
@@ -181,7 +230,9 @@ generation and `trial_since` with the payload, drops the job if either
 changed (D-0251), and adds one to `trial_runs`.
 
 - Each attempt has a limit of `render.trial_job_secs` (new setting, 1200 s
-  by default, 60 to 7200). `make test-completion-limits` takes about 7.5
+  by default, 60 to 7200) for each possible outcome: an envelope with a
+  conditional recipient runs the trial once per outcome, so its attempt
+  may take that many times the limit (maintainer, 2027-01-02). `make test-completion-limits` takes about 7.5
   minutes on a desktop; 20 minutes leaves room for a busy server.
 - An attempt that reaches the limit adds one to `trial_timeouts` and is
   tried again after the queue's backoff. The third timeout is a failed trial
@@ -219,7 +270,9 @@ Under the envelope's lock, after the generation check:
 ## 6. Bulk copies
 
 A copy goes through the ordinary send, in the bulk job, with the same
-budget, so it can fall back too. Our proposal:
+budget, so it can fall back too. Agreed by the maintainer (2027-01-02): a
+count that says "sent" for a copy that becomes a draft again would be
+wrong.
 
 - While a copy's trial runs in the job, the copy is not settled: its batch
   counts it neither as sent nor as failed, and the source draft stays frozen
@@ -230,6 +283,14 @@ budget, so it can fall back too. Our proposal:
   failed copy today.
 - So the copy's send doesn't call `finish_copy` when it falls back; the
   trial job's payload carries the batch.
+- **Whoever ends the hold settles the copy.** A void, or a take-back by PUT
+  or DELETE of the workflow, while the copy's trial waits makes the job
+  stop without writing (§5.3), so the job can't settle it. The void and the
+  take-back do: in the same transaction, if the envelope is a bulk copy
+  with a pending trial, they call `finish_copy` as failed, with the code
+  `COMPLETION_TRIAL_CANCELLED` (our code, D-0006). Otherwise the batch
+  never ends and its source draft stays frozen. `finish_copy` locks the
+  source after the copy, the order the bulk job already uses.
 
 ## 7. Storage and upgrade
 
@@ -287,6 +348,49 @@ search, and form fields to transform; both are bounded by the same worker
 limits (`MAX_MATCHES_TOTAL`, `MAX_FIELDS`). The measurement was a scratch
 test on a fork branch, not kept.
 
+### 9.2 Memory of the largest completion
+
+Measured on 2027-01-02, release build, GitHub `ubuntu-latest` (4 cores,
+16 GB), the real worker with `RenderConfig::default()` (each worker limited
+to 2,048 MiB of address space), with `completion_at_every_limit`: the four
+25 MB, 500-page documents with 2,500 fields each of the longest value, then
+the certificate, the combined file and the combined file with the
+certificate, each made and verified, one after the other. A scratch copy of
+the test printed the process's resident memory and its peak before and
+after each stage, and a sampler read every process's resident memory five
+times a second. Run https://github.com/FTRST/signxline/actions/runs/53271891847
+(fork branch `measure-83b`, deleted afterwards).
+
+| Stage | Frame sent to the worker | Server process, peak resident | Each worker, peak resident | Time (make + verify) |
+|---|---|---|---|---|
+| One document's file | 29 MiB (25 MiB source, 4 MiB fields) | 108 to 237 MiB, growing as the test keeps each document's parts | 522 MiB | 17 s + 17 s |
+| Certificate | 0.1 MiB | 196 to 221 MiB | – | under 0.1 s |
+| Combined file (4 parts) | 116 MiB | 314 MiB | 798 to 950 MiB | 68 s + 96 s |
+| Combined with certificate (5 parts) | 116 MiB | 314 MiB | 798 to 950 MiB | 70 s + 96 s |
+
+What this says for the job:
+
+- **One document at a time** costs the server process 25 to 60 MiB for
+  the largest document (its parts, the frame and the finished file),
+  measured as the growth from one document to the next. The test keeps
+  every document's parts for the combined files, as `Build::files` does;
+  the job would not, until the combined stage.
+- **The combined stage** costs the server process about 245 MiB above
+  its resting 70 MiB: the parts of all four documents (116 MiB), the
+  finished file (101 MiB) and the working space of the frame. It fits in
+  half of `TRIALS` (512 MiB).
+- **The workers** are separate processes under their own limit of
+  2,048 MiB each; the largest, for the combined files, peaks at 950 MiB.
+  `TRIALS` doesn't count them, and the job uses one at a time (width 1).
+- **Time:** the whole sequence took 7.8 minutes, 5.5 of them for the two
+  combined files. A job's attempt adds the trial's per-document work, so
+  20 minutes for one outcome leaves room for a busy server.
+
+Not measured: a trial of an envelope with a conditional recipient, which
+repeats the same stages for each outcome, one after another, and so needs
+no more memory at once; adopted signature images, which are bounded by the
+existing image limits and are small beside the documents.
+
 ## 10. Tests
 
 Required, none depending on speed. The fallback is forced by a test seam,
@@ -312,7 +416,13 @@ send always falls back. The job runs the trial for real.
 7. Three timeouts, and ten runs: each ends as a failed trial (the attempt
    limit is set to a few milliseconds through the seam, not waited for).
 8. Bulk: a copy that falls back stays unsettled, then counts as sent, or as
-   failed with the trial's code.
+   failed with the trial's code; a copy voided, and one taken back, while
+   its trial waits: the batch counts it as failed with
+   `COMPLETION_TRIAL_CANCELLED`, the batch ends and its source draft is
+   free again; the job then writes nothing.
+11. Memory: while a job's trial is held at a test seam after taking its
+    reservation, a small send gets its answer, a refusal included, from its
+    own trial (§5.1.1). The job reserves at most half of `TRIALS`.
 9. Store: the validate rules and the columns, on both databases.
 10. `make test-completion-limits` sends its envelope and it is accepted (not
     required, as now).
@@ -325,23 +435,22 @@ bulk settle.
 
 | ID | Decision |
 |---|---|
-| D-0169 (new; Plan 1.6's block, the trial's plan) | A send whose completion trial outruns `api.send_budget_secs` is accepted and held; a job finishes the trial; a pass dispatches, a failure makes a draft again (§3 to §5). Sends no longer add 50 ms per page. |
+| D-0169 (new; Plan 1.6's block, the trial's plan) | A send whose completion trial outruns `api.send_budget_secs` is accepted and held; a job finishes the trial, one document at a time and in at most half of `TRIALS`; a pass dispatches, a failure makes a draft again (§3 to §5). Sends no longer add 50 ms per page; tabs added after the dispatch still do. 20 minutes per outcome and attempt, three timeouts or ten runs. |
 | D-0253, D-0254 (amended) | A pending trial is one more reason to wait before the dispatch; with a schedule or a pause, the envelope goes out once all are over. |
-| D-0258 (amended) | A copy whose trial falls back is settled by the trial (§6). |
+| D-0258 (amended) | A copy whose trial falls back is settled by the trial, or as failed with `COMPLETION_TRIAL_CANCELLED` by the void or take-back that ends it (§6). |
 
-## 12. For the maintainer first
+## 12. The maintainer's answers (2027-01-02 08:15 UTC)
 
-1. **Bulk copies (§6):** a copy whose trial falls back stays unsettled in its
-   batch until the trial ends, then counts as sent or as failed with the
-   trial's code. Right, or should it count as sent at once (its envelope
-   reads `sent`) and a later failure leave the count alone, like a void?
-2. **Edits after dispatch (§3.4):** adding tabs to an envelope that is out
-   can't fall back. Keep the 50 ms per page for those edits only (our
-   proposal), or drop it there too and let them get `503`?
-3. **Memory on one process (§5.1):** the job takes its full `TRIALS`
-   reservation, one document at a time. On a process of role `all` a send
-   can then wait for memory, and falls back itself once its budget is used
-   up. Enough, or should the job take at most half of `TRIALS`?
-4. **Limits (§5.2):** 20 minutes per attempt (new setting
-   `render.trial_job_secs`), three timeouts or ten runs, then a failed
-   trial. Acceptable?
+1. **Bulk copies:** unsettled until the trial ends, then sent or failed with
+   the trial's code. Add a test for a copy voided or taken back while its
+   trial waits: whoever ends the hold settles the copy (§6, §10 test 8).
+2. **Tabs added after dispatch:** keep the 50 ms per page there (§3.4).
+3. **Memory:** not enough yet. The job reads one document at a time and
+   reserves what it really holds, at most half of `TRIALS`; if the combined
+   file makes that impossible, the design gives the numbers and he decides
+   (§5.1.1, §9.2). With this worked out, go on to the plan. Worked out:
+   the combined stage needs about 245 MiB in the server process, so the
+   job reserves `job_weight` (320 MiB for the largest envelope), at most
+   half of `TRIALS`, with no change to the worker.
+4. **Limits:** 20 minutes for one outcome, not the whole attempt; three
+   timeouts and ten runs are fine (§5.2).
