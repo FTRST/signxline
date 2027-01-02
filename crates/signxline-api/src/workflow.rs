@@ -369,6 +369,7 @@ pub(crate) fn disarm(p: &mut WorkflowRow) {
     p.expires_at = None;
     p.manual_hold = false;
     p.schedule_ready = false;
+    p.trial_since = None;
 }
 
 /// A hold that the sender can end.
@@ -405,9 +406,9 @@ pub(crate) fn resume_current<T>(
         return Err(Frozen);
     }
     let waits = initial
-        && f.workflow
-            .as_ref()
-            .is_some_and(|p| p.send_due.is_some() && !p.schedule_ready);
+        && f.workflow.as_ref().is_some_and(|p| {
+            (p.send_due.is_some() && !p.schedule_ready) || p.trial_since.is_some()
+        });
     let mut c = if waits {
         // The planned date still holds it.
         f.unchanged().with(value)

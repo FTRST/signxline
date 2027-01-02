@@ -56,7 +56,7 @@ ends in pass (budget stored, then dispatch as `dispatch_due` does), fail
 
 ## Tasks
 
-### Task 1: the workflow columns
+### Task 1: the workflow columns — built (777f4eec)
 
 Files: `crates/signxline-store/migrations/{sqlite,postgres}/00NN_trial_hold.sql`,
 `crates/signxline-store/src/workflow.rs`, `crates/signxline-store/src/{sqlite,postgres}/*.rs`
@@ -65,11 +65,11 @@ Files: `crates/signxline-store/migrations/{sqlite,postgres}/00NN_trial_hold.sql`
 
 Interfaces — Produces: `WorkflowRow { trial_since: Option<i64>, trial_runs: u32, trial_timeouts: u32, .. }`.
 
-- [ ] Migration (§7): three `ALTER TABLE workflow ADD COLUMN`, `-- oldest-server: this`.
-- [ ] `WorkflowRow` fields read and written by every workflow query in both drivers (list them with the regex scan of the workflow skill; attribute each to its `fn`).
-- [ ] `validate`: `armed` with `trial_since` as its only reason is valid; `trial_since` in any other phase is refused.
-- [ ] storetest `workflow_trial_hold_round_trips` and `trial_since_only_while_armed` (both DBs).
-- [ ] `scripts/check-migrations.sh upstream/main HEAD` after committing.
+- [x] Migration (§7): three `ALTER TABLE workflow ADD COLUMN`, `-- oldest-server: this`.
+- [x] `WorkflowRow` fields read and written by every workflow query in both drivers (list them with the regex scan of the workflow skill; attribute each to its `fn`).
+- [x] `validate`: `armed` with `trial_since` as its only reason is valid; `trial_since` in any other phase is refused.
+- [x] storetest `workflow_trial_hold` (both DBs); `hosted_upgrade` seeds its old-schema policies with raw SQL.
+- [x] `scripts/check-migrations.sh upstream/main HEAD` after committing.
 
 ### Task 2: the hold in the core and the API
 
@@ -77,10 +77,11 @@ Files: `crates/signxline-api/src/workflow.rs` (`held`, `route_plan`),
 `crates/signxline-api/src/write.rs` (`dispatch_due`, end of pause),
 `crates/signxline-api/src/timers.rs`.
 
-- [ ] `held()` true for a pending trial → `RoutePhase::Held`, `undispatched`.
-- [ ] Schedule timer firing during a trial sets `schedule_ready` and dispatches nothing; end of a pause records `workflow_ready` and dispatches nothing (§4).
-- [ ] Unit tests on `held`/`route_plan`; API test: a row with `trial_since` gives no recipient view and no signing link (spec §10 test 5), built from a stored row, before the fallback exists.
-- [ ] Break: drop the `trial_since` term in `held` → the test fails.
+- [x] `held()` is already true for a pending trial: the row is `armed` with `armed_at` set, so `route_plan` gives `RoutePhase::Held` with no change.
+- [x] Schedule timer firing during a trial sets `schedule_ready` and dispatches nothing (`dispatch_due`); the end of a pause waits too (`resume_current`); `set_phase` clears `trial_since` when the phase leaves `armed` (void), `disarm` clears it (take-back).
+- [x] API test `scheduled_send::a_pending_trial_holds_the_dispatch` (both DBs, with and without a pause); three breaks replayed and caught.
+- [ ] Console: `waits` gains `"trial"` (`console/workflow.rs`, `apps/console/src/api.ts`, `Progress.vue` stage text) so the sender sees why it waits.
+- [ ] Recipient view and signing link refused while the trial is pending: covered by the Held rules; test it end to end in Task 4 (spec §10 test 5).
 
 ### Task 3: `TrialOut` and the fallback in both send paths
 

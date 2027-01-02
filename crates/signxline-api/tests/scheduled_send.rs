@@ -8,7 +8,7 @@ use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
 use signxline_store::{DueRow, UserStatus, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {scheduled_send_of_a_closed_user_is_a_draft_again,send_lost_before_the_hold_is_released,date_variants, dispatch, two_constraints, texts_are_settled, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
+on_both_databases! {scheduled_send_of_a_closed_user_is_a_draft_again,send_lost_before_the_hold_is_released,date_variants, dispatch, two_constraints, texts_are_settled, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit, a_pending_trial_holds_the_dispatch,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -539,4 +539,56 @@ async fn late_dispatch_edit() {
     let due = tx.scan_due(i64::MAX, None, 100).await.unwrap();
     let reminder = due.iter().find(|d| d.key.kind == "reminder").unwrap();
     assert_eq!(reminder.due_at, start + 86_400_000);
+}
+
+/// A completion trial that fell back to a job (#83) holds the dispatch like a
+/// pause: the planned time and the end of a pause dispatch nothing while it
+/// runs, and a void ends the wait.
+async fn a_pending_trial_holds_the_dispatch() {
+    for paused in [false, true] {
+        apart(async {
+            let e = env().await;
+            let mut workflow = hour();
+            if paused {
+                workflow["workflowStatus"] = json!("paused");
+            }
+            let id = armed(&e, workflow).await;
+            let mut p = policy(&e, id).await;
+            p.trial_since = Some(ms(t0()));
+            p.generation += 1;
+            let mut tx = e.store.begin().await.unwrap();
+            tx.put_workflow(&p).await.unwrap();
+            tx.commit().await.unwrap();
+            let row = timers(&e).await.remove(0);
+            e.clock.advance(Duration::hours(1));
+            run(&e, &row).await;
+            if paused {
+                resume(&e, id).await;
+            }
+            let p = policy(&e, id).await;
+            assert_eq!(
+                (
+                    p.phase.as_str(),
+                    p.schedule_ready,
+                    p.manual_hold,
+                    invitations(&e)
+                ),
+                ("armed", true, false, 0),
+                "paused {paused}"
+            );
+            assert_eq!(p.trial_since, Some(ms(t0())));
+            assert!(
+                e.read_recipients(id)
+                    .await
+                    .iter()
+                    .all(|r| r.sent_at.is_none())
+            );
+            let void = json!({"status":"voided","voidedReason":"No"});
+            assert_eq!(put(&e, id, &void).await.0, 200);
+            let p = policy(&e, id).await;
+            assert_eq!((p.phase.as_str(), p.trial_since), ("voided", None));
+            assert_eq!(invitations(&e), 0);
+        })
+        .await;
+    }
 }

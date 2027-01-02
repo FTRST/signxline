@@ -3102,6 +3102,10 @@ pub(crate) fn set_phase(
     } else {
         state.status.as_str()
     };
+    if phase != "armed" {
+        // A void, or the dispatch, ends the wait for the completion trial.
+        p.trial_since = None;
+    }
     p.phase = phase.into();
     Ok(())
 }
@@ -3245,8 +3249,9 @@ pub(crate) async fn dispatch_due(
     if let Some(reason) = send_refusal(tx, target.state, lock, sender, &fresh.recipients).await? {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
-    if policy.manual_hold {
-        // The pause goes on. Its end dispatches at once.
+    if policy.manual_hold || policy.trial_since.is_some() {
+        // The pause goes on, or the completion trial's job is still running:
+        // whichever ends last dispatches at once.
         policy.schedule_ready = true;
         policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
         tx.put_workflow(&policy).await.map_err(store_error)?;
