@@ -60,8 +60,9 @@ test("a document from HTML opens as text on a phone, each field in its line", as
   expect(text.querySelector("ol")?.getAttribute("start")).toBe("3");
   expect(text.querySelector("ol")?.getAttribute("type")).toBe("a");
   expect(text.querySelector("th")?.textContent).toBe("Item");
-  // A header beside a cell names its row; a row of headers, their columns.
-  expect([...text.querySelectorAll("th")].map(th => th.getAttribute("scope"))).toEqual(["row", "col", "col"]);
+  // A header beside a cell names its row; once a row had a value, a header
+  // in the first column names its row, as in the PDF's tags.
+  expect([...text.querySelectorAll("th")].map(th => th.getAttribute("scope"))).toEqual(["row", "row", "col"]);
   expect(text.querySelector("td")?.textContent).toBe("Chair");
   // A merged cell spans its columns.
   expect([...text.querySelectorAll("td")].map(td => td.getAttribute("colspan"))).toEqual([null, "2", null, null, null]);
@@ -370,6 +371,32 @@ test("a table wider than the screen takes the focus, with a role and a name", as
     wide.mockRestore();
     narrow.mockRestore();
   }
+});
+
+const cell = (type: string, text: string, more: Partial<Block> = {}): Block =>
+  ({ type, ...more, content: [{ type: "paragraph", content: [{ text }] }] });
+const row = (...cells: Block[]): Block => ({ type: "tableRow", content: cells });
+
+test.each([
+  ["a row of headers names the columns", [
+    row(cell("tableHeader", "Item"), cell("tableHeader", "Count")),
+    row(cell("tableCell", "Chair"), cell("tableCell", "2"))], ["col", "col"]],
+  ["a header spanning down beside values names its row", [
+    row(cell("tableHeader", "Seats", { rowspan: 2 }), cell("tableHeader", "Count")),
+    row(cell("tableCell", "2"))], ["row", "col"]],
+  ["headers spanning only header rows name their columns", [
+    row(cell("tableHeader", "Seats", { rowspan: 2 }), cell("tableHeader", "Count")),
+    row(cell("tableHeader", "Each")),
+    row(cell("tableHeader", "Chair"), cell("tableCell", "2"))], ["col", "col", "col", "row"]],
+  ["a header after the first column of a value row names its column", [
+    row(cell("tableCell", "Chair"), cell("tableHeader", "Count"))], ["col"]],
+  ["a header below a cell spanning down is in the second column", [
+    row(cell("tableCell", "Chair", { rowspan: 2 }), cell("tableCell", "2")),
+    row(cell("tableHeader", "Count"))], ["col"]],
+] as [string, Block[], string[]][])("%s, as the PDF's tags say", async (_, rows, scopes) => {
+  const { place } = await open(390, html(), both({ type: "table", content: rows }));
+  const text = place.querySelector<HTMLElement>("[data-reflow='7']")!;
+  expect([...text.querySelectorAll("th")].map(th => th.getAttribute("scope"))).toEqual(scopes);
 });
 
 test("a table that fits is no stop for the keyboard", async () => {

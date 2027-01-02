@@ -54,6 +54,9 @@ An older one would take passwords from people who have to use their account's lo
 
 - A small PDF that draws the same content an enormous number of times is refused
   within seconds. It kept a worker busy until its time limit.
+- In the text view of a document from HTML, a table's header cells name their
+  row or their column as the finished PDF's tags do. A header spanning down
+  beside values, or one after the first column, was read with the other one.
 
 ## [0.2.0-rc.1]
 
