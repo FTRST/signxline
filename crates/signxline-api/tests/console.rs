@@ -4860,6 +4860,24 @@ async fn one_send() {
     assert_eq!(snap["workflow"]["waits"], json!(["schedule", "pause"]));
     assert_eq!(effects().await.1, 2);
 
+    // A completion trial that went on in a job (#83) is one more wait.
+    let mut tx = e.store.begin().await.unwrap();
+    let mut p = tx.workflow(e.a.id, id).await.unwrap().unwrap();
+    p.trial_since = Some(1);
+    p.generation += 1;
+    tx.put_workflow(&p).await.unwrap();
+    tx.commit().await.unwrap();
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(
+        snap["workflow"]["waits"],
+        json!(["schedule", "pause", "trial"])
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    p.trial_since = None;
+    p.generation += 1;
+    tx.put_workflow(&p).await.unwrap();
+    tx.commit().await.unwrap();
+
     // A date that passes during the review refuses the send.
     let waiting = id;
     let id = draft(&planned).await;

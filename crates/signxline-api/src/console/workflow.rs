@@ -166,6 +166,9 @@ pub(super) async fn workflow_info(
         if p.manual_hold {
             waits.push("pause");
         }
+        if p.trial_since.is_some() {
+            waits.push("trial");
+        }
     }
     let visit = |r: &signxline_store::RecipientRow| {
         let host = r.host.as_ref()?;

@@ -167,7 +167,7 @@ it("progress keeps looking for a prepared file after a failed look", async () =>
 
 it("progress tells a scheduled, paused and invited envelope apart", async () => {
   const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
-  let workflow = { phase: "armed", waits: ["schedule", "pause"], visits: [], pauses: [], branches: [], due: [] };
+  let workflow = { phase: "armed", waits: ["schedule", "pause", "trial"], visits: [], pauses: [], branches: [], due: [] };
   vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/history") ? { version: "1", events: [] }
     : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "sent", rights: [], turns: [], locks: [], people: [],
       dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], documents: [], completion: "none", notice: none, defaults: none, workflow })));
@@ -179,6 +179,7 @@ it("progress tells a scheduled, paused and invited envelope apart", async () => 
   try {
     await shows("Delivery is scheduled.");
     expect(root.textContent).toContain("Paused.");
+    expect(root.textContent).toContain("still being checked");
     workflow = { ...workflow, phase: "routing", waits: [] };
     [...root.querySelectorAll("button")].find(b => b.textContent === "Refresh")!.click();
     await shows("have been invited");

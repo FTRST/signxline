@@ -30,6 +30,7 @@ const words = {
 /** What a sent envelope is doing. */
 const stages = {
   schedule: "Delivery is scheduled. Nobody has been invited yet.", pause: "Paused. Nobody is invited until the sender ends the pause.",
+  trial: "The completed file is still being checked. Nobody is invited until the check is over.",
   waiting: "The next turn is on hold.", routing: "Those whose turn it is have been invited.",
 };
 const stage = computed(() => {

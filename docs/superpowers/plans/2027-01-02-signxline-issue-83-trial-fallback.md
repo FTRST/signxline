@@ -80,7 +80,7 @@ Files: `crates/signxline-api/src/workflow.rs` (`held`, `route_plan`),
 - [x] `held()` is already true for a pending trial: the row is `armed` with `armed_at` set, so `route_plan` gives `RoutePhase::Held` with no change.
 - [x] Schedule timer firing during a trial sets `schedule_ready` and dispatches nothing (`dispatch_due`); the end of a pause waits too (`resume_current`); `set_phase` clears `trial_since` when the phase leaves `armed` (void), `disarm` clears it (take-back).
 - [x] API test `scheduled_send::a_pending_trial_holds_the_dispatch` (both DBs, with and without a pause); three breaks replayed and caught.
-- [ ] Console: `waits` gains `"trial"` (`console/workflow.rs`, `apps/console/src/api.ts`, `Progress.vue` stage text) so the sender sees why it waits.
+- [x] Console: `waits` gains `"trial"` (`console/workflow.rs`, `apps/console/src/api.ts`, `Progress.vue` stage text) so the sender sees why it waits.
 - [ ] Recipient view and signing link refused while the trial is pending: covered by the Held rules; test it end to end in Task 4 (spec §10 test 5).
 
 ### Task 3: `TrialOut` and the fallback in both send paths

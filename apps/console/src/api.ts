@@ -325,7 +325,7 @@ export interface WorkflowInfo {
   ruled?: boolean;
   phase: string;
   /** What a sent envelope waits for before anybody is invited. */
-  waits: ("schedule" | "pause")[];
+  waits: ("schedule" | "pause" | "trial")[];
   visits: { host: string; signer: string }[];
   access?: { personId: string; documentId: string }[];
   pauses: { order?: number; clock?: Clock; decided: boolean }[];
