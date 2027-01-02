@@ -15,7 +15,9 @@ mod directory;
 mod hosted;
 pub use hosted::*;
 mod identity;
+mod provider;
 pub use identity::{Identity, IdentityTx};
+pub use provider::{AccountProvider, ProviderTx, email_domain};
 mod envelopes;
 mod error;
 mod jobs;
@@ -222,6 +224,7 @@ pub trait Tx:
     + SigningGroupTx
     + HostedTx
     + IdentityTx
+    + ProviderTx
     + RightsTx
     + ConnectTx
     + SigningTx

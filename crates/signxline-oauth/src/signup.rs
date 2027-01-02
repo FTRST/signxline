@@ -94,6 +94,10 @@ pub async fn prepare(
         return Ok(());
     }
     let mut tx = store.begin().await?;
+    if crate::oidc::required_for(&mut *tx, email).await?.is_some() {
+        tracing::info!("Sign-up address has an organisation's login");
+        return Ok(());
+    }
     let user = tx.find_user_by_email(email).await?;
     if user
         .as_ref()
@@ -515,6 +519,12 @@ async fn create(
             || row.provider.as_ref().is_none_or(|p| {
                 p.expires_at <= now || state.oidc.as_ref().is_none_or(|o| o.issuer != p.issuer)
             }))
+    {
+        return Ok(invalid());
+    }
+    if crate::oidc::required_for(&mut *tx, &row.email)
+        .await?
+        .is_some()
     {
         return Ok(invalid());
     }

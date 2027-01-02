@@ -1061,6 +1061,15 @@ async fn operators() {
 }
 
 #[tokio::test]
+async fn account_providers() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::account_providers(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
+
+#[tokio::test]
 async fn hosted_signup() {
     let Some((base, schema, url)) = new_schema().await else {
         return;

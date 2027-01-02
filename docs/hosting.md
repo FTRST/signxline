@@ -99,6 +99,11 @@ Expiry and sealing continue at both levels. After resume, valid links
 work again. Resend missed deliveries. The audit log records suspension
 and resume. The reason stays private to operators.
 
+## A login provider for a customer
+
+An account can have a login provider of its own, for the domains that belong to the
+customer. See [the guide](sign-in.md#a-provider-for-one-account).
+
 ## The operator's page
 
 The console has a page with all accounts: their use, limits and suspension. You can change
@@ -113,7 +118,8 @@ signxline operator remove --user "$USER_ID"
 
 Someone with a password needs a second factor first, as in the first command. For
 people who only use your login provider, ask for one there. An operator doesn't have to
-belong to an account, and gets no access to envelopes. Removing somebody works
+belong to an account, and gets no access to envelopes. Their address can't be in a domain
+of a customer's login provider. Removing somebody works
 at once. Each change is in the account's audit log with their name.
 
 ## Check usage

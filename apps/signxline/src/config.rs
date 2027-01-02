@@ -463,6 +463,23 @@ pub fn check_serve_config(
     oidc_settings(config)
 }
 
+/// What the login providers of accounts need: a public address to come back to.
+pub(crate) fn account_providers(
+    config: &Config,
+) -> Option<signxline_oauth::oidc::AccountProviders> {
+    let url = config.oauth_url.clone()?;
+    let host = url.host_str()?;
+    let known = |h: &String| h.eq_ignore_ascii_case(host);
+    if !config.hosts.oauth.iter().any(known) {
+        return None;
+    }
+    Some(signxline_oauth::oidc::AccountProviders::new(
+        url,
+        config.server.mode == Mode::Dev,
+        config.connect.allow_private_targets,
+    ))
+}
+
 pub(crate) fn oidc_settings(
     config: &Config,
 ) -> Result<Option<signxline_oauth::oidc::Oidc>, ConfigError> {

@@ -20,6 +20,7 @@ on_both_databases! {
  acceptance_wins,
  provider_invite,
  linked_invite,
+ own_provider_invite,
  provider_wins,
 }
 
@@ -506,6 +507,82 @@ async fn accept_linked(password_login: bool) {
             .password_hash
             .is_none()
     );
+}
+/// An invited person signs in at the provider of their account, on a server
+/// that has none of its own.
+async fn own_provider_invite() {
+    let e = env().await;
+    invite(&e).await;
+    let sealed = e.ring.seal_secret(
+        signxline_core::SecretPurpose::LoginProvider,
+        &e.a.id.to_string(),
+        b"secret",
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    let provider = signxline_store::AccountProvider {
+        account: e.a.id,
+        name: "Acme".into(),
+        issuer: ISSUER.into(),
+        client_id: ID.into(),
+        client_secret: sealed,
+        secret_in_body: true,
+        required: true,
+        domains: vec!["example.org".into()],
+        revision: uuid::Uuid::new_v4(),
+    };
+    assert!(tx.set_account_provider(&lock, &provider).await.unwrap());
+    tx.commit().await.unwrap();
+    let p = Provider::default();
+    let mut state = common::oauth_state(e.api.store.clone(), e.ring.clone(), e.clock.clone());
+    Arc::get_mut(&mut state).unwrap().account_oidc =
+        Some(signxline_oauth::oidc::AccountProviders::new(
+            "https://auth.example".parse().unwrap(),
+            false,
+            false,
+        ));
+    let app = signxline_oauth::router(state.clone())
+        .merge(signxline_oauth::console::login_router(state))
+        .layer(axum::Extension(p.clone()));
+
+    let (_, page) = review(&app, "").await;
+    assert!(!page.contains("Choose a password"));
+    let login = format!("/console/login?account={}", e.a.id);
+    assert!(page.contains(&format!("href=\"{login}\"")), "{page}");
+    let page = send(&app, &login, "", None, None).await;
+    let pre = cookie(&page, "signxline_pre=");
+    let pre = pre.split(';').next().unwrap().to_owned();
+    assert_eq!(page.status(), 200);
+    let html = to_bytes(page.into_body(), 1 << 20).await.unwrap();
+    let html = String::from_utf8(html.to_vec()).unwrap();
+    assert!(html.contains("Continue with Acme") && !html.contains("name=\"password\""));
+    let start = html
+        .split('"')
+        .find(|s| s.starts_with("/oauth/oidc/start?"))
+        .unwrap()
+        .replace("&amp;", "&");
+    let r = send(&app, &start, &pre, None, None).await;
+    let to = url::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    let sent: std::collections::HashMap<_, _> = to.query_pairs().into_owned().collect();
+    let now = e.clock.now().unix_timestamp();
+    p.edit(|s| {
+        s.claims["nonce"] = json!(sent["nonce"]);
+        s.claims["email"] = json!(EMAIL);
+        s.claims["iat"] = json!(now);
+        s.claims["exp"] = json!(now + 3600);
+    });
+    let back = format!(
+        "/oauth/oidc/callback/{}?state={}&code=secret",
+        e.a.id, sent["state"]
+    );
+    let r = send(&app, &back, &pre, None, None).await;
+    assert_eq!(r.status(), 303);
+    let session = cookie(&r, "signxline_session=");
+    let session = session.split(';').next().unwrap();
+    let (c, page) = review(&app, session).await;
+    let form = format!("link=join&csrf={}&accept=true", hidden(&page, "csrf"));
+    let done = body(send(&app, "/oauth/activate", &c, Some(&form), None).await).await;
+    assert!(done.contains("You have joined"), "{done}");
 }
 async fn provider_wins() {
     let e = env().await;

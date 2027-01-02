@@ -49,7 +49,8 @@ pub const PATHS: [&str; 11] = [
 /// an `Allow` header (axum adds that header outside a route's layers).
 pub fn router(state: Arc<OAuthState>) -> Router {
     let signup = state.signup.enabled;
-    let enabled = state.oidc.is_some();
+    let enabled = state.callback_host().is_some();
+    let accounts = state.account_oidc.is_some();
     let guarded = Router::new()
         .fallback_service(inner(state.clone()))
         .layer(middleware::from_fn_with_state(state, require_oauth_host))
@@ -63,6 +64,11 @@ pub fn router(state: Arc<OAuthState>) -> Router {
                 .filter(|_| signup),
         )
         .chain(crate::oidc::PATHS.iter().filter(|_| enabled))
+        .chain(
+            [crate::oidc::ACCOUNT_CALLBACK, crate::oidc::ORGANISATION]
+                .iter()
+                .filter(|_| accounts),
+        )
         .fold(Router::new(), |router, path| {
             router.route_service(path, guarded.clone())
         })

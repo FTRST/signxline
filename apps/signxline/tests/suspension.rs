@@ -261,3 +261,94 @@ fn operators() {
     remove(&provider).failure();
     assert!(!text(&run(&["operator", "list"], "").success()).contains(&provider));
 }
+
+/// An account's own login provider on the command line.
+#[test]
+fn login_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.yaml");
+    let path = dir.path().display();
+    let yaml = format!(
+        "oauth_url: https://auth.example.test\nhosts:\n  oauth: [auth.example.test]\n  rest: [rest.example.test]\nstore:\n  url: sqlite://{path}/db?mode=rwc\nblobs:\n  kind: disk\n  path: {path}/files\ncrypto:\n  master_key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n"
+    );
+    std::fs::write(&cfg, yaml).unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut command = Command::cargo_bin("signxline").unwrap();
+        command.arg("--config").arg(&cfg).args(args);
+        command.write_stdin(input).assert()
+    };
+    let text =
+        |a: &assert_cmd::assert::Assert| String::from_utf8(a.get_output().stdout.clone()).unwrap();
+    let why = |a: assert_cmd::assert::Assert| {
+        String::from_utf8_lossy(&a.failure().get_output().stderr).into_owned()
+    };
+    run(&["migrate"], "").success();
+    let id = |args: &[&str]| text(&run(args, "").success()).trim().to_owned();
+    let a = id(&["account", "create", "--name", "Acme"]);
+    let b = id(&["account", "create", "--name", "Other"]);
+    let user = ["user", "create", "--name", "U", "--email"];
+    let inside = id(&[&user[..], &["olga@acme.test"]].concat());
+    let outside = id(&[&user[..], &["sam@other.test"]].concat());
+    let set = |account: &str, issuer: &str, more: &[&str], input: &str| {
+        let args = [
+            "account",
+            "login-provider",
+            "set",
+            "--account",
+            account,
+            "--name",
+            "Acme Login",
+            "--issuer",
+            issuer,
+            "--client-id",
+            "signxline",
+        ];
+        run(&[&args[..], more].concat(), input)
+    };
+    let issuer = "https://login.acme.test/";
+    let domain = ["--domain", "ACME.test"];
+    let all = [&domain[..], &["--client-secret-stdin", "--required"]].concat();
+    assert!(why(set(&a, issuer, &domain, "")).contains("--client-secret-stdin"));
+    assert!(why(set(&a, "http://login.acme.test", &all, "s3cret\n")).contains("https"));
+    let bad = ["--domain", "@acme", "--client-secret-stdin"];
+    assert!(why(set(&a, issuer, &bad, "s3cret\n")).contains("no domain"));
+    let done = text(&set(&a, issuer, &all, "s3cret\n").success());
+    let callback = format!("https://auth.example.test/oauth/oidc/callback/{a}");
+    assert!(done.contains(&callback));
+    assert!(why(set(&b, issuer, &all, "s3cret\n")).contains("one of these domains"));
+    let show = |account: &str| {
+        run(
+            &["account", "login-provider", "show", "--account", account],
+            "",
+        )
+    };
+    let shown = text(&show(&a).success());
+    assert!(shown.contains("acme.test") && shown.contains("required: yes"));
+    assert!(shown.contains(&callback) && !shown.contains("s3cret"));
+    why(show(&b));
+    // The stored secret stays for the same provider only.
+    assert!(why(set(&a, "https://new.acme.test", &domain, "")).contains("secret"));
+    set(&a, issuer, &domain, "").success();
+    assert!(text(&show(&a).success()).contains("required: no"));
+
+    let identity = |args: &[&str]| run(&[&["user", "identity"], args].concat(), "");
+    let allow = ["allow", "--account", &a];
+    let allowed = text(&identity(&[&allow[..], &["--all"]].concat()).success());
+    assert!(allowed.contains("Users allowed: 1"), "{allowed}");
+    assert!(why(identity(&[&allow[..], &["--user", &outside]].concat())).contains("domains"));
+    let link = |user: &str| identity(&["link", "--account", &a, "--user", user, "--subject", user]);
+    link(&inside).success();
+    assert!(why(link(&outside)).contains("domains"));
+    assert!(text(&identity(&["list", "--user", &inside]).success()).contains(issuer));
+    identity(&["unlink", "--account", &a, "--user", &inside]).success();
+    assert!(!text(&identity(&["list", "--user", &inside]).success()).contains(issuer));
+
+    // Whoever runs that provider could open the operator's page.
+    let add = |user: &str| run(&["operator", "add", "--user", user], "");
+    assert!(why(add(&inside)).contains("login provider"));
+    add(&outside).success();
+    let remove = ["account", "login-provider", "remove", "--account", &a];
+    run(&remove, "").success();
+    why(run(&remove, ""));
+    add(&inside).success();
+}

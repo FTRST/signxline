@@ -126,9 +126,13 @@ pub(crate) async fn authorize(
         Binding::Session(live) => Ok(continue_request(&state, request_id.expose(), live).await),
         Binding::PreLogin => {
             let csrf = csrf::token(&state.keyring, pre.expose());
+            let organisation = crate::oidc::offered(&state)
+                .await
+                .map_err(|e| server_error("store", &e))?;
             let page = LoginPage {
                 signup: state.signup.enabled,
-                oidc: state.oidc.as_deref(),
+                oidc: crate::oidc::Offer::server(&state).as_ref(),
+                organisation,
                 key_name: &key.name,
                 request_id: request_id.expose(),
                 csrf: csrf.expose(),

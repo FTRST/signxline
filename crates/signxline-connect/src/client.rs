@@ -59,6 +59,15 @@ fn system_lookup() -> Lookup {
 #[error("{NOT_ALLOWED}")]
 struct NotAllowed;
 
+/// For other clients that call what a customer names: the system's lookup, and
+/// unless `allow_private`, no name with an address that isn't public.
+pub fn guarded_resolver(allow_private: bool) -> impl Resolve + 'static {
+    GuardedResolver {
+        lookup: system_lookup(),
+        allow_private,
+    }
+}
+
 /// Refuses a name with any address that is not allowed.
 struct GuardedResolver {
     lookup: Lookup,

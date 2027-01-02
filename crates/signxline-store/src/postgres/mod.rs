@@ -257,6 +257,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "reflow_v2",
         sql: include_str!("../../migrations/postgres/0040_reflow_v2.sql"),
     },
+    Migration {
+        version: 41,
+        name: "account_provider",
+        sql: include_str!("../../migrations/postgres/0041_account_provider.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -5773,6 +5778,7 @@ crate::directory::directory_tx!(PgTx, Postgres, |at| at, false);
 crate::brands::brand_tx!(PgTx);
 
 crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);
+crate::provider::provider_tx!(PgTx);
 crate::signing_groups::signing_group_tx!(PgTx, " FOR SHARE", " FOR UPDATE", std::convert::identity);
 
 crate::hosted::hosted_tx!(

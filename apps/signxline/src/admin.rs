@@ -23,6 +23,10 @@ pub use signxline_oauth::password::verify_password;
 pub enum AdminError {
     #[error("{0}")]
     Identity(&'static str),
+    #[error("{0}")]
+    Provider(String),
+    #[error("account {0} has no login provider of its own")]
+    NoProvider(AccountId),
     #[error("an account with id {0} already exists")]
     AccountExists(AccountId),
     #[error("a user with email {0} already exists")]
@@ -124,12 +128,122 @@ pub(crate) async fn set_limits(
     Ok(tx.commit().await?)
 }
 
+/// Sets, shows or removes an account's own login provider (#148).
+pub(crate) async fn account_provider(
+    app: &App,
+    command: crate::cli::ProviderCommand,
+) -> Result<String, AdminError> {
+    use crate::cli::ProviderCommand::*;
+    use signxline_api::hosting::{remove_provider, set_provider};
+    use signxline_oauth::oidc::{callback_url, check_account_provider};
+    let mut tx = app.store.begin().await?;
+    match command {
+        Show { account } => {
+            let p = tx
+                .account_provider(account)
+                .await?
+                .ok_or(AdminError::NoProvider(account))?;
+            let mut out = String::new();
+            let sent = if p.secret_in_body { "post" } else { "basic" };
+            for (name, value) in [
+                ("name", p.name.as_str()),
+                ("issuer", &p.issuer),
+                ("client ID", &p.client_id),
+                ("client auth", sent),
+                ("domains", &p.domains.join(" ")),
+                ("required", if p.required { "yes" } else { "no" }),
+            ] {
+                writeln!(out, "{name}: {value}").unwrap();
+            }
+            if let Some(url) = &app.config.oauth_url {
+                writeln!(out, "callback address: {}", callback_url(url, account)).unwrap();
+            }
+            Ok(out)
+        }
+        Remove { account } => {
+            let (lock, by) = change_account(&mut *tx, account).await?;
+            if !remove_provider(&mut *tx, &lock, &by).await? {
+                return Err(AdminError::NoProvider(account));
+            }
+            tx.commit().await?;
+            Ok(String::new())
+        }
+        Set {
+            account,
+            name,
+            issuer,
+            client_id,
+            client_secret_stdin: _,
+            client_auth,
+            domain,
+            required,
+            secret,
+        } => {
+            if crate::config::account_providers(&app.config).is_none() {
+                return Err(AdminError::Identity(
+                    "set oauth_url, with a host of hosts.oauth, first",
+                ));
+            }
+            let dev = app.config.server.mode == crate::config::Mode::Dev;
+            let domains = check_account_provider(&name, &issuer, &client_id, &domain, dev)
+                .map_err(AdminError::Provider)?;
+            let (lock, by) = change_account(&mut *tx, account).await?;
+            let client_secret = match secret {
+                Some(secret) => app.keys.seal_secret(
+                    SecretPurpose::LoginProvider,
+                    &account.to_string(),
+                    secret.expose().as_bytes(),
+                ),
+                // Never to another provider than it was given for.
+                None => tx
+                    .account_provider(account)
+                    .await?
+                    .filter(|old| old.issuer == issuer && old.client_id == client_id)
+                    .map(|old| old.client_secret)
+                    .ok_or(AdminError::Identity(
+                        "give the client secret with --client-secret-stdin",
+                    ))?,
+            };
+            let provider = signxline_store::AccountProvider {
+                account,
+                name: name.trim().into(),
+                issuer,
+                client_id,
+                client_secret,
+                secret_in_body: client_auth == "post",
+                required,
+                domains,
+                revision: Uuid::new_v4(),
+            };
+            if set_provider(&mut *tx, &lock, &by, &provider)
+                .await?
+                .is_err()
+            {
+                return Err(AdminError::Identity(
+                    "another account's login provider has one of these domains",
+                ));
+            }
+            tx.commit().await?;
+            let url = app.config.oauth_url.as_ref().expect("checked above");
+            Ok(format!(
+                "Callback address at the provider: {}\n",
+                callback_url(url, account)
+            ))
+        }
+    }
+}
+
 /// Lets a user open the operator's page (#150), or ends that.
 pub(crate) async fn set_operator(app: &App, user: UserId, on: bool) -> Result<(), AdminError> {
     let mut tx = app.store.begin().await?;
     let found = tx.get_user(user).await?.ok_or(AdminError::NoUser(user))?;
     if on && found.password_hash.is_some() && tx.get_totp(user).await?.is_none() {
         return Err(AdminError::OperatorWithoutTotp(user));
+    }
+    if on && tx.provider_of(&found.email).await?.is_some() {
+        return Err(AdminError::Identity(
+            "the user's address belongs to an account's login provider; an operator needs another address",
+        ));
     }
     let since = on.then(OffsetDateTime::now_utc);
     if !tx.set_operator(user, since).await? && !on {
@@ -621,6 +735,29 @@ pub async fn identity(
     };
     let mut tx = app.store.begin().await?;
     let mut output = String::new();
+    // With --account it is about that account's provider.
+    let own = match &command {
+        List { .. } => None,
+        Link { account, .. } | Unlink { account, .. } | Allow { account, .. } => *account,
+    };
+    let own = match own {
+        Some(account) => Some(
+            tx.account_provider(account)
+                .await?
+                .ok_or(AdminError::NoProvider(account))?,
+        ),
+        None => None,
+    };
+    let issuer = || match &own {
+        Some(p) => Ok(p.issuer.as_str()),
+        None => issuer(),
+    };
+    let ours = |email: &str| {
+        own.as_ref()
+            .is_none_or(|p| p.domains.contains(&signxline_store::email_domain(email)))
+    };
+    const OUTSIDE: AdminError =
+        AdminError::Identity("the user's address is in none of the provider's domains");
     match command {
         List { user } => {
             require_user(&mut *tx, user).await?;
@@ -633,7 +770,7 @@ pub async fn identity(
                 .unwrap();
             }
         }
-        Link { user, subject } => {
+        Link { user, subject, .. } => {
             if !(1..=255).contains(&subject.chars().count()) || subject.contains('\0') {
                 return Err(AdminError::Identity(
                     "subject needs 1 to 255 characters without NUL",
@@ -641,7 +778,9 @@ pub async fn identity(
             }
             let issuer = issuer()?.to_owned();
             tx.lock_seed_user(user).await?;
-            require_user(&mut *tx, user).await?;
+            if !ours(&require_user(&mut *tx, user).await?.email) {
+                return Err(OUTSIDE);
+            }
             if !tx
                 .insert_identity(&signxline_store::Identity {
                     issuer,
@@ -657,7 +796,7 @@ pub async fn identity(
             }
             tx.revoke_identity_permit(user).await?;
         }
-        Unlink { user } => {
+        Unlink { user, .. } => {
             let issuer = issuer()?;
             tx.lock_seed_user(user).await?;
             require_user(&mut *tx, user).await?;
@@ -665,21 +804,34 @@ pub async fn identity(
             tx.revoke_identity_permit(user).await?;
             tx.delete_user_sessions(user).await?;
         }
-        Allow { user, all, days } => {
+        Allow {
+            user, all, days, ..
+        } => {
             let until = SystemClock
                 .now()
                 .checked_add(time::Duration::days(days.into()))
                 .ok_or(AdminError::Identity("days out of range"))?;
             let users = match (user, all) {
                 (Some(id), false) => vec![id],
-                (None, true) => tx.active_identity_users().await?,
+                (None, true) => match &own {
+                    Some(p) => tx.provider_users(p.account).await?,
+                    None => tx.active_identity_users().await?,
+                },
                 _ => return Err(AdminError::Identity("choose one of --user or --all")),
             };
             let mut count = 0;
             for id in users {
                 tx.lock_seed_user(id).await?;
                 let record = require_user(&mut *tx, id).await?;
-                if record.status != UserStatus::Active || !tx.identities_of(id).await?.is_empty() {
+                if !ours(&record.email) {
+                    return Err(OUTSIDE);
+                }
+                let links = tx.identities_of(id).await?;
+                let linked = match &own {
+                    Some(p) => links.iter().any(|link| link.issuer == p.issuer),
+                    None => !links.is_empty(),
+                };
+                if record.status != UserStatus::Active || linked {
                     if all {
                         continue;
                     }

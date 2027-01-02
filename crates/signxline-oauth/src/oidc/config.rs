@@ -54,7 +54,9 @@ pub struct Oidc {
     pub ca: Vec<reqwest::Certificate>,
     pub callback: Url,
     pub(super) dev: bool,
-    password_login: bool,
+    pub(super) password_login: bool,
+    /// Set for a customer's provider: only public addresses, unless `true`.
+    pub(super) guard: Option<bool>,
 }
 
 impl std::fmt::Debug for OidcConfig {
@@ -165,6 +167,7 @@ impl OidcConfig {
             callback,
             dev,
             password_login: self.password_login,
+            guard: None,
         })
     }
 }

@@ -126,6 +126,7 @@ async fn env_limits(dev_http: bool, limits: LimitsConfig) -> Env {
     let state = OAuthState {
         signup: Default::default(),
         oidc: None,
+        account_oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -2738,6 +2739,13 @@ mod federation {
         }
     }
     async fn configured(signup: bool) -> (Env, Provider) {
+        build(signup, true).await
+    }
+    /// A server that has no provider of its own.
+    async fn own_only() -> Env {
+        build(false, false).await.0
+    }
+    async fn build(signup: bool, server: bool) -> (Env, Provider) {
         let mut e = env().await;
         let p = Provider::default();
         let clock: Arc<dyn Clock> = e.clock.clone();
@@ -2757,7 +2765,12 @@ mod federation {
                 quotas: Some(Default::default()),
                 ..Default::default()
             },
-            oidc: Some(Arc::new(config)),
+            oidc: server.then(|| Arc::new(config)),
+            account_oidc: Some(signxline_oauth::oidc::AccountProviders::new(
+                "https://auth.example".parse().unwrap(),
+                false,
+                false,
+            )),
             store: e.store.clone(),
             keyring: e.ring.clone(),
             token_keys: TokenKeys::new(e.store.clone(), e.ring.clone(), clock.clone()),
@@ -2807,6 +2820,329 @@ mod federation {
             params["state"]
         )
     }
+    /// Gives the account a provider for `example.org`.
+    async fn own_provider(e: &Env, issuer: &str, required: bool) {
+        let sealed = e.ring.seal_secret(
+            signxline_core::SecretPurpose::LoginProvider,
+            &e.account.to_string(),
+            b"secret",
+        );
+        let mut tx = e.store.begin().await.unwrap();
+        let lock = tx.change_rights(e.account).await.unwrap();
+        let provider = signxline_store::AccountProvider {
+            account: e.account,
+            name: "Acme & Co".into(),
+            issuer: issuer.into(),
+            client_id: ID.into(),
+            client_secret: sealed,
+            secret_in_body: false,
+            required,
+            domains: vec!["example.org".into()],
+            revision: uuid::Uuid::new_v4(),
+        };
+        assert!(tx.set_account_provider(&lock, &provider).await.unwrap());
+        tx.commit().await.unwrap();
+    }
+    async fn link(e: &Env, user: UserId) {
+        let mut tx = e.store.begin().await.unwrap();
+        let identity = signxline_store::Identity {
+            issuer: ISSUER.into(),
+            subject: "user".into(),
+            user_id: user,
+            linked_at: t0(),
+        };
+        assert!(tx.insert_identity(&identity).await.unwrap());
+        tx.commit().await.unwrap();
+    }
+    /// The sign-in up to the callback address with its state.
+    async fn own_attempt(e: &Env, p: &Provider, cookie: &str, id: &str) -> String {
+        let at = format!("{id}&account={}", e.account);
+        let path = attempt(e, p, cookie, &at).await;
+        path.replace("/callback?", &format!("/callback/{}?", e.account))
+    }
+    async fn begun(e: &Env) -> (String, String) {
+        let key = add_key(e, "Test app", &[REDIRECT], true).await;
+        let s = start(e, &params(key, &[]), &[]).await;
+        (pre_cookie(e, &s.pre), s.request_id)
+    }
+
+    #[tokio::test]
+    async fn organisation_page() {
+        let (e, _) = setup().await;
+        let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+        let page = send(&e.app, get_auth(&params(key, &[]), &[])).await;
+        assert!(!page.body.contains("your organisation"));
+        own_provider(&e, ISSUER, false).await;
+        let page = send(&e.app, get_auth(&params(key, &[]), &[])).await;
+        assert!(page.body.contains("Sign in with your organisation"));
+        let c = pre_cookie(&e, &cookie_value(&page, pre_name(true)));
+        let id = hidden(&page.body, "request_id");
+        let path = "/oauth/oidc/organisation";
+        let asked = format!("{path}?request_id={id}");
+        assert_eq!(send(&e.app, oidc_get(&asked, "")).await.status, 403);
+        let other = format!("{path}?request_id=other");
+        assert_eq!(send(&e.app, oidc_get(&other, &c)).await.status, 400);
+        let form = send(&e.app, oidc_get(&asked, &c)).await;
+        assert_eq!(form.status, 200);
+        let csrf = hidden(&form.body, "csrf");
+        let find = async |email: &str, csrf: &str| {
+            let fields = [
+                ("request_id", id.as_str()),
+                ("csrf", csrf),
+                ("email", email),
+            ];
+            send(&e.app, post_form(path, &fields, &[&c])).await
+        };
+        assert_eq!(find("a@example.org", "wrong").await.status, 403);
+        // Nobody has a user. The domain alone decides.
+        let found = find(" Anna@EXAMPLE.org ", &csrf).await;
+        assert!(found.body.contains("Continue with Acme &amp; Co"));
+        let to = format!("request_id={id}&amp;account={}", e.account);
+        assert!(found.body.contains(&to), "{}", found.body);
+        for email in ["a@sub.example.org", "<b>@example.com", ""] {
+            let none = find(email, &csrf).await;
+            assert!(none.body.contains("No organisation here"));
+            assert!(!none.body.contains("<b>"));
+        }
+    }
+
+    /// It counts for its own domains, whatever it says and whoever is linked.
+    #[tokio::test]
+    async fn own_provider_keeps_to_its_domains() {
+        let (e, p) = setup().await;
+        own_provider(&e, ISSUER, false).await;
+        let inside = add_user(&e, "USER@example.org", None, UserStatus::Active).await;
+        let outside = add_user(&e, "boss@example.com", None, UserStatus::Active).await;
+        let mut tx = e.store.begin().await.unwrap();
+        for id in [inside.id, outside.id] {
+            tx.permit_identity(id, t0() + Duration::days(1))
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let (c, id) = begun(&e).await;
+        p.edit(|s| s.claims["email"] = json!("boss@example.com"));
+        let path = own_attempt(&e, &p, &c, &id).await;
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 403);
+        link(&e, outside.id).await;
+        p.edit(|s| s.claims["email"] = json!("user@example.org"));
+        let path = own_attempt(&e, &p, &c, &id).await;
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 403);
+        // The server's own provider may.
+        let path = attempt(&e, &p, &c, &id).await;
+        assert_consent_page(&send(&e.app, oidc_get(&path, &c)).await, "server");
+
+        let (e, p) = setup().await;
+        own_provider(&e, ISSUER, false).await;
+        let u = add_user(&e, "USER@example.org", None, UserStatus::Active).await;
+        let (c, id) = begun(&e).await;
+        let path = own_attempt(&e, &p, &c, &id).await;
+        // An existing user needs the operator's permission here too.
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 403);
+        let mut tx = e.store.begin().await.unwrap();
+        tx.permit_identity(u.id, t0() + Duration::days(1))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let path = own_attempt(&e, &p, &c, &id).await;
+        assert_consent_page(&send(&e.app, oidc_get(&path, &c)).await, "own");
+        p.edit(|s| {
+            let form = s.requests.iter().rfind(|r| r.url().path() == "/token");
+            let body = form.unwrap().body().unwrap().as_bytes().unwrap();
+            let sent = url::form_urlencoded::parse(body)
+                .find(|(name, _)| name == "redirect_uri")
+                .unwrap();
+            let expected = format!("https://auth.example/oauth/oidc/callback/{}", e.account);
+            assert_eq!(sent.1, expected);
+        });
+        // Once the domain is taken away, the link alone doesn't help.
+        let mut tx = e.store.begin().await.unwrap();
+        let lock = tx.change_rights(e.account).await.unwrap();
+        let mut provider = tx.account_provider(e.account).await.unwrap().unwrap();
+        provider.domains = vec!["example.net".into()];
+        assert!(tx.set_account_provider(&lock, &provider).await.unwrap());
+        tx.commit().await.unwrap();
+        let (c, id) = begun(&e).await;
+        let path = own_attempt(&e, &p, &c, &id).await;
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 403);
+    }
+
+    /// A code that another provider gave never reaches this one (RFC 9700 §4.4).
+    #[tokio::test]
+    async fn providers_dont_mix() {
+        let (e, p) = setup().await;
+        own_provider(&e, ISSUER, false).await;
+        let (c, id) = begun(&e).await;
+        let own = own_attempt(&e, &p, &c, &id).await;
+        let server = own.replace(&format!("/{}?", e.account), "?");
+        assert_ne!(own, server);
+        assert_eq!(send(&e.app, oidc_get(&server, &c)).await.status, 403);
+        let server = attempt(&e, &p, &c, &id).await;
+        let own = server.replace("/callback?", &format!("/callback/{}?", e.account));
+        assert_eq!(send(&e.app, oidc_get(&own, &c)).await.status, 403);
+        assert_eq!(p.counts()[1], 0, "no code was sent anywhere");
+        for account in ["x", &AccountId::new().to_string()] {
+            let path = format!("/oauth/oidc/start?request_id={id}&account={account}");
+            assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 400);
+        }
+    }
+
+    /// A sign-in belongs to the settings that it began with.
+    #[tokio::test]
+    async fn replaced_provider() {
+        let (e, p) = setup().await;
+        own_provider(&e, ISSUER, false).await;
+        let u = add_user(&e, "user@example.org", None, UserStatus::Active).await;
+        link(&e, u.id).await;
+        let (c, id) = begun(&e).await;
+        let path = own_attempt(&e, &p, &c, &id).await;
+        // Everything is the same but the revision, also the time.
+        own_provider(&e, ISSUER, false).await;
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 403);
+        assert_eq!(p.counts()[1], 0, "the code went nowhere");
+        let asked = p.counts()[0];
+        let path = own_attempt(&e, &p, &c, &id).await;
+        assert_eq!(p.counts()[0], asked + 1, "the old client is gone");
+
+        // Replaced while the provider answers.
+        let [started, gate] = [(); 2].map(|_| Arc::new(tokio::sync::Notify::new()));
+        p.edit(|s| {
+            s.token_started = Some(started.clone());
+            s.gate = Some(gate.clone());
+        });
+        let (r, ()) = tokio::join!(send(&e.app, oidc_get(&path, &c)), async {
+            started.notified().await;
+            own_provider(&e, ISSUER, false).await;
+            p.edit(|s| s.gate = None);
+            gate.notify_one();
+        });
+        assert_eq!(r.status, 403);
+        assert!(set_cookies(&r).iter().all(|c| !c.contains("session=")));
+    }
+
+    /// Only a server with a provider sends people to the host it knows.
+    #[tokio::test]
+    async fn no_provider_no_redirect() {
+        let e = own_only().await;
+        let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+        let open = async || {
+            let mut req = get_auth(&params(key, &[]), &[]);
+            let host = header::HeaderValue::from_static("other.example");
+            req.headers_mut().insert(header::HOST, host);
+            send(&e.app, req).await
+        };
+        let page = open().await;
+        assert_eq!(page.status, 200);
+        assert!(!page.body.contains("your organisation"));
+        own_provider(&e, ISSUER, false).await;
+        let r = open().await;
+        assert!(location(&r).starts_with("https://auth.example/oauth/auth?"));
+    }
+
+    /// A sign-up link that was sent before doesn't get around it.
+    #[tokio::test]
+    async fn signup_of_a_required_domain() {
+        let (e, _) = configured(true).await;
+        let link = random::token();
+        let mut tx = e.store.begin().await.unwrap();
+        tx.insert_signup(&signxline_store::Signup {
+            id: Uuid::new_v4(),
+            email: "new@Example.org".into(),
+            token_hash: random::hash(link.expose()),
+            created_at: t0(),
+            expires_at: t0() + Duration::days(1),
+            used_at: None,
+            provider: None,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        own_provider(&e, ISSUER, true).await;
+        let path = "/oauth/signup/finish";
+        let first = send(&e.app, oidc_get(path, "")).await;
+        let cookie = set_cookies(&first)[0].split(';').next().unwrap();
+        let csrf = hidden(&first.body, "csrf");
+        let form = [
+            ("csrf", csrf.as_str()),
+            ("link", link.expose()),
+            ("create", "true"),
+            ("name", "Ada"),
+            ("account", "Test"),
+            ("password", "a long enough passphrase"),
+        ];
+        let r = send(&e.app, post_form(path, &form, &[cookie])).await;
+        assert!(!r.body.contains("account is ready"), "{}", r.body);
+        let mut tx = e.store.begin().await.unwrap();
+        let user = tx.find_user_by_email("new@example.org").await.unwrap();
+        assert!(user.is_none());
+    }
+
+    #[tokio::test]
+    async fn own_provider_required() {
+        let (e, p) = setup().await;
+        let password = "correct horse";
+        let u = add_user(&e, "user@example.org", Some(password), UserStatus::Active).await;
+        link(&e, u.id).await;
+        own_provider(&e, ISSUER, true).await;
+        let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+        let login = send(&e.app, get_auth(&params(key, &[]), &[])).await;
+        let c = pre_cookie(&e, &cookie_value(&login, pre_name(true)));
+        let id = hidden(&login.body, "request_id");
+        let csrf = hidden(&login.body, "csrf");
+        for email in ["user@example.org", "nobody@example.org"] {
+            let form = [
+                ("request_id", id.as_str()),
+                ("csrf", csrf.as_str()),
+                ("email", email),
+                ("password", password),
+            ];
+            let page = send(&e.app, post_form("/oauth/login", &form, &[&c])).await;
+            assert!(
+                page.body.contains("Continue with Acme &amp; Co"),
+                "{}",
+                page.body
+            );
+            assert!(set_cookies(&page).is_empty());
+        }
+        let path = attempt(&e, &p, &c, &id).await;
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 403);
+        let path = own_attempt(&e, &p, &c, &id).await;
+        assert_consent_page(&send(&e.app, oidc_get(&path, &c)).await, "own");
+    }
+
+    /// The server asks no private address for a customer's provider.
+    #[tokio::test]
+    async fn own_provider_is_public() {
+        for (field, step) in [
+            ("authorization_endpoint", 3),
+            ("token_endpoint", 1),
+            ("jwks_uri", 2),
+        ] {
+            let (e, p) = setup().await;
+            own_provider(&e, ISSUER, false).await;
+            add_user(&e, "user@example.org", None, UserStatus::Active).await;
+            p.edit(|s| {
+                s.metadata[field] = json!("https://169.254.169.254/latest");
+            });
+            let (c, id) = begun(&e).await;
+            let path = own_attempt(&e, &p, &c, &id).await;
+            let status = send(&e.app, oidc_get(&path, &c)).await.status;
+            if step == 3 {
+                // Only the browser goes there.
+                assert_eq!(status, 403);
+            } else {
+                assert_eq!((status.as_u16(), p.counts()[step]), (502, 0), "{field}");
+            }
+        }
+        let (e, p) = setup().await;
+        own_provider(&e, "https://10.0.0.1/", false).await;
+        let (c, id) = begun(&e).await;
+        let path = format!("/oauth/oidc/start?request_id={id}&account={}", e.account);
+        let page = send(&e.app, oidc_get(&path, &c)).await;
+        assert_eq!((page.status.as_u16(), p.counts()[0]), (502, 0));
+        assert!(page.body.contains("Continue with Acme &amp; Co"));
+    }
+
     #[tokio::test]
     async fn single_use() {
         let (e, p) = setup().await;

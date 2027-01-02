@@ -1,4 +1,5 @@
 //! Operator-supplied OpenID Connect settings and provider client.
+mod account;
 mod client;
 mod config;
 mod id_token;
@@ -7,6 +8,8 @@ mod jwks;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+pub use account::{AccountProviders, callback_url, check_account_provider};
+pub(crate) use account::{ORGANISATION, Offer, of_account, offer_for, offered, page, required_for};
 pub use client::{Ask, Client, Metadata, OidcError, Tokens};
 pub use config::{ClientAuth, Oidc, OidcConfig, OidcConfigError};
 pub use id_token::{Claims, Expect};
@@ -35,15 +38,24 @@ use std::{net::SocketAddr, sync::Arc};
 use time::OffsetDateTime;
 
 pub(crate) const PATHS: [&str; 2] = ["/oauth/oidc/start", "/oauth/oidc/callback"];
+pub(crate) const ACCOUNT_CALLBACK: &str = "/oauth/oidc/callback/{account}";
 pub(crate) fn routes(state: &OAuthState) -> Router<Arc<OAuthState>> {
-    let Some(config) = &state.oidc else {
+    if state.callback_host().is_none() {
         return Router::new();
-    };
-    let client = Client::new(config.clone(), state.clock.clone()).ok();
-    Router::new()
+    }
+    let client = state
+        .oidc
+        .as_ref()
+        .and_then(|config| Client::new(config.clone(), state.clock.clone()).ok());
+    let mut router = Router::new()
         .route(PATHS[0], get(start::start))
-        .route(PATHS[1], get(callback::callback))
-        .layer(axum::Extension(client))
+        .route(PATHS[1], get(callback::callback));
+    if state.account_oidc.is_some() {
+        router = router
+            .route(ACCOUNT_CALLBACK, get(callback::callback))
+            .route(ORGANISATION, get(account::organisation).post(account::find));
+    }
+    router.layer(axum::Extension(client))
 }
 
 pub(crate) async fn canonical(
@@ -52,13 +64,14 @@ pub(crate) async fn canonical(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if let Some(config) = &state.oidc
+    if let Some(url) = state.callback_host()
         && req.method() == axum::http::Method::GET
         && matches!(
             path,
             "/oauth/auth"
                 | "/console/login"
                 | "/oauth/oidc/start"
+                | ORGANISATION
                 | "/oauth/signup"
                 | "/oauth/signup/finish"
         )
@@ -68,16 +81,17 @@ pub(crate) async fn canonical(
             .oauth
             .iter()
             .any(|h| h.eq_ignore_ascii_case(&host))
-        && config.callback.host_str() != Some(&host)
+        && url.host_str() != Some(&host)
+        && (state.oidc.is_some() || offered(&state).await.unwrap_or(false))
     {
         let target = format!(
             "{}{}",
-            config.callback.origin().ascii_serialization(),
+            url.origin().ascii_serialization(),
             req.uri().path_and_query().expect("routed path")
         );
         return Redirect::temporary(&target).into_response();
     }
-    let callback = path == PATHS[1];
+    let callback = path.starts_with(PATHS[1]);
     let mut res = next.run(req).await;
     if callback {
         let h = res.headers_mut();
@@ -103,7 +117,7 @@ fn derive(state: &OAuthState, label: &str, value: &str) -> String {
 // A fresh pre-login cookie per request lets any callback process recover
 // the opaque form ID. Only its digest is persisted.
 pub(crate) fn request_id(state: &OAuthState, pre: &str) -> Secret {
-    if state.oidc.is_some() {
+    if state.callback_host().is_some() {
         Secret(derive(state, "oidc-request", pre))
     } else {
         random::token()
@@ -141,6 +155,8 @@ struct Browser {
     binding: [u8; 32],
     params: Vec<(String, String)>,
     client: Client,
+    /// The account whose provider is asked.
+    account: Option<signxline_store::AccountProvider>,
 }
 impl Browser {
     async fn retry(&self, state: &OAuthState, message: &str) -> Result<Response, PageError> {
@@ -152,9 +168,14 @@ impl Browser {
                 .await
                 .map_err(db)?
                 .ok_or(PageError::Expired)?;
+        let offer = match &self.account {
+            Some(p) => Some(Offer::account(state, p)),
+            None => Offer::server(state),
+        };
         Ok(crate::pages::LoginPage {
             signup: state.signup.enabled,
-            oidc: state.oidc.as_deref(),
+            oidc: offer.as_ref(),
+            organisation: self.account.is_none() && offered(state).await.map_err(db)?,
             key_name: &key,
             request_id: self.id.expose(),
             csrf: crate::csrf::token(&state.keyring, self.pre.expose()).expose(),
@@ -165,11 +186,12 @@ impl Browser {
         .render_message(message))
     }
 
-    fn read(
+    async fn read(
         state: &OAuthState,
         peer: SocketAddr,
-        req: &Request,
+        req: &axum::http::request::Parts,
         kind: Kind,
+        account: Option<&str>,
     ) -> Result<Self, PageError> {
         state
             .limiter
@@ -181,23 +203,40 @@ impl Browser {
             )
             .map_err(PageError::TooManyAttempts)?;
         let pre = CookieKind::PreLogin
-            .read(req.headers(), state.dev_http)
+            .read(&req.headers, state.dev_http)
             .ok_or(PageError::Forbidden)?;
         if !state.signup.enabled && crate::signup::signup_id(&pre).is_some() {
             return Err(PageError::Expired);
         }
         let id = request_id(state, pre.expose());
-        let params = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+        let params = url::form_urlencoded::parse(req.uri.query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
-        let client = req
-            .extensions()
-            .get::<Option<Client>>()
-            .cloned()
-            .flatten()
-            .ok_or(PageError::ServerError)?;
+        let account = match account {
+            Some(id) => Some(
+                of_account(state, id.parse().map_err(|_| PageError::Expired)?)
+                    .await
+                    .map_err(db)?
+                    .ok_or(PageError::Expired)?,
+            ),
+            None => None,
+        };
+        // Sign-up makes an account of one's own.
+        if account.is_some() && crate::signup::signup_id(&pre).is_some() {
+            return Err(PageError::Expired);
+        }
+        let client = match &account {
+            Some(p) => account::client(state, p)?,
+            None if state.oidc.is_none() => return Err(PageError::Expired),
+            None => req
+                .extensions
+                .get::<Option<Client>>()
+                .cloned()
+                .flatten()
+                .ok_or(PageError::ServerError)?,
+        };
         #[cfg(any(test, all(feature = "oidc-testing", debug_assertions)))]
-        let client = if let Some(p) = req.extensions().get::<testing::Provider>() {
+        let client = if let Some(p) = req.extensions.get::<testing::Provider>() {
             p.attach(client)
         } else {
             client
@@ -209,7 +248,11 @@ impl Browser {
             id,
             params,
             client,
+            account,
         })
+    }
+    fn revision(&self) -> Option<uuid::Uuid> {
+        self.account.as_ref().map(|p| p.revision)
     }
     fn secrets(&self, state: &OAuthState, value: &str) -> (String, String) {
         let input = format!("{}{}", value, self.pre.expose());

@@ -289,6 +289,7 @@ pub fn oauth_state(store: Arc<dyn Store>, ring: KeyRing, clock: Arc<dyn Clock>) 
     Arc::new(OAuthState {
         signup: Default::default(),
         oidc: None,
+        account_oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -2444,10 +2445,18 @@ active_identity_users() -> Result<Vec<UserId>, StoreError>;
 permit_identity(user:UserId,until:OffsetDateTime) -> Result<(), StoreError>;
 take_identity_permit(user:UserId,now:OffsetDateTime) -> Result<bool, StoreError>;
 revoke_identity_permit(user:UserId) -> Result<(), StoreError>;
-oidc_attempt_matches(state:[u8;32], request:[u8;32], pre:[u8;32]) -> Result<bool, StoreError>;
+oidc_attempt_matches(state:[u8;32], request:[u8;32], pre:[u8;32], provider:Option<uuid::Uuid>) -> Result<bool, StoreError>;
 console_expiry(request:[u8;32], pre:[u8;32]) -> Result<Option<OffsetDateTime>, StoreError>;
-put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], until:OffsetDateTime) -> Result<(), StoreError>;
+put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], provider:Option<uuid::Uuid>, until:OffsetDateTime) -> Result<(), StoreError>;
 take_oidc_attempt(state:[u8;32], pre:[u8;32], now:OffsetDateTime) -> Result<Option<[u8;32]>, StoreError>;
+}
+forward_tx! {ProviderTx,
+account_provider(account:AccountId)->Result<Option<signxline_store::AccountProvider>,StoreError>;
+provider_of(email:&str)->Result<Option<signxline_store::AccountProvider>,StoreError>;
+has_providers()->Result<bool,StoreError>;
+set_account_provider(lock:&RightsLock,provider:&signxline_store::AccountProvider)->Result<bool,StoreError>;
+delete_account_provider(lock:&RightsLock)->Result<bool,StoreError>;
+provider_users(account:AccountId)->Result<Vec<UserId>,StoreError>;
 }
 use signxline_store::{Brand, BrandDefaults, BrandId, BrandKind};
 forward_tx! {BrandTx,

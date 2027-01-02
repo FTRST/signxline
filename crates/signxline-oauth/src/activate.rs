@@ -134,7 +134,7 @@ impl Input {
         invite: &Invitation,
         account: &str,
         password: bool,
-        provider: Option<&crate::oidc::Oidc>,
+        provider: Option<&crate::oidc::Offer>,
         error: Option<(&str, &str)>,
     ) -> Response {
         let mut main = format!(
@@ -216,8 +216,8 @@ fn rules(settings: &Value) -> Option<PasswordRules> {
     }
 }
 
-fn sign_in_link(p: &crate::oidc::Oidc, alternative: bool, switch: bool) -> String {
-    let query = if switch { "?switch=1" } else { "" };
+fn sign_in_link(p: &crate::oidc::Offer, alternative: bool, switch: bool) -> String {
+    let query = p.console_query(switch);
     let suffix = if alternative { " instead" } else { "" };
     format!(
         r#"<p><a class="provider" href="/console/login{query}" target="_blank" rel="noopener noreferrer">Sign in with {}{suffix}</a></p><p>After you sign in on the new tab, reopen your invitation link.</p>"#,
@@ -227,14 +227,14 @@ fn sign_in_link(p: &crate::oidc::Oidc, alternative: bool, switch: bool) -> Strin
 
 async fn needs_password(
     tx: &mut dyn signxline_store::Tx,
-    provider: Option<&crate::oidc::Oidc>,
+    provider: Option<&crate::oidc::Offer>,
     user: Option<&User>,
 ) -> Result<bool, StoreError> {
     if user.is_some_and(|u| u.password_hash.is_some()) {
         return Ok(false);
     }
     if let Some(p) = provider {
-        if !p.password_login() {
+        if !p.passwords {
             return Ok(false);
         }
         if let Some(u) = user
@@ -266,7 +266,8 @@ async fn accept(
     };
     let account = candidate.account;
     let existing = read.find_user_by_email(&candidate.email).await?;
-    let provider = state.oidc.as_deref();
+    let provider = crate::oidc::offer_for(state, &mut *read, &candidate.email).await?;
+    let provider = provider.as_ref();
     let prepare_password = needs_password(&mut *read, provider, existing.as_ref()).await?;
     read.rollback().await?;
     let password = Secret(input.password.clone());
@@ -310,6 +311,9 @@ async fn accept(
         let Some(target) = tx.get_account(account).await? else {
             return Ok(expired());
         };
+        // It may have changed since the preflight read.
+        let provider = crate::oidc::offer_for(state, &mut *tx, &invite.email).await?;
+        let provider = provider.as_ref();
         let found = tx.find_user_by_email(&invite.email).await?;
         let new_user = found.is_none();
         if let Some(u) = &found {
